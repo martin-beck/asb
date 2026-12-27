@@ -36,6 +36,9 @@ thread_local! {
     static WORKER_SPAWN_FAULT: std::cell::RefCell<Option<(Arc<AtomicBool>, Arc<AtomicBool>)>> = const { std::cell::RefCell::new(None) };
     static STARTUP_STATE_FAULT: std::cell::RefCell<Option<(Arc<AtomicBool>, Arc<AtomicBool>)>> = const { std::cell::RefCell::new(None) };
     static ADMISSION_CLEANUP_FAULT: std::cell::RefCell<Option<(Arc<AtomicBool>, Arc<AtomicBool>)>> = const { std::cell::RefCell::new(None) };
+    static MARKER_ADMISSION_FAULT: std::cell::RefCell<Option<(Arc<AtomicBool>, Arc<AtomicBool>)>> = const { std::cell::RefCell::new(None) };
+    static MARKER_SENT_FAULT: std::cell::RefCell<Option<(Arc<AtomicBool>, Arc<AtomicBool>)>> = const { std::cell::RefCell::new(None) };
+    static CUSTODY_SPAWN_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(target_os = "linux")]
@@ -571,6 +574,16 @@ impl Producer {
             #[cfg(test)]
             let fault = FAULT.with(|fault| fault.borrow_mut().take());
             let worker = move || {
+                #[cfg(test)]
+                if let Some(fault) = &fault
+                    && fault.kind == "worker-panic"
+                {
+                    fault.reached.store(true, Ordering::Release);
+                    while !fault.release.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    panic!("injected outer capture worker panic");
+                }
                 let result = capture(
                     worker_gate
                         .lock()
@@ -751,8 +764,12 @@ impl Producer {
         owner: Option<Arc<crate::output_lock::OutputLock>>,
     ) -> Result<Option<Completion>, String> {
         if let Some(completion) = &self.completion {
-            if let (Some(receipt), Some(owner)) = (&completion.custody_receipt, owner) {
-                super::retain_owner_until_custody(Arc::clone(receipt), Some(owner));
+            if let Some(owner) = owner {
+                if let Some(receipt) = &completion.custody_receipt {
+                    super::retain_owner_until_custody(Arc::clone(receipt), Some(owner));
+                } else if completion.guardian_cleanup_confirmed != Some(true) {
+                    std::mem::forget(owner);
+                }
             }
             return Ok(Some(completion.clone()));
         }
@@ -864,7 +881,9 @@ impl Producer {
         if self.poll()?.is_some()
             || matches!(self.active.as_ref(), Some(Active::Process(process)) if process.stop.load(Ordering::Acquire))
         {
-            self.channel.take();
+            if !self.retain_marker_channel {
+                self.channel.take();
+            }
             return Err("collector producer is stopped or stopping".into());
         }
         match self.active.as_ref() {
@@ -872,7 +891,9 @@ impl Producer {
             {
                 0 => return Err("collector principal admission is pending".into()),
                 1 | u32::MAX => {
-                    self.channel.take();
+                    if !self.retain_marker_channel {
+                        self.channel.take();
+                    }
                     return Err("collector principal has exited".into());
                 }
                 _ => {}
@@ -902,6 +923,7 @@ impl Producer {
         check_health: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<(), MarkerHandoffFailure> {
         let deadline = Instant::now() + Duration::from_secs(15);
+        self.retain_marker_channel = true;
         loop {
             check_health().map_err(MarkerHandoffFailure::Failed)?;
             self.startup_poll()
@@ -913,7 +935,17 @@ impl Producer {
                     )))
                 })?;
             if crate::interruption::requested() {
+                self.request_stop();
                 return Err(MarkerHandoffFailure::Interrupted);
+            }
+            #[cfg(test)]
+            if let Some((reached, release)) =
+                MARKER_ADMISSION_FAULT.with(|slot| slot.borrow_mut().take())
+            {
+                reached.store(true, Ordering::Release);
+                while !release.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
             match self.channel_available() {
                 Ok(()) => break,
@@ -923,7 +955,25 @@ impl Producer {
                 {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(error) => return Err(MarkerHandoffFailure::Failed(error)),
+                Err(error) => {
+                    check_health().map_err(MarkerHandoffFailure::Failed)?;
+                    if crate::interruption::requested() {
+                        if let Some(failure) = self.early_failure() {
+                            return Err(MarkerHandoffFailure::Failed(failure));
+                        }
+                        if let Some(completion) =
+                            self.startup_poll().map_err(MarkerHandoffFailure::Failed)?
+                        {
+                            return Err(MarkerHandoffFailure::Failed(format!(
+                                "collector exited during marker handoff: {:?}; {:?}",
+                                completion.exit, completion.error
+                            )));
+                        }
+                        self.request_stop();
+                        return Err(MarkerHandoffFailure::Interrupted);
+                    }
+                    return Err(MarkerHandoffFailure::Failed(error));
+                }
             }
         }
         let observation = self.startup_observation();
@@ -947,34 +997,42 @@ impl Producer {
             .expect("checked channel")
             .send_marker(marker, deadline, &mut check);
         if let Some(error) = failure {
-            self.channel.take();
             return Err(MarkerHandoffFailure::Failed(error));
+        }
+        #[cfg(test)]
+        if result.is_ok()
+            && let Some((reached, release)) =
+                MARKER_SENT_FAULT.with(|slot| slot.borrow_mut().take())
+        {
+            reached.store(true, Ordering::Release);
+            while !release.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         if result
             .as_ref()
             .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
             && crate::interruption::requested()
         {
-            self.channel.take();
+            // Avoid manufacturing a protocol EOF before stopping the helper.
+            self.request_stop();
             return Err(MarkerHandoffFailure::Interrupted);
         }
         if self.channel_available().is_err() {
-            self.channel.take();
             return Err(MarkerHandoffFailure::Failed(
-                "collector marker handoff outcome is ambiguous; channel closed".into(),
+                "collector marker handoff outcome is ambiguous; channel retained until settlement"
+                    .into(),
             ));
         }
         result.map_err(|error| {
-            self.channel.take();
             if error.kind() == io::ErrorKind::Interrupted && crate::interruption::requested() {
                 MarkerHandoffFailure::Interrupted
             } else {
                 MarkerHandoffFailure::Failed(format!(
-                    "collector marker handoff failed; channel closed: {error}"
+                    "collector marker handoff failed; channel retained until settlement: {error}"
                 ))
             }
         })?;
-        self.retain_marker_channel = true;
         Ok(())
     }
 
@@ -1108,14 +1166,20 @@ impl Producer {
             self.channel.take();
         }
         if let Some(completion) = &self.completion {
-            if let (Some(receipt), Some(owner)) = (&completion.custody_receipt, owner) {
-                super::retain_owner_until_custody(Arc::clone(receipt), Some(owner));
+            if let Some(owner) = owner {
+                if let Some(receipt) = &completion.custody_receipt {
+                    super::retain_owner_until_custody(Arc::clone(receipt), Some(owner));
+                } else if completion.guardian_cleanup_confirmed != Some(true) {
+                    std::mem::forget(owner);
+                }
             }
             return completion.clone();
         }
         let completion = match self.active.take() {
             #[cfg(target_os = "linux")]
-            Some(Active::Process(mut process)) => process.settle_before(deadline, owner),
+            Some(Active::Process(mut process)) => {
+                process.settle_before(deadline, owner, self.channel.take())
+            }
             #[cfg(test)]
             Some(Active::Snapshot(snapshot)) => {
                 match snapshot.stop_before_with_owner(deadline, owner) {
@@ -1207,60 +1271,137 @@ impl Process {
         &mut self,
         deadline: Instant,
         owner: Option<Arc<crate::output_lock::OutputLock>>,
+        channel: Option<OwnedChannel>,
     ) -> Completion {
         self.stop.store(true, Ordering::Release);
         let Some(handle) = self.handle.take() else {
+            retain_unproven_capture_resources(owner, channel);
             return Completion::failed(None, "collector worker custody is unconfirmed");
         };
         while !handle.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
         if !handle.is_finished() {
-            retain_owner_until_capture_worker_custody(handle, owner);
+            let receipt = retain_capture_worker_custody(handle, owner, channel);
             let mut completion = Completion::failed(
                 None,
                 "collector settlement deadline exceeded; existing worker retains guardian and raw capture custody",
             );
             completion.guardian_cleanup_confirmed = Some(false);
+            completion.custody_receipt = Some(receipt);
             return completion;
         }
-        let mut completion = handle.join().unwrap_or_else(|_| {
-            Completion::failed(
-                None,
-                "collector capture worker panicked; capture completeness unconfirmed",
-            )
-        });
+        let mut completion = match handle.join() {
+            Ok(completion) => completion,
+            Err(_) => {
+                retain_unproven_capture_resources(owner, channel);
+                return Completion::failed(
+                    None,
+                    "collector capture worker panicked; capture completeness unconfirmed",
+                );
+            }
+        };
         completion.pump_joined = true;
+        if completion.guardian_cleanup_confirmed != Some(true)
+            && completion.custody_receipt.is_none()
+        {
+            retain_unproven_capture_resources(owner, channel);
+            return completion;
+        }
         if let Some(receipt) = &completion.custody_receipt {
-            super::retain_owner_until_custody(Arc::clone(receipt), owner);
+            retain_capture_receipt_custody(Arc::clone(receipt), owner, channel);
         }
         completion
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+static UNPROVEN_CAPTURE_TEST_DROPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 #[cfg(target_os = "linux")]
-fn retain_owner_until_capture_worker_custody(
+fn retain_unproven_capture_resources(
+    owner: Option<Arc<crate::output_lock::OutputLock>>,
+    channel: Option<OwnedChannel>,
+) {
+    #[cfg(test)]
+    UNPROVEN_CAPTURE_TEST_DROPS.fetch_add(1, Ordering::Release);
+    std::mem::forget((owner, channel));
+}
+
+#[cfg(target_os = "linux")]
+fn retain_capture_worker_custody(
     handle: std::thread::JoinHandle<Completion>,
     owner: Option<Arc<crate::output_lock::OutputLock>>,
-) {
-    if let Some(owner) = owner {
-        let fallback = Arc::clone(&owner);
-        if std::thread::Builder::new()
-            .name("asb-measurement-custody".into())
-            .spawn(move || {
-                let completion = handle.join().ok();
-                if let Some(receipt) = completion.and_then(|completion| completion.custody_receipt)
-                {
-                    while !receipt.load(Ordering::Acquire) {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
+    channel: Option<OwnedChannel>,
+) -> Arc<AtomicBool> {
+    let receipt = Arc::new(AtomicBool::new(false));
+    let settled = Arc::clone(&receipt);
+    let custody = Arc::new(std::sync::Mutex::new(Some((handle, owner, channel))));
+    let transfer = Arc::clone(&custody);
+    let task = move || {
+        if let Some((handle, owner, channel)) = transfer.lock().unwrap().take() {
+            let completion = match handle.join() {
+                Ok(completion) => completion,
+                Err(_) => {
+                    retain_unproven_capture_resources(owner, channel);
+                    return;
                 }
-                drop(owner);
-            })
-            .is_err()
-        {
-            std::mem::forget(fallback);
+            };
+            if completion.guardian_cleanup_confirmed != Some(true)
+                && completion.custody_receipt.is_none()
+            {
+                retain_unproven_capture_resources(owner, channel);
+                return;
+            }
+            if let Some(receipt) = completion.custody_receipt {
+                while !receipt.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            drop(channel);
+            drop(owner);
+            settled.store(true, Ordering::Release);
         }
+    };
+    #[cfg(test)]
+    let spawn = if CUSTODY_SPAWN_FAULT.with(|fault| fault.replace(false)) {
+        drop(task);
+        Err(io::Error::other("injected custody worker spawn failure"))
+    } else {
+        std::thread::Builder::new()
+            .name("asb-measurement-custody".into())
+            .spawn(task)
+    };
+    #[cfg(not(test))]
+    let spawn = std::thread::Builder::new()
+        .name("asb-measurement-custody".into())
+        .spawn(task);
+    if spawn.is_err() {
+        std::mem::forget(custody);
+    }
+    receipt
+}
+
+#[cfg(target_os = "linux")]
+fn retain_capture_receipt_custody(
+    receipt: Arc<AtomicBool>,
+    owner: Option<Arc<crate::output_lock::OutputLock>>,
+    channel: Option<OwnedChannel>,
+) {
+    let custody = Arc::new(std::sync::Mutex::new(Some((owner, channel))));
+    let transfer = Arc::clone(&custody);
+    if std::thread::Builder::new()
+        .name("asb-measurement-custody".into())
+        .spawn(move || {
+            while !receipt.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(transfer.lock().unwrap().take());
+        })
+        .is_err()
+    {
+        std::mem::forget(custody);
     }
 }
 
@@ -1294,6 +1435,15 @@ fn capture(
     let mut stop_preceded_terminal_observation = None;
     #[cfg(test)]
     let mut injected = false;
+    #[cfg(test)]
+    if let Some(fault) = &fault
+        && fault.kind == "before-principal"
+    {
+        fault.reached.store(true, Ordering::Release);
+        while !fault.release.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     // Gate, files and dependency live outside the unwind scope. A broken pump
     // cannot release a service while its producer's tree is still uncertain.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
@@ -1311,7 +1461,9 @@ fn capture(
             return Err("injected failure before collector admission".into());
         }
         if measured_principal {
-            let principal = gate.start_measured_principal_when(|| !stop.load(Ordering::Acquire) && !crate::interruption::requested()).map_err(|error| error.to_string())?.ok_or("measured principal startup interrupted")?;
+            let Some(principal) = gate.start_measured_principal_when(|| !stop.load(Ordering::Acquire) && !crate::interruption::requested()).map_err(|error| error.to_string())? else {
+                return Err("collector cancelled before principal admission".into());
+            };
             if stop.load(Ordering::Acquire) || crate::interruption::requested() {
                 return Err("collector cancelled before principal admission".into());
             }
@@ -1329,6 +1481,16 @@ fn capture(
         let mut principal_exit_observed = None;
         let mut guardian_cancel_requested = false;
         loop {
+            #[cfg(test)]
+            if let Some(fault) = &fault
+                && fault.kind == "before-stop"
+                && stop.load(Ordering::Acquire)
+            {
+                fault.reached.store(true, Ordering::Release);
+                while !fault.release.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
             let stop_requested_before_poll = stop.load(Ordering::Acquire);
             if drain.is_none() {
                 let observed = gate.try_wait();
@@ -1457,6 +1619,7 @@ fn capture(
             if !injected && lengths.iter().any(|length| *length > 0)
                 && let Some(fault) = &fault
                 && fault.kind != "principal-exit"
+                && fault.kind != "before-stop"
             {
                 injected = true;
                 fault.reached.store(true, Ordering::Release);
@@ -2057,6 +2220,481 @@ pub(super) mod tests {
             request.store(false, Ordering::Release);
             assert!(producer.stop().guardian_cleanup_confirmed == Some(true));
         }
+    }
+
+    #[test]
+    fn marker_interruption_before_principal_retains_unconfirmed_capture() {
+        use std::os::fd::AsFd;
+
+        let fixture = Fixture::new();
+        let reached = Arc::new(AtomicBool::new(false));
+        FAULT.with(|slot| {
+            *slot.borrow_mut() = Some(Fault {
+                kind: "before-principal",
+                reached: reached.clone(),
+                release: fixture.release.clone(),
+            });
+        });
+        let marker_path = fixture.path.join("principal-ran");
+        let script = format!(
+            "from pathlib import Path\nPath({:?}).touch()\n",
+            marker_path.to_str().unwrap()
+        );
+        let mut producer = fixture.spawn_channel(&script);
+        until(|| reached.load(Ordering::Acquire));
+        let request = Arc::new(AtomicBool::new(true));
+        let _scope = crate::interruption::ScopedRequest::install(request.clone());
+        let marker = File::open("/dev/null").unwrap();
+        assert!(matches!(
+            producer.channel_send_marker(marker.as_fd(), &mut || Ok(())),
+            Err(MarkerHandoffFailure::Interrupted)
+        ));
+        producer.request_stop();
+        fixture.release.store(true, Ordering::Release);
+        let completion = producer.stop();
+        assert_eq!(
+            completion.error.as_deref(),
+            Some("collector cancelled before principal admission")
+        );
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
+        assert!(!completion.capture_complete);
+        assert!(!marker_path.exists());
+    }
+
+    #[test]
+    fn marker_interruption_during_channel_admission_stays_typed() {
+        use std::os::fd::AsFd;
+
+        let fixture = Fixture::new();
+        let mut producer = fixture.spawn_channel(
+            "import signal,socket,sys\nsignal.signal(signal.SIGINT,lambda *_: sys.exit(0))\nprint('READY',flush=True)\nsocket.socket(fileno=0).recvmsg(1,1024)\nprint('CHANNEL_CLOSED',flush=True)\nsys.exit(2)",
+        );
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|bytes| bytes.starts_with(b"READY\n"))
+        });
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        MARKER_ADMISSION_FAULT.with(|slot| {
+            *slot.borrow_mut() = Some((reached.clone(), release.clone()));
+        });
+        let request = Arc::new(AtomicBool::new(false));
+        let _scope = crate::interruption::ScopedRequest::install(request.clone());
+        let stop = producer.stop_request_handle().unwrap();
+        let observer = std::thread::spawn(move || {
+            until(|| reached.load(Ordering::Acquire));
+            request.store(true, Ordering::Release);
+            stop.store(true, Ordering::Release);
+            release.store(true, Ordering::Release);
+        });
+        let marker = File::open("/dev/null").unwrap();
+        assert!(matches!(
+            producer.channel_send_marker(marker.as_fd(), &mut || Ok(())),
+            Err(MarkerHandoffFailure::Interrupted)
+        ));
+        observer.join().unwrap();
+        let completion = producer.stop();
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
+        assert_eq!(completion.exit.and_then(|status| status.code()), Some(0));
+        assert!(
+            !std::fs::read(fixture.path.join("stdout"))
+                .unwrap()
+                .windows(b"CHANNEL_CLOSED".len())
+                .any(|bytes| bytes == b"CHANNEL_CLOSED")
+        );
+    }
+
+    #[test]
+    fn marker_stop_after_successful_send_keeps_channel_until_helper_stops() {
+        use std::os::fd::AsFd;
+
+        let fixture = Fixture::new();
+        let mut producer = fixture.spawn_channel(
+            "import signal,socket,sys\nsignal.signal(signal.SIGINT,lambda *_: sys.exit(0))\ns=socket.socket(fileno=0)\nprint('READY',flush=True)\ns.recvmsg(1,1024)\nprint('RECEIVED',flush=True)\nif not s.recv(1): print('CHANNEL_CLOSED',flush=True); sys.exit(2)",
+        );
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|bytes| bytes.starts_with(b"READY\n"))
+        });
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        MARKER_SENT_FAULT.with(|slot| {
+            *slot.borrow_mut() = Some((reached.clone(), release.clone()));
+        });
+        let request = Arc::new(AtomicBool::new(false));
+        let _scope = crate::interruption::ScopedRequest::install(request.clone());
+        let stop = producer.stop_request_handle().unwrap();
+        let received_path = fixture.path.join("stdout");
+        let observer = std::thread::spawn(move || {
+            until(|| reached.load(Ordering::Acquire));
+            until(|| {
+                std::fs::read(&received_path).is_ok_and(|bytes| {
+                    bytes
+                        .windows(b"RECEIVED\n".len())
+                        .any(|part| part == b"RECEIVED\n")
+                })
+            });
+            request.store(true, Ordering::Release);
+            stop.store(true, Ordering::Release);
+            release.store(true, Ordering::Release);
+        });
+        let marker = File::open("/dev/null").unwrap();
+        assert!(matches!(
+            producer.channel_send_marker(marker.as_fd(), &mut || Ok(())),
+            Err(MarkerHandoffFailure::Failed(error)) if error.contains("ambiguous")
+        ));
+        observer.join().unwrap();
+        let completion = producer.stop();
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
+        assert_eq!(completion.exit.and_then(|status| status.code()), Some(0));
+        assert!(
+            !std::fs::read(fixture.path.join("stdout"))
+                .unwrap()
+                .windows(b"CHANNEL_CLOSED".len())
+                .any(|bytes| bytes == b"CHANNEL_CLOSED")
+        );
+    }
+
+    #[test]
+    fn marker_channel_survives_worker_settlement_timeout() {
+        use std::os::fd::AsFd;
+
+        let fixture = Fixture::new();
+        let reached = Arc::new(AtomicBool::new(false));
+        FAULT.with(|slot| {
+            *slot.borrow_mut() = Some(Fault {
+                kind: "before-stop",
+                reached: reached.clone(),
+                release: fixture.release.clone(),
+            });
+        });
+        let mut producer = fixture.spawn_channel(
+            "import signal,socket,sys\nsignal.signal(signal.SIGINT,lambda *_: sys.exit(0))\nprint('READY',flush=True)\nsocket.socket(fileno=0).recvmsg(1,1024)\nprint('CHANNEL_CLOSED',flush=True)\nsys.exit(2)",
+        );
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|bytes| bytes.starts_with(b"READY\n"))
+        });
+        let _scope = crate::interruption::ScopedRequest::install(Arc::new(AtomicBool::new(true)));
+        let marker = File::open("/dev/null").unwrap();
+        assert!(matches!(
+            producer.channel_send_marker(marker.as_fd(), &mut || Ok(())),
+            Err(MarkerHandoffFailure::Interrupted)
+        ));
+        until(|| reached.load(Ordering::Acquire));
+        let observation = producer.startup_observation().unwrap();
+        let lock = fixture.path.join("timeout-owner.lock");
+        let owner =
+            Arc::new(crate::output_lock::OutputLock::acquire_retained(&lock, "busy").unwrap());
+        let completion = producer.stop_before_with_owner(Instant::now(), Some(owner.clone()));
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(false));
+        assert!(completion.custody_receipt.is_some());
+        producer.stop_before_with_owner(Instant::now(), Some(owner.clone()));
+        drop(owner);
+        assert!(crate::output_lock::OutputLock::acquire_retained(&lock, "busy").is_err());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !std::fs::read(fixture.path.join("stdout"))
+                .unwrap()
+                .windows(b"CHANNEL_CLOSED".len())
+                .any(|bytes| bytes == b"CHANNEL_CLOSED")
+        );
+        fixture.release.store(true, Ordering::Release);
+        until(|| observation.completion.lock().unwrap().is_some());
+        assert_eq!(
+            observation
+                .completion
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .guardian_cleanup_confirmed,
+            Some(true)
+        );
+        assert!(
+            !std::fs::read(fixture.path.join("stdout"))
+                .unwrap()
+                .windows(b"CHANNEL_CLOSED".len())
+                .any(|bytes| bytes == b"CHANNEL_CLOSED")
+        );
+        until(|| {
+            completion
+                .custody_receipt
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Acquire)
+        });
+        until(|| crate::output_lock::OutputLock::acquire_retained(&lock, "busy").is_ok());
+    }
+
+    #[test]
+    fn marker_channel_and_owner_survive_worker_panic() {
+        use std::os::fd::AsFd;
+
+        for timed_out in [false, true] {
+            let retained_before = UNPROVEN_CAPTURE_TEST_DROPS.load(Ordering::Acquire);
+            let fixture = Fixture::new();
+            let reached = Arc::new(AtomicBool::new(false));
+            FAULT.with(|slot| {
+                *slot.borrow_mut() = Some(Fault {
+                    kind: "worker-panic",
+                    reached: reached.clone(),
+                    release: fixture.release.clone(),
+                });
+            });
+            let mut producer = fixture.spawn_channel("raise SystemExit(99)");
+            until(|| reached.load(Ordering::Acquire));
+            let _scope =
+                crate::interruption::ScopedRequest::install(Arc::new(AtomicBool::new(true)));
+            let marker = File::open("/dev/null").unwrap();
+            assert!(matches!(
+                producer.channel_send_marker(marker.as_fd(), &mut || Ok(())),
+                Err(MarkerHandoffFailure::Interrupted)
+            ));
+            let (mut probe, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+            probe.set_nonblocking(true).unwrap();
+            producer.channel = Some(OwnedChannel::from_test_stream(peer));
+            let lock = fixture.path.join("owner.lock");
+            let owner =
+                Arc::new(crate::output_lock::OutputLock::acquire_retained(&lock, "busy").unwrap());
+            if !timed_out {
+                fixture.release.store(true, Ordering::Release);
+                until(|| producer.worker_finished());
+            }
+            let result = producer.stop_before_with_owner(Instant::now(), Some(owner.clone()));
+            assert!(!result.capture_complete);
+            fixture.release.store(true, Ordering::Release);
+            until(|| UNPROVEN_CAPTURE_TEST_DROPS.load(Ordering::Acquire) > retained_before);
+            if timed_out {
+                assert!(
+                    !result
+                        .custody_receipt
+                        .as_ref()
+                        .unwrap()
+                        .load(Ordering::Acquire)
+                );
+            }
+            drop(owner);
+            let mut byte = [0];
+            assert_eq!(
+                probe.read(&mut byte).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert!(crate::output_lock::OutputLock::acquire_retained(&lock, "busy").is_err());
+        }
+    }
+
+    #[test]
+    fn ownerless_panic_poll_retains_later_session_owner() {
+        let fixture = Fixture::new();
+        let reached = Arc::new(AtomicBool::new(false));
+        FAULT.with(|slot| {
+            *slot.borrow_mut() = Some(Fault {
+                kind: "worker-panic",
+                reached: reached.clone(),
+                release: fixture.release.clone(),
+            });
+        });
+        let mut producer = fixture.spawn_channel("raise SystemExit(99)");
+        until(|| reached.load(Ordering::Acquire));
+        fixture.release.store(true, Ordering::Release);
+        until(|| producer.worker_finished());
+        let completion = producer.startup_poll().unwrap().unwrap();
+        assert!(completion.error.as_deref().unwrap().contains("panicked"));
+        let lock = fixture.path.join("later-owner.lock");
+        let owner =
+            Arc::new(crate::output_lock::OutputLock::acquire_retained(&lock, "busy").unwrap());
+        producer.stop_before_with_owner(Instant::now(), Some(owner.clone()));
+        drop(owner);
+        assert!(crate::output_lock::OutputLock::acquire_retained(&lock, "busy").is_err());
+    }
+
+    #[test]
+    fn cached_unconfirmed_completion_retains_later_session_owner() {
+        let fixture = Fixture::new();
+        let lock = fixture.path.join("unconfirmed-owner.lock");
+        let owner =
+            Arc::new(crate::output_lock::OutputLock::acquire_retained(&lock, "busy").unwrap());
+        let mut producer = Producer::observed(Completion::failed(None, "unconfirmed"));
+        producer.poll_with_owner(Some(owner.clone())).unwrap();
+        drop(owner);
+        assert!(crate::output_lock::OutputLock::acquire_retained(&lock, "busy").is_err());
+    }
+
+    #[test]
+    fn background_custody_receipt_waits_for_guardian_proof() {
+        let fixture = Fixture::new();
+        let guardian = Arc::new(AtomicBool::new(false));
+        let worker_guardian = guardian.clone();
+        let handle = std::thread::spawn(move || {
+            let mut completion = Completion::failed(None, "pending guardian");
+            completion.guardian_cleanup_confirmed = Some(false);
+            completion.custody_receipt = Some(worker_guardian);
+            completion
+        });
+        let lock = fixture.path.join("guardian-owner.lock");
+        let owner =
+            Arc::new(crate::output_lock::OutputLock::acquire_retained(&lock, "busy").unwrap());
+        let (mut probe, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        probe.set_nonblocking(true).unwrap();
+        let receipt = retain_capture_worker_custody(
+            handle,
+            Some(owner.clone()),
+            Some(OwnedChannel::from_test_stream(peer)),
+        );
+        drop(owner);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!receipt.load(Ordering::Acquire));
+        assert_eq!(
+            probe.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(crate::output_lock::OutputLock::acquire_retained(&lock, "busy").is_err());
+        guardian.store(true, Ordering::Release);
+        until(|| receipt.load(Ordering::Acquire));
+        until(|| crate::output_lock::OutputLock::acquire_retained(&lock, "busy").is_ok());
+        assert_eq!(probe.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn custody_worker_spawn_failure_keeps_receipt_false_and_resources() {
+        let fixture = Fixture::new();
+        let handle = std::thread::spawn(|| Completion::failed(None, "unconfirmed"));
+        let lock = fixture.path.join("spawn-owner.lock");
+        let owner =
+            Arc::new(crate::output_lock::OutputLock::acquire_retained(&lock, "busy").unwrap());
+        let (mut probe, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        probe.set_nonblocking(true).unwrap();
+        CUSTODY_SPAWN_FAULT.with(|fault| fault.set(true));
+        let receipt = retain_capture_worker_custody(
+            handle,
+            Some(owner.clone()),
+            Some(OwnedChannel::from_test_stream(peer)),
+        );
+        drop(owner);
+        assert!(!receipt.load(Ordering::Acquire));
+        assert_eq!(
+            probe.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(crate::output_lock::OutputLock::acquire_retained(&lock, "busy").is_err());
+    }
+
+    #[test]
+    fn interrupted_marker_handoff_keeps_channel_open_until_helper_stops() {
+        use std::os::fd::AsFd;
+
+        let fixture = Fixture::new();
+        let mut producer = fixture.spawn_channel(
+            "import signal,socket,sys\nsignal.signal(signal.SIGINT,lambda *_: sys.exit(0))\nprint('READY',flush=True)\nsocket.socket(fileno=0).recvmsg(1,1024)\nprint('CHANNEL_CLOSED',flush=True)\nsys.exit(2)",
+        );
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|bytes| bytes.starts_with(b"READY\n"))
+        });
+        let request = Arc::new(AtomicBool::new(true));
+        let _scope = crate::interruption::ScopedRequest::install(request);
+        let marker = File::open("/dev/null").unwrap();
+        assert!(matches!(
+            producer.channel_send_marker(marker.as_fd(), &mut || Ok(())),
+            Err(MarkerHandoffFailure::Interrupted)
+        ));
+        let completion = producer.stop();
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
+        assert_eq!(completion.exit.and_then(|status| status.code()), Some(0));
+        assert!(
+            !std::fs::read(fixture.path.join("stdout"))
+                .unwrap()
+                .windows(b"CHANNEL_CLOSED".len())
+                .any(|bytes| bytes == b"CHANNEL_CLOSED")
+        );
+    }
+
+    #[test]
+    fn interrupted_marker_records_default_sigint_before_handler() {
+        use std::os::fd::AsFd;
+        use std::os::unix::process::ExitStatusExt;
+
+        let fixture = Fixture::new();
+        let mut producer = fixture.spawn_channel(
+            "import signal,socket\nsignal.signal(signal.SIGINT,signal.SIG_DFL)\nprint('READY',flush=True)\nsocket.socket(fileno=0).recvmsg(1,1024)",
+        );
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|bytes| bytes.starts_with(b"READY\n"))
+        });
+        let _scope = crate::interruption::ScopedRequest::install(Arc::new(AtomicBool::new(true)));
+        let marker = File::open("/dev/null").unwrap();
+        assert!(matches!(
+            producer.channel_send_marker(marker.as_fd(), &mut || Ok(())),
+            Err(MarkerHandoffFailure::Interrupted)
+        ));
+        let completion = producer.stop();
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(true));
+        assert!(completion.capture_complete);
+        assert!(completion.interruption_requested);
+        assert!(completion.interruption_acknowledged);
+        assert_eq!(completion.stop_preceded_terminal_observation, Some(true));
+        assert_eq!(
+            completion.exit.and_then(|status| status.signal()),
+            Some(libc::SIGINT)
+        );
+    }
+
+    #[test]
+    fn marker_handoff_peer_failure_wins_over_pending_interruption() {
+        use std::os::fd::AsFd;
+
+        let fixture = Fixture::new();
+        let reached = Arc::new(AtomicBool::new(false));
+        FAULT.with(|slot| {
+            *slot.borrow_mut() = Some(Fault {
+                kind: "before-principal",
+                reached: reached.clone(),
+                release: fixture.release.clone(),
+            });
+        });
+        let mut producer = fixture.spawn_channel("raise SystemExit(99)");
+        until(|| reached.load(Ordering::Acquire));
+        let _scope = crate::interruption::ScopedRequest::install(Arc::new(AtomicBool::new(true)));
+        let marker = File::open("/dev/null").unwrap();
+        match producer.channel_send_marker(marker.as_fd(), &mut || {
+            Err("independent peer failure".into())
+        }) {
+            Err(MarkerHandoffFailure::Failed(error)) => {
+                assert!(error.contains("independent peer failure"));
+            }
+            other => panic!("unexpected marker outcome: {other:?}"),
+        }
+        producer.request_stop();
+        fixture.release.store(true, Ordering::Release);
+        assert_eq!(producer.stop().guardian_cleanup_confirmed, Some(true));
+    }
+
+    #[test]
+    fn interrupted_marker_does_not_hide_independent_helper_failure() {
+        use std::os::fd::AsFd;
+
+        let fixture = Fixture::new();
+        let mut producer = fixture.spawn_channel(
+            "import sys,time\nprint('READY',flush=True)\ntime.sleep(.1)\nsys.exit(9)",
+        );
+        until(|| {
+            std::fs::read(fixture.path.join("stdout"))
+                .is_ok_and(|bytes| bytes.starts_with(b"READY\n"))
+        });
+        until(|| {
+            producer
+                .startup_observation()
+                .is_some_and(|observation| observation.stop_preceded_exit() == Some(false))
+        });
+        let _scope = crate::interruption::ScopedRequest::install(Arc::new(AtomicBool::new(true)));
+        let marker = File::open("/dev/null").unwrap();
+        assert!(matches!(
+            producer.channel_send_marker(marker.as_fd(), &mut || Ok(())),
+            Err(MarkerHandoffFailure::Failed(_))
+        ));
+        assert_eq!(producer.stop().guardian_cleanup_confirmed, Some(true));
     }
 
     #[test]

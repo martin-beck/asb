@@ -26,6 +26,11 @@ struct SupervisorControl {
     marker: Option<std::os::fd::OwnedFd>,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static SUPERVISOR_READY_PAUSE: std::cell::RefCell<Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::atomic::AtomicBool>)>> = const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(target_os = "linux")]
 fn supervisor_ready(control: &SupervisorControl, writer: &mut impl Write) -> Result<(), String> {
     use std::sync::atomic::Ordering;
@@ -2057,6 +2062,14 @@ fn attach(
     use std::os::unix::fs::DirBuilderExt;
 
     let _interruption = crate::interruption::Guard::install();
+    let control_stopped = || {
+        control
+            .as_ref()
+            .is_some_and(|control| control.stopped.load(std::sync::atomic::Ordering::Acquire))
+    };
+    if control_stopped() || crate::interruption::requested() {
+        return Ok(130);
+    }
     let roots = pids
         .into_iter()
         .map(AttachedRoot::open)
@@ -2082,6 +2095,9 @@ fn attach(
             ancestor = parent.parent();
         }
     }
+    if control_stopped() || crate::interruption::requested() {
+        return Ok(130);
+    }
     let available = capabilities(
         &options.project,
         options.project_explicit,
@@ -2090,6 +2106,9 @@ fn attach(
     let automatic = options.collectors.is_empty();
     options.collectors = select_collectors(&options.collectors, &available)
         .map_err(|error| selection_error(error, &options.collectors))?;
+    if control_stopped() || crate::interruption::requested() {
+        return Ok(130);
+    }
     let (project, config) = resolve_project(&options.project, options.project_explicit)
         .map_err(|error| error.to_string())?;
     let tools = crate::project::resolve(&project, &config.tools_dir);
@@ -2171,8 +2190,8 @@ fn attach_selected(
     let mut attempted_roots = 0;
     let startup = (|| -> Result<(), StartupFailure> {
         for (root, pinned) in identities.iter().zip(&roots) {
-            check_startup_interruption()?;
             check_attach_session_health(&mut sessions, &mut stop_request_unix_ms)?;
+            check_startup_interruption()?;
             attempted_roots += 1;
             if !attached_roots_alive(std::slice::from_ref(pinned))? {
                 return Err(StartupFailure::Failed(format!(
@@ -2366,20 +2385,34 @@ fn attach_selected(
         && let Some(control) = &control
     {
         use std::sync::atomic::Ordering;
+        #[cfg(test)]
+        if let Some((reached, release)) =
+            SUPERVISOR_READY_PAUSE.with(|slot| slot.borrow_mut().take())
+        {
+            reached.store(true, Ordering::Release);
+            while !release.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
         let readiness = (|| -> Result<(), StartupFailure> {
+            check_attach_session_health(&mut sessions, &mut stop_request_unix_ms)?;
             if control.stopped.load(Ordering::Acquire) {
-                return Err(StartupFailure::Failed(
-                    "supervisor control closed before readiness".into(),
-                ));
+                return Err(StartupFailure::Interrupted);
             }
             if !attached_roots_alive(&roots)? || !control.expected.matches() {
                 return Err(StartupFailure::Failed(
                     "supervisor exited or changed before collector readiness".into(),
                 ));
             }
-            check_attach_session_health(&mut sessions, &mut stop_request_unix_ms)?;
             check_startup_interruption()?;
-            supervisor_ready(control, &mut std::io::stdout().lock()).map_err(StartupFailure::Failed)
+            match supervisor_ready(control, &mut std::io::stdout().lock()) {
+                Ok(()) => Ok(()),
+                Err(error) if control.stopped.load(Ordering::Acquire) => {
+                    check_attach_session_health(&mut sessions, &mut stop_request_unix_ms)?;
+                    Err(StartupFailure::InterruptedDetail(error))
+                }
+                Err(error) => Err(StartupFailure::Failed(error)),
+            }
         })();
         startup_outcome = readiness;
     }
@@ -4836,6 +4869,120 @@ mod tests {
         let summary = attach_fixture_summary(&output);
         assert_eq!(summary["overall_startup_status"], "interrupted");
         assert_eq!(summary["stop_reason"], "interrupted");
+        scope.wait_finished();
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_disconnect_before_preflight_does_not_create_output() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-supervisor-preflight-")
+                .unwrap();
+        let target = AttachTarget::spawn();
+        let identity = crate::measurements::ProcessIdentity::read(target.0.id()).unwrap();
+        let control = SupervisorControl {
+            expected: identity,
+            stopped: Arc::new(AtomicBool::new(true)),
+            marker: None,
+        };
+        let destination = output.join("not-created");
+        assert_eq!(
+            attach(
+                attach_fixture_options(&destination),
+                vec![identity.pid],
+                Some(control),
+            )
+            .unwrap(),
+            130
+        );
+        assert!(!destination.exists());
+        fs::remove_dir_all(output).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_disconnect_at_readiness_stops_started_collector() {
+        use crate::collectors::CollectorAdapter;
+        use crate::measurements::{Collector, Session};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Attached;
+        impl CollectorAdapter for Attached {
+            fn id(&self) -> &'static str {
+                "fixture-disconnect-readiness"
+            }
+            fn requires_pid(&self) -> bool {
+                true
+            }
+            fn attach_pid(&self, session: &mut Session, _: u32) -> Result<(), String> {
+                static ADAPTER: StartupFixture = StartupFixture;
+                let captures = [
+                    crate::evidence::Capture::create(&session.dir.join("readiness.stdout"))?,
+                    crate::evidence::Capture::create(&session.dir.join("readiness.stderr"))?,
+                ];
+                session
+                    .collectors
+                    .push(Collector::fixture("landlock", &ADAPTER, captures));
+                Ok(())
+            }
+        }
+
+        let scope = crate::process_cleanup::test_support::Scope::new();
+        let output =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "clog-supervisor-readiness-")
+                .unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let reached = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        SUPERVISOR_READY_PAUSE.with(|slot| {
+            *slot.borrow_mut() = Some((reached.clone(), release.clone()));
+        });
+        let disconnected = stopped.clone();
+        let observer = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !reached.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let observed = reached.load(Ordering::Acquire);
+            disconnected.store(true, Ordering::Release);
+            release.store(true, Ordering::Release);
+            observed
+        });
+        static ADAPTER: Attached = Attached;
+        let mut target = AttachTarget::spawn();
+        let root = AttachedRoot::open(target.0.id()).unwrap();
+        let identity = root.identity;
+        let mut options = attach_fixture_options(&output);
+        options.collectors.clear();
+        let result = attach_selected(
+            options,
+            vec![root],
+            vec![identity],
+            Some(SupervisorControl {
+                expected: identity,
+                stopped,
+                marker: None,
+            }),
+            output.clone(),
+            output.clone(),
+            output.clone(),
+            &mut |_, measurements, _, _, _, _| {
+                let mut session = Session::start_with_collectors(measurements, &[], None)?;
+                session.add_test_adapter(&ADAPTER);
+                Ok(session)
+            },
+        );
+        assert!(observer.join().unwrap());
+        assert_eq!(result.unwrap(), 130);
+        target.assert_alive();
+        let summary = attach_fixture_summary(&output);
+        assert_eq!(summary["overall_startup_status"], "interrupted");
+        assert_eq!(summary["settlement_status"], "completed");
         scope.wait_finished();
         fs::remove_dir_all(output).unwrap();
     }

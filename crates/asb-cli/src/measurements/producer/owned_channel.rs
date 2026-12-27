@@ -14,6 +14,14 @@ pub(super) struct OwnedChannel {
 }
 
 impl OwnedChannel {
+    #[cfg(test)]
+    pub(super) fn from_test_stream(socket: UnixStream) -> Self {
+        Self {
+            socket,
+            write_closed: false,
+        }
+    }
+
     #[allow(dead_code)] // Infrastructure only; no production caller has been qualified.
     pub(super) fn raw_fd(&self) -> RawFd {
         self.socket.as_raw_fd()
