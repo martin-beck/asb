@@ -36,23 +36,41 @@ marker observer at the actual apply boundary. The marker carries a nonzero
 sequence, and begin/completed/failed phase as separate numeric values. Its
 library is opened through a retained descriptor; callers own the descriptor's
 provenance, immutability, and observer attachment. Loading it can execute code.
-An opt-in `ASB_EXPERIMENTAL_REPLAY_MARKER=1` isolated replay asks the
-controller to compile a bounded marker library into a sealed anonymous file.
+To request the supervisor observer during an experimental native-snapshot
+replay, set both opt-ins in the environment of the ASB process:
+
+```sh
+ASB_EXPERIMENTAL_SNAPSHOT_ISOLATED=1 ASB_EXPERIMENTAL_REPLAY_MARKER=1 \
+  asb run CONFIG.toml --replay --cassette RECORDING.asb.zip
+```
+
+Use a cassette containing native snapshot replay material and select both
+AppArmor and Landlock collectors in the benchmark configuration. The workload
+must support isolated snapshot custody and its toolchain and collector helpers
+must already be available. The replay mode selects the snapshot material; the
+two environment settings select isolated custody and request the observer.
+Setting only the marker variable does not switch another custody backend to
+isolated custody. Propagate both variables through any service launcher or
+privilege drop. This request is experimental and may leave observation
+unavailable without failing replay.
+
+An opted-in isolated replay asks the controller to compile a bounded marker
+library into a sealed anonymous file.
 Missing compiler, sealing support, or build errors leave it unavailable without
 failing replay. The supervisor pauses before starting handlers; a dedicated
 optional Unix socket carries the sealed descriptor and decision separately from
 replay lifecycle commands. The controller authenticates the socket peer against
 the sidecar, checks the returned sealed descriptor and pins the reported task.
-The current integration always sends DISABLE even when an observer is ready.
-It loads no library before the decision, and a failed or timed-out optional
-connection continues without a marker. The sealed-descriptor exchange has an
-offline process fixture, but has not yet been qualified across the production
-container boundary or a real workload supervisor. The retained pidfd and
-bounded handshake are diagnostic and do not prove complete custody.
+It loads no library before the decision; the marker can be enabled only after
+the pinned supervisor and both observer attachments are ready. A failed or
+timed-out optional connection continues without a marker. An offline process
+fixture and an isolated service fixture exercise parts of the exchange, but
+they do not qualify a real workload replay. The retained pidfd and bounded
+handshake are diagnostic and do not prove complete custody.
 The handshake is not authenticated root admission.
-Cross-architecture loading may fail, and collector attachment and attribution
-join are not established. No marker is enabled by normal execution. Failure to
-observe disables the marker without changing replay. The marker encloses only
+Cross-architecture loading may fail, and a qualified attribution join is not
+established. Normal execution does not request the marker. Failure to observe
+disables the marker without changing replay. The marker encloses only
 the apply call, not the guard, thaw, settlement, or late descendants; neither
 the marker nor an operation identifier proves causal ownership.
 

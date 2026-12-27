@@ -432,11 +432,18 @@ impl SettledAttempt {
         &mut self,
         observation: Option<crate::measurements::turns::NativeReplayIdentity>,
     ) {
+        let attempt = self
+            .prepared
+            .workload
+            .invocation()
+            .identity
+            .attempt_id
+            .clone();
         if let Some(session) = self.prepared.measurements.as_mut() {
-            session
-                .state::<measurements::turns::State>()
-                .borrow_mut()
-                .replay_observation = observation;
+            let state = session.state::<measurements::turns::State>();
+            let mut state = state.borrow_mut();
+            state.replay_attempt = observation.as_ref().map(|_| attempt);
+            state.replay_observation = observation;
         }
     }
     /// Finalize the requested native capsule before evaluator and workload

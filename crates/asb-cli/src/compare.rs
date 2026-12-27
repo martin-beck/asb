@@ -85,6 +85,24 @@ pub(crate) fn test_validate_collector_sources(path: &std::path::Path) -> Result<
     source::load_collectors(path, true, &mut BTreeMap::new()).map(|_| ())
 }
 
+#[cfg(test)]
+pub(crate) fn test_supervisor_run_report(path: &Path, run: &Value) -> Result<Value, Error> {
+    let (_, _, _, mut documents) =
+        source::load_collectors_for_run(path, true, &mut BTreeMap::new(), run)?;
+    source::attach_supervisor_run_observation(run, &mut documents);
+    Ok(documents
+        .remove("supervisor-observation-report")
+        .unwrap_or(Value::Null))
+}
+
+#[cfg(test)]
+pub(crate) fn test_native_replay_turn_html(path: &Path, run: &Value) -> Result<String, Error> {
+    let (_, _, _, mut documents) =
+        source::load_collectors_for_run(path, true, &mut BTreeMap::new(), run)?;
+    source::attach_supervisor_run_observation(run, &mut documents);
+    Ok(rendering::test_native_replay_turn_html(&documents))
+}
+
 use source::read_json;
 pub(crate) use source::{
     open_apparmor_capture, open_landlock_capture, read_apparmor_detail_page,
