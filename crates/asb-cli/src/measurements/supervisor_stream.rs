@@ -82,6 +82,7 @@ struct CheckedReader<R> {
     inner: R,
     hash: Sha256,
     count: u64,
+    limit: u64,
 }
 
 impl<R: Read> Read for CheckedReader<R> {
@@ -90,7 +91,7 @@ impl<R: Read> Read for CheckedReader<R> {
         self.count = self
             .count
             .checked_add(count as u64)
-            .filter(|count| *count <= MAX_DISK_BYTES as u64)
+            .filter(|count| *count <= self.limit)
             .ok_or_else(|| std::io::Error::other("supervisor spool exceeds its bound"))?;
         self.hash.update(&output[..count]);
         Ok(count)
@@ -103,7 +104,10 @@ impl<R> CheckedReader<R> {
     }
 }
 
-fn checked_reader(file: &std::fs::File) -> Result<CheckedReader<BufReader<std::fs::File>>, String> {
+fn checked_reader(
+    file: &std::fs::File,
+    limit: u64,
+) -> Result<CheckedReader<BufReader<std::fs::File>>, String> {
     let reopened = std::fs::File::open(format!(
         "/proc/self/fd/{}",
         std::os::fd::AsRawFd::as_raw_fd(file)
@@ -113,6 +117,7 @@ fn checked_reader(file: &std::fs::File) -> Result<CheckedReader<BufReader<std::f
         inner: BufReader::new(reopened),
         hash: Sha256::new(),
         count: 0,
+        limit,
     })
 }
 
@@ -134,6 +139,9 @@ fn validate_passes(
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// A single anonymous disk spool is admitted per ASB process.
 pub(crate) const MAX_DISK_BYTES: usize = 2 * 1024 * 1024 * 1024;
+pub(crate) const SPOOL_QUOTA_ENV: &str = "ASB_SUPERVISOR_SPOOL_MIB";
+const MAX_SPOOL_MIB: u64 = 16 * 1024;
+pub(crate) const MAX_SPOOL_BYTES: u64 = MAX_SPOOL_MIB * 1024 * 1024;
 pub(crate) const APPARMOR_QUOTA_ENV: &str = "ASB_SUPERVISOR_APPARMOR_CAPTURE_MIB";
 pub(crate) const LANDLOCK_QUOTA_ENV: &str = "ASB_SUPERVISOR_LANDLOCK_CAPTURE_MIB";
 pub(crate) const APPARMOR_STORED_ENV: &str = "ASB_SUPERVISOR_APPARMOR_STORED_MIB";
@@ -154,6 +162,42 @@ fn parse_quota(name: &str, value: Option<&str>, maximum: u64) -> Result<u64, Str
         return Err(format!("{name} must be an integer from 1 to {maximum} MiB"));
     }
     Ok(mib * 1024 * 1024)
+}
+
+fn parse_spool(value: Option<&str>) -> Result<usize, String> {
+    let bytes = match value {
+        None => MAX_DISK_BYTES as u64,
+        Some(value) => parse_quota(SPOOL_QUOTA_ENV, Some(value), MAX_SPOOL_MIB)?,
+    };
+    usize::try_from(bytes)
+        .map_err(|_| format!("{SPOOL_QUOTA_ENV} exceeds this platform's addressable size"))
+}
+
+pub(crate) fn spool_limit() -> Result<usize, String> {
+    match std::env::var(SPOOL_QUOTA_ENV) {
+        Ok(value) => parse_spool(Some(&value)),
+        Err(std::env::VarError::NotPresent) => parse_spool(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{SPOOL_QUOTA_ENV} must be a UTF-8 integer in MiB"))
+        }
+    }
+}
+
+pub(crate) fn spool_estimate_mib() -> u64 {
+    spool_limit().map_or(MAX_SPOOL_MIB, |bytes| (bytes as u64).div_ceil(1024 * 1024))
+}
+
+pub(crate) fn processing_budget_for(decoded_bytes: u64) -> std::time::Duration {
+    let mib = decoded_bytes.div_ceil(1024 * 1024);
+    std::time::Duration::from_secs(300u64.max(30u64.saturating_add(mib.div_ceil(8))).min(1800))
+}
+
+pub(crate) fn processing_budget() -> std::time::Duration {
+    let decoded = [APPARMOR_QUOTA_ENV, LANDLOCK_QUOTA_ENV]
+        .into_iter()
+        .map(|name| capture_quota(name).unwrap_or(MAX_DECODED_BYTES))
+        .fold(0u64, u64::saturating_add);
+    processing_budget_for(decoded)
 }
 
 pub(crate) fn capture_quota(name: &str) -> Result<u64, String> {
@@ -206,11 +250,16 @@ pub(crate) fn capture_estimate_mib() -> u64 {
     estimate_budgets_mib(budgets)
 }
 
-fn capture_space_check(apparmor: u64, landlock: u64, available: u64) -> Result<(), String> {
+fn capture_space_check(
+    apparmor: u64,
+    landlock: u64,
+    spool: u64,
+    available: u64,
+) -> Result<(), String> {
     let required = apparmor
         .saturating_add(landlock)
         .div_ceil(1024 * 1024)
-        .saturating_add((MAX_DISK_BYTES / (1024 * 1024)) as u64);
+        .saturating_add(spool.div_ceil(1024 * 1024));
     if available < required {
         return Err(format!(
             "supervisor capture needs {required} MiB for four raw streams and the disk spool, but only {available} MiB is available; lower the supervisor capture or stored quotas, or free space"
@@ -219,7 +268,10 @@ fn capture_space_check(apparmor: u64, landlock: u64, available: u64) -> Result<(
     Ok(())
 }
 
-pub(crate) fn validate_capture_space(path: &std::path::Path) -> Result<(), String> {
+pub(crate) fn validate_capture_space(path: &std::path::Path, spool: u64) -> Result<(), String> {
+    if spool == 0 || spool > MAX_SPOOL_BYTES {
+        return Err("invalid supervisor spool bound".into());
+    }
     let apparmor = capture_quota(APPARMOR_QUOTA_ENV)?;
     let landlock = capture_quota(LANDLOCK_QUOTA_ENV)?;
     let available = crate::disk_space::available_mib(path)
@@ -229,6 +281,7 @@ pub(crate) fn validate_capture_space(path: &std::path::Path) -> Result<(), Strin
     capture_space_check(
         collector_budget(apparmor, apparmor_stored),
         collector_budget(landlock, landlock_stored),
+        spool,
         available,
     )
 }
@@ -236,7 +289,8 @@ pub(crate) fn validate_capture_space(path: &std::path::Path) -> Result<(), Strin
 pub(crate) const SUMMARY_BUDGET: std::time::Duration = std::time::Duration::from_secs(34);
 
 pub(crate) fn summary_budget(bytes: u64) -> std::time::Duration {
-    agent_summary_budget(bytes).max(SUMMARY_BUDGET)
+    let mib = bytes.div_ceil(1024 * 1024);
+    std::time::Duration::from_secs(34u64.max(2u64.saturating_add(mib.div_ceil(4))).min(1800))
 }
 
 /// Bound aggregate retained stream storage within one ASB process. Contended
@@ -467,7 +521,7 @@ pub(crate) struct ReservedStream {
 enum StreamIntegrity {
     #[cfg(test)]
     Sealed,
-    Disk,
+    Disk(u64),
 }
 
 /// A producer with an unconfirmed exit may still hold its spool. Keep the
@@ -486,11 +540,11 @@ impl ReservedStream {
         }
     }
 
-    pub(crate) fn disk(file: std::fs::File, permit: StreamPermit) -> Self {
+    pub(crate) fn disk(file: std::fs::File, permit: StreamPermit, limit: u64) -> Self {
         Self {
             file,
             _permit: permit,
-            integrity: StreamIntegrity::Disk,
+            integrity: StreamIntegrity::Disk(limit),
         }
     }
 
@@ -792,16 +846,20 @@ fn summarize_with_binding(
     binding: &JoinBinding,
     integrity: StreamIntegrity,
 ) -> Result<[serde_json::Value; 2], String> {
-    match integrity {
+    let limit = match integrity {
         #[cfg(test)]
         StreamIntegrity::Sealed => {
             marker_descriptor::validate_sealed(file.as_fd(), MAX_BYTES as i64)
+                .map_err(|error| error.to_string())?;
+            MAX_BYTES as u64
         }
-        StreamIntegrity::Disk => {
-            marker_descriptor::validate_disk_stream(file.as_fd(), MAX_DISK_BYTES as i64)
+        StreamIntegrity::Disk(limit) => {
+            let bound = i64::try_from(limit).map_err(|_| "invalid supervisor spool bound")?;
+            marker_descriptor::validate_disk_stream(file.as_fd(), bound)
+                .map_err(|error| error.to_string())?;
+            limit
         }
-    }
-    .map_err(|error| error.to_string())?;
+    };
     let initial_size = file.metadata().map_err(|error| error.to_string())?.len();
     let clock = super::turns::supervisor_kernel_clock(boundaries, execution)
         .ok_or("supervisor/agent clock correspondence unavailable")?;
@@ -809,7 +867,7 @@ fn summarize_with_binding(
         SessionCounter::new(boundaries, sessions)?,
         SessionCounter::new(boundaries, sessions)?,
     ];
-    let mut reader = checked_reader(file)?;
+    let mut reader = checked_reader(file, limit)?;
     let mut head = [0; 20];
     reader
         .read_exact(&mut head)
@@ -955,6 +1013,7 @@ fn summarize_with_binding(
         &marker_joins,
         marker_quality,
         unavailable,
+        limit,
     )?;
     validate_passes(
         initial_size,
@@ -978,7 +1037,7 @@ fn summarize_with_binding(
         document["spool_consistency"] = serde_json::json!(match integrity {
             #[cfg(test)]
             StreamIntegrity::Sealed => "sealed",
-            StreamIntegrity::Disk => "unsealed-two-pass-digest-match",
+            StreamIntegrity::Disk(_) => "unsealed-two-pass-digest-match",
         });
         document
     }))
@@ -991,6 +1050,7 @@ fn summarize_marker_join(
     joins: &[MarkerJoin; 2],
     quality: [u8; 2],
     unavailable: [bool; 2],
+    limit: u64,
 ) -> Result<([serde_json::Value; 2], Fingerprint), String> {
     use super::turn_attribution::{Association, Interval, Task, Unattributed, WindowIndex};
     use std::collections::BTreeMap;
@@ -1003,7 +1063,7 @@ fn summarize_marker_join(
             .collect()
     });
     let mut counts = [JoinCounts::default(), JoinCounts::default()];
-    let mut reader = checked_reader(file)?;
+    let mut reader = checked_reader(file, limit)?;
     let mut header = [0; 20];
     reader
         .read_exact(&mut header)
@@ -1281,15 +1341,38 @@ mod tests {
                     .contains(APPARMOR_STORED_ENV)
             );
         }
-        assert!(capture_space_check(4 * mib, 6 * mib, 2058).is_ok());
+        assert!(capture_space_check(4 * mib, 6 * mib, MAX_DISK_BYTES as u64, 2058).is_ok());
         assert_eq!(
             estimate_budgets_mib([(4 * mib, mib), (3 * mib, 2 * mib)]),
             10
         );
         assert!(
-            capture_space_check(4 * mib, 6 * mib, 2057)
+            capture_space_check(4 * mib, 6 * mib, MAX_DISK_BYTES as u64, 2057)
                 .unwrap_err()
                 .contains("2058 MiB")
+        );
+        assert_eq!(parse_spool(None).unwrap(), MAX_DISK_BYTES);
+        match usize::try_from(8192 * mib) {
+            Ok(expected) => assert_eq!(parse_spool(Some("8192")).unwrap(), expected),
+            Err(_) => assert!(parse_spool(Some("8192")).is_err()),
+        }
+        for value in ["0", "16385", "bad"] {
+            assert!(parse_spool(Some(value)).is_err());
+        }
+        assert!(capture_space_check(4 * mib, 6 * mib, 8 * mib, 18).is_ok());
+        assert!(capture_space_check(4 * mib, 6 * mib, 8 * mib, 17).is_err());
+        assert_eq!(
+            processing_budget_for(0),
+            std::time::Duration::from_secs(300)
+        );
+        assert_eq!(
+            processing_budget_for(u64::MAX),
+            std::time::Duration::from_secs(1800)
+        );
+        assert_eq!(summary_budget(0), std::time::Duration::from_secs(34));
+        assert_eq!(
+            summary_budget(u64::MAX),
+            std::time::Duration::from_secs(1800)
         );
     }
 
@@ -1540,7 +1623,7 @@ mod tests {
             &sessions,
             &execution,
             &JoinBinding::default(),
-            StreamIntegrity::Disk,
+            StreamIntegrity::Disk(MAX_SPOOL_BYTES),
         )
         .unwrap();
         assert_eq!(result[0]["observed"], count);
@@ -1615,7 +1698,7 @@ mod tests {
             &sessions,
             &execution,
             &JoinBinding::default(),
-            StreamIntegrity::Disk,
+            StreamIntegrity::Disk(MAX_SPOOL_BYTES),
         )
         .unwrap();
         let elapsed = start.elapsed();
@@ -1739,7 +1822,7 @@ mod tests {
             &sessions,
             &execution,
             &JoinBinding::default(),
-            StreamIntegrity::Disk,
+            StreamIntegrity::Disk(MAX_SPOOL_BYTES),
         )
         .unwrap();
         assert_eq!(result[0]["status"], "unavailable");
@@ -1812,7 +1895,7 @@ mod tests {
             &sessions,
             &execution,
             &JoinBinding::default(),
-            StreamIntegrity::Disk,
+            StreamIntegrity::Disk(MAX_SPOOL_BYTES),
         )
         .unwrap();
         eprintln!(
@@ -1879,7 +1962,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut first = checked_reader(&file).unwrap();
+        let mut first = checked_reader(&file, 100).unwrap();
         std::io::copy(&mut first, &mut std::io::sink()).unwrap();
         let first = first.fingerprint();
         let mut writer = std::fs::OpenOptions::new()
@@ -1888,11 +1971,89 @@ mod tests {
             .unwrap();
         writer.write_all(b"AB").unwrap();
         drop(writer);
-        let mut second = checked_reader(&file).unwrap();
+        let mut second = checked_reader(&file, 100).unwrap();
         std::io::copy(&mut second, &mut std::io::sink()).unwrap();
         assert!(validate_passes(8, 8, first, second.fingerprint()).is_err());
         assert!(validate_passes(8, 9, first, first).is_err());
         assert!(validate_passes(8, 8, first, first).is_ok());
+    }
+
+    #[test]
+    fn disk_spool_rechecks_admitted_limit_after_growth() {
+        use std::os::fd::{AsFd, AsRawFd};
+        let directory = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = marker_descriptor::disk_section_stream_until(
+            &directory,
+            8,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            |output| {
+                output
+                    .write_all(b"abcdefgh")
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+        assert!(marker_descriptor::validate_disk_stream(file.as_fd(), 8).is_ok());
+        assert!(marker_descriptor::validate_disk_stream(file.as_fd(), 7).is_err());
+        std::io::copy(&mut checked_reader(&file, 8).unwrap(), &mut std::io::sink()).unwrap();
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .unwrap();
+        writer.write_all(b"i").unwrap();
+        assert!(
+            std::io::copy(&mut checked_reader(&file, 8).unwrap(), &mut std::io::sink()).is_err()
+        );
+        assert!(marker_descriptor::validate_disk_stream(file.as_fd(), 8).is_err());
+    }
+
+    #[test]
+    fn stalled_disk_summary_holds_admitted_reservation() {
+        if std::env::var_os("ASB_TEST_STALLED_DISK_SUMMARY").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "measurements::supervisor_stream::tests::stalled_disk_summary_holds_admitted_reservation"])
+                .env("ASB_TEST_STALLED_DISK_SUMMARY", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let directory = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = marker_descriptor::disk_section_stream_until(
+            &directory,
+            8,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            |output| {
+                output
+                    .write_all(b"abcdefgh")
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+        let reserved = ReservedStream::disk(file, StreamPermit::acquire_for_test(), 8);
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let (entered, entered_rx) = std::sync::mpsc::channel::<()>();
+        let result = wait_bounded(
+            std::time::Instant::now() + std::time::Duration::from_millis(100),
+            move || {
+                let _reserved = reserved;
+                entered.send(()).unwrap();
+                blocked.recv().unwrap();
+            },
+        );
+        assert!(result.is_err());
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(StreamPermit::try_acquire().is_none());
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while StreamPermit::try_acquire().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -1935,7 +2096,7 @@ mod tests {
             &sessions,
             &execution,
             &JoinBinding::default(),
-            StreamIntegrity::Disk,
+            StreamIntegrity::Disk(MAX_SPOOL_BYTES),
         )
         .unwrap();
         assert_eq!(result[0]["status"], "unavailable");
@@ -2534,6 +2695,55 @@ mod tests {
         let result = summarize(&stream, target, &boundaries, &sessions, &execution).unwrap();
         assert_eq!(result[0]["status"], "unavailable");
         assert_eq!(result[1]["observed"], 0);
+    }
+
+    #[test]
+    fn disk_spool_capacity_preserves_collector_fairness() {
+        let directory =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-spool-fair-").unwrap();
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let item = SupervisorHookObservation {
+            sequence: 1,
+            pid: 42,
+            tid: 42,
+            generation: 1,
+            leader_generation: 1,
+            hook_id: 7,
+            entry_ns: 11,
+            exit_ns: 12,
+        };
+        let totals = serde_json::json!({"hook_totals":{"observed":0},
+            "quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"});
+        let file = marker_descriptor::disk_section_stream_until(
+            &directory,
+            87,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+            |output| {
+                header(output, target)?;
+                section(output, 0, |output| event(output, 0, &item))?;
+                section(output, 1, |output| collector_end(output, 1, &totals))?;
+                end(output)
+            },
+        )
+        .unwrap();
+        let (boundaries, sessions, execution) = fixture();
+        let result = summarize_with_binding(
+            &file,
+            target,
+            &boundaries,
+            &sessions,
+            &execution,
+            &JoinBinding::default(),
+            StreamIntegrity::Disk(MAX_SPOOL_BYTES),
+        )
+        .unwrap();
+        assert_eq!(result[0]["status"], "unavailable");
+        assert_eq!(result[1]["observed"], 0);
+        drop(file);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

@@ -171,7 +171,7 @@ fn supervisor_spool_mib(
         && isolated == Some(std::ffi::OsStr::new("1"))
         && marker == Some(std::ffi::OsStr::new("1"))
     {
-        (crate::measurements::supervisor_stream::MAX_DISK_BYTES / (1024 * 1024)) as u64
+        crate::measurements::supervisor_stream::spool_estimate_mib()
     } else {
         0
     }
