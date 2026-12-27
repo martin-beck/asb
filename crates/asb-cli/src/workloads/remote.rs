@@ -429,6 +429,8 @@ impl SupervisorCollector {
         use std::os::unix::fs::OpenOptionsExt;
         use std::process::Stdio;
 
+        crate::measurements::supervisor_stream::validate_capture_space(capture)?;
+
         let pid = event["pid"]
             .as_u64()
             .and_then(|v| u32::try_from(v).ok())

@@ -42,6 +42,12 @@ the selected collectors' missing or stale helpers using ASB's existing tool
 installer. This writes persistent files to the configured tools directory,
 which may be outside the project root. It does not install system packages,
 change kernel or boot settings, configure sudo, or modify AppArmor profiles.
+In structured setup previews, a remediation's `command` is an argument array
+that must be run with its `working_directory` as the current directory. A null
+`working_directory` means no initialized project was selected, so initialize
+the intended project before using the command. Do not execute advisory
+commands automatically; their individual privilege and persistence flags
+describe their effects.
 When a helper is missing or stale, its check also reports missing build tools
 and headers it can detect without compiling. If `apt-get` or `dnf` is on PATH,
 it shows distribution-qualified package commands for review (including

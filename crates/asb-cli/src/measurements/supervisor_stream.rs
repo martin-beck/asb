@@ -66,6 +66,66 @@ fn validate_passes(
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// A single anonymous disk spool is admitted per ASB process.
 pub(crate) const MAX_DISK_BYTES: usize = 2 * 1024 * 1024 * 1024;
+pub(crate) const APPARMOR_QUOTA_ENV: &str = "ASB_SUPERVISOR_APPARMOR_CAPTURE_MIB";
+pub(crate) const LANDLOCK_QUOTA_ENV: &str = "ASB_SUPERVISOR_LANDLOCK_CAPTURE_MIB";
+const DEFAULT_QUOTA_MIB: u64 = 1024;
+const MAX_QUOTA_MIB: u64 = 4096;
+
+fn parse_quota(name: &str, value: Option<&str>) -> Result<u64, String> {
+    let mib = match value {
+        None => DEFAULT_QUOTA_MIB,
+        Some(value) => value
+            .parse::<u64>()
+            .map_err(|_| format!("{name} must be an integer from 1 to {MAX_QUOTA_MIB} MiB"))?,
+    };
+    if !(1..=MAX_QUOTA_MIB).contains(&mib) {
+        return Err(format!(
+            "{name} must be an integer from 1 to {MAX_QUOTA_MIB} MiB"
+        ));
+    }
+    Ok(mib * 1024 * 1024)
+}
+
+pub(crate) fn capture_quota(name: &str) -> Result<u64, String> {
+    match std::env::var(name) {
+        Ok(value) => parse_quota(name, Some(&value)),
+        Err(std::env::VarError::NotPresent) => parse_quota(name, None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{name} must be a UTF-8 integer in MiB"))
+        }
+    }
+}
+
+pub(crate) fn capture_estimate_mib() -> u64 {
+    [APPARMOR_QUOTA_ENV, LANDLOCK_QUOTA_ENV]
+        .into_iter()
+        .map(|name| capture_quota(name).unwrap_or(MAX_QUOTA_MIB * 1024 * 1024))
+        .fold(0u64, |total, bytes| {
+            total.saturating_add(bytes.div_ceil(1024 * 1024).saturating_mul(2))
+        })
+}
+
+fn capture_space_check(apparmor: u64, landlock: u64, available: u64) -> Result<(), String> {
+    let required = apparmor
+        .saturating_add(landlock)
+        .saturating_mul(2)
+        .div_ceil(1024 * 1024)
+        .saturating_add((MAX_DISK_BYTES / (1024 * 1024)) as u64);
+    if available < required {
+        return Err(format!(
+            "supervisor capture needs {required} MiB for four raw streams and the disk spool, but only {available} MiB is available; lower {APPARMOR_QUOTA_ENV} or {LANDLOCK_QUOTA_ENV}, or free space"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_capture_space(path: &std::path::Path) -> Result<(), String> {
+    let apparmor = capture_quota(APPARMOR_QUOTA_ENV)?;
+    let landlock = capture_quota(LANDLOCK_QUOTA_ENV)?;
+    let available = crate::disk_space::available_mib(path)
+        .ok_or("cannot check free space for supervisor capture")?;
+    capture_space_check(apparmor, landlock, available)
+}
 // Small captures keep a minimum budget; larger captures scale up to five minutes.
 pub(crate) const SUMMARY_BUDGET: std::time::Duration = std::time::Duration::from_secs(34);
 
@@ -167,6 +227,61 @@ pub(crate) fn project_bounded<T: Send + 'static>(
         let _permit = permit;
         work()
     })
+}
+
+/// Distinguish rejection before ownership transfer from a running worker.
+pub(crate) fn project_bounded_owned<T: Send + 'static, O: Send + 'static>(
+    deadline: std::time::Instant,
+    owner: O,
+    work: impl FnOnce(O) -> T + Send + 'static,
+) -> Result<T, (String, Option<O>)> {
+    if crate::interruption::requested() || std::time::Instant::now() >= deadline {
+        return Err((
+            "supervisor projection unavailable after deadline or interruption".into(),
+            Some(owner),
+        ));
+    }
+    let Some(permit) = ProjectionPermit::try_acquire() else {
+        return Err(("optional supervisor projection busy".into(), Some(owner)));
+    };
+    // The slot remains recoverable if spawning the thread itself fails.
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some((owner, permit, work))));
+    let worker_slot = slot.clone();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    if let Err(error) = std::thread::Builder::new()
+        .name("asb-supervisor-projection".into())
+        .spawn(move || {
+            let (owner, _permit, work) = worker_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("projection worker owns slot");
+            let _ = sender.send(work(owner));
+        })
+    {
+        let (owner, _, _) = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("failed spawn retains slot");
+        return Err((error.to_string(), Some(owner)));
+    }
+    loop {
+        if crate::interruption::requested() {
+            return Err(("supervisor summary interrupted".into(), None));
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(("supervisor summary deadline exceeded".into(), None));
+        }
+        match receiver.recv_timeout(remaining.min(std::time::Duration::from_millis(50))) {
+            Ok(value) => return Ok(value),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(("supervisor summary worker exited".into(), None));
+            }
+        }
+    }
 }
 
 impl AgentSummaryPermit {
@@ -978,10 +1093,76 @@ pub(crate) fn wait_bounded<T: Send + 'static>(
     }
 }
 
+/// Start cleanup even if the caller is interrupted; custody stays with the
+/// worker until it returns, while the caller waits for at most the deadline.
+pub(crate) fn cleanup_bounded<O: Send + 'static>(
+    deadline: std::time::Instant,
+    owner: O,
+    work: impl FnOnce(O) + Send + 'static,
+) -> Result<(), (String, Option<O>)> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some((owner, work))));
+    let worker_slot = slot.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("asb-supervisor-cleanup".into())
+        .spawn(move || {
+            let (owner, work) = worker_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("cleanup worker owns slot");
+            work(owner);
+            let _ = sender.send(());
+        })
+    {
+        let (owner, _) = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("failed spawn retains cleanup");
+        return Err((error.to_string(), Some(owner)));
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    receiver
+        .recv_timeout(remaining)
+        .map_err(|error| (error.to_string(), None))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::measurements::turns::{self, Turn};
+
+    #[test]
+    fn supervisor_capture_quotas_are_bounded_and_independent() {
+        assert_eq!(
+            parse_quota(APPARMOR_QUOTA_ENV, None).unwrap(),
+            1024 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_quota(LANDLOCK_QUOTA_ENV, Some("2048")).unwrap(),
+            2048 * 1024 * 1024
+        );
+        for value in ["0", "4097", "-1", "bad", ""] {
+            assert!(
+                parse_quota(APPARMOR_QUOTA_ENV, Some(value))
+                    .unwrap_err()
+                    .contains(APPARMOR_QUOTA_ENV)
+            );
+            assert!(
+                parse_quota(LANDLOCK_QUOTA_ENV, Some(value))
+                    .unwrap_err()
+                    .contains(LANDLOCK_QUOTA_ENV)
+            );
+        }
+        let mib = 1024 * 1024;
+        assert!(capture_space_check(2 * mib, 3 * mib, 2058).is_ok());
+        assert!(
+            capture_space_check(2 * mib, 3 * mib, 2057)
+                .unwrap_err()
+                .contains("2058 MiB")
+        );
+    }
 
     #[test]
     fn stalled_summary_is_bounded_and_late_result_is_not_published() {

@@ -216,6 +216,10 @@ pub(crate) enum PipeEofObservation {
 }
 
 impl Completion {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn eventual_custody_receipt(&self) -> Option<Arc<AtomicBool>> {
+        self.custody_receipt.clone()
+    }
     #[allow(dead_code)] // Prerequisite for the separately reviewed supervisor path.
     pub(crate) fn pipe_eof_observation(&self) -> PipeEofObservation {
         if self.pump_joined && self.both_pipe_eofs_observed {
@@ -344,6 +348,16 @@ enum SpawnMode {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) struct PreparedOwnedChannel(OwnedChannel, std::process::Stdio);
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(super) struct SpawnCustody {
+    pub(super) safe_to_release: bool,
+    pub(super) receipt: Option<Arc<AtomicBool>>,
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) enum StartupPoll {
     Running,
     PrincipalExited,
@@ -428,6 +442,18 @@ enum Active {
     Snapshot(ProcessTreeSnapshot),
 }
 impl Producer {
+    #[cfg(target_os = "linux")]
+    pub(super) fn validate_policy(policy: Policy) -> Result<(), String> {
+        if policy.stream_bytes == 0
+            || policy.stream_bytes > MAX_STREAM_BYTES
+            || policy
+                .graceful
+                .is_some_and(|grace| grace.is_zero() || grace > MAX_GRACEFUL_STOP_BUDGET)
+        {
+            return Err("invalid collector capture policy".into());
+        }
+        Ok(())
+    }
     #[cfg(test)]
     pub(super) fn snapshot(snapshot: ProcessTreeSnapshot) -> Self {
         Self {
@@ -467,6 +493,29 @@ impl Producer {
             dependency,
             startup_timeout,
             SpawnMode::Ordinary,
+            #[cfg(target_os = "linux")]
+            (None, None),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn spawn_with_reserved_custody(
+        command: &mut Command,
+        route: crate::launch::CommandRoute,
+        policy: Policy,
+        files: [File; 2],
+        startup_timeout: Duration,
+        custody: &mut SpawnCustody,
+    ) -> Result<Self, String> {
+        Self::spawn_inner(
+            command,
+            route,
+            policy,
+            files,
+            None,
+            Some(startup_timeout),
+            SpawnMode::Ordinary,
+            (None, Some(custody)),
         )
     }
 
@@ -485,6 +534,7 @@ impl Producer {
             None,
             None,
             SpawnMode::RetryBusyExecutable,
+            (None, None),
         )
     }
 
@@ -507,9 +557,44 @@ impl Producer {
             dependency,
             startup_timeout,
             SpawnMode::OwnedChannel,
+            (None, None),
         )
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn prepare_owned_channel() -> Result<PreparedOwnedChannel, String> {
+        #[cfg(test)]
+        if TEST_CHANNEL_PAIR_FAILURE.with(|fault| fault.replace(false)) {
+            return Err("injected owned channel failure".into());
+        }
+        OwnedChannel::pair()
+            .map(|(parent, child)| PreparedOwnedChannel(parent, child))
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn spawn_with_prepared_owned_channel(
+        command: &mut Command,
+        route: crate::launch::CommandRoute,
+        policy: Policy,
+        files: [File; 2],
+        startup_timeout: Duration,
+        channel: PreparedOwnedChannel,
+        custody: &mut SpawnCustody,
+    ) -> Result<Self, String> {
+        Self::spawn_inner(
+            command,
+            route,
+            policy,
+            files,
+            None,
+            Some(startup_timeout),
+            SpawnMode::OwnedChannel,
+            (Some(channel), Some(custody)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn spawn_inner(
         command: &mut Command,
         route: crate::launch::CommandRoute,
@@ -518,24 +603,28 @@ impl Producer {
         dependency: Option<Arc<dyn Send + Sync>>,
         startup_timeout: Option<Duration>,
         mode: SpawnMode,
+        #[cfg(target_os = "linux")] prepared: (
+            Option<PreparedOwnedChannel>,
+            Option<&mut SpawnCustody>,
+        ),
     ) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         {
+            let (prepared_channel, mut custody) = prepared;
+            if let Some(custody) = custody.as_deref_mut() {
+                custody.safe_to_release = true;
+            }
             let request_channel = matches!(mode, SpawnMode::OwnedChannel);
             let retry_busy_exec = matches!(mode, SpawnMode::RetryBusyExecutable);
             // Privileged launchers may suppress forwarding a targeted SIGINT
             // when the sender and their child share a process group.
             command.env("ASB_GATE_SEPARATE_PRINCIPAL_GROUP", "1");
-            if policy.stream_bytes == 0
-                || policy.stream_bytes > MAX_STREAM_BYTES
-                || policy
-                    .graceful
-                    .is_some_and(|grace| grace.is_zero() || grace > MAX_GRACEFUL_STOP_BUDGET)
-            {
-                return Err("invalid collector capture policy".into());
-            }
+            Self::validate_policy(policy)?;
             let channel = if request_channel {
-                let (parent, child) = OwnedChannel::pair().map_err(|error| error.to_string())?;
+                let PreparedOwnedChannel(parent, child) = match prepared_channel {
+                    Some(channel) => channel,
+                    None => Self::prepare_owned_channel()?,
+                };
                 command.stdin(child);
                 command.env(crate::process_gate::COLLECTOR_CHANNEL_STDIN, "1");
                 Some(parent)
@@ -575,6 +664,9 @@ impl Producer {
                 command.env_remove(crate::process_gate::COLLECTOR_CHANNEL_STDIN);
             }
             let gate = gate.map_err(|error| error.to_string())?;
+            if let Some(custody) = custody.as_deref_mut() {
+                custody.safe_to_release = false;
+            }
             let stopped = Arc::new(AtomicBool::new(false));
             let request = Arc::clone(&stopped);
             let principal_state = Arc::new(AtomicU32::new(0));
@@ -697,10 +789,18 @@ impl Producer {
                                 }
                             }
                         });
+                    if cleanup.is_none()
+                        && let Some(custody) = custody.as_deref_mut()
+                    {
+                        custody.safe_to_release = true;
+                    }
                     if let Some(cleanup) = &cleanup {
                         let context = STARTUP_CUSTODY.with(|slot| slot.borrow().clone());
                         if let Some(context) = context {
                             let receipt = gate.retain_until_reaped();
+                            if let Some(custody) = custody {
+                                custody.receipt = receipt.clone();
+                            }
                             let mut failure = context
                                 .failure
                                 .lock()
@@ -1274,6 +1374,11 @@ impl Producer {
             _ => None,
         }
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    pub(super) static TEST_CHANNEL_PAIR_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 impl Drop for Producer {
     fn drop(&mut self) {
