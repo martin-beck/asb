@@ -748,8 +748,10 @@ impl CollectorAdapter for LandlockCoreCollector {
                 measurements::supervisor_stream::project_bounded(deadline, move || {
                     let _owner = owner;
                     capture.verify_stopped()?;
-                    let observation =
-                        supervisor_hook_totals(std::io::BufReader::new(capture.reader()?), target)?;
+                    let observation = supervisor_hook_totals(
+                        std::io::BufReader::new(capture.supervisor_reader()?),
+                        target,
+                    )?;
                     capture.verify_stopped()?;
                     Ok::<_, String>(observation)
                 })??;
@@ -1630,64 +1632,75 @@ impl measurements::Session {
         if self.replay_marker_descriptor.is_some() {
             command.args(["--replay-marker-fd", "--boundary-stdin"]);
         }
-        let captures = [
+        #[allow(unused_mut)] // Only Linux supervisor capture selects compression.
+        let mut captures = [
             crate::evidence::Capture::create(&self.dir.join("landlock.stdout"))?,
             crate::evidence::Capture::create(&self.dir.join("landlock.stderr"))?,
         ];
         #[cfg(target_os = "linux")]
         let supervisor_quota = self.state::<CoreState>().borrow().capture_quota;
         #[cfg(target_os = "linux")]
-        let mut collector = if channel {
-            let policy = measurements::ProducerPolicy {
-                stream_bytes: supervisor_quota
-                    .unwrap_or(CORE_ADAPTER.producer_policy(CORE_ADAPTER.id()).stream_bytes),
-                ..CORE_ADAPTER.producer_policy(CORE_ADAPTER.id())
-            };
-            if supervisor_quota.is_some() {
-                measurements::Collector::spawn_with_boundary_channel_reserved(
-                    CORE_ADAPTER.id(),
-                    &CORE_ADAPTER,
-                    command,
-                    route,
-                    captures,
-                    std::time::Duration::from_secs(15),
-                    policy,
-                )?
-            } else {
-                measurements::Collector::spawn_with_boundary_channel(
-                    CORE_ADAPTER.id(),
-                    &CORE_ADAPTER,
-                    command,
-                    route,
-                    captures,
-                    std::time::Duration::from_secs(15),
-                    policy,
-                )?
-            }
-        } else if let Some(stream_bytes) = supervisor_quota {
-            let policy = measurements::ProducerPolicy {
-                stream_bytes,
-                ..CORE_ADAPTER.producer_policy(CORE_ADAPTER.id())
-            };
-            measurements::Collector::spawn_with_startup_timeout_and_policy_reserved(
-                CORE_ADAPTER.id(),
-                &CORE_ADAPTER,
-                command,
-                route,
-                captures,
-                std::time::Duration::from_secs(15),
-                policy,
-            )?
-        } else {
-            measurements::Collector::spawn_with_startup_timeout(
-                CORE_ADAPTER.id(),
-                &CORE_ADAPTER,
-                command,
-                route,
-                captures,
-                std::time::Duration::from_secs(15),
-            )?
-        };
+        if supervisor_quota.is_some() {
+            captures[0].set_supervisor_compressed(core_protocol::SUPERVISOR_READINESS_BYTES as u64);
+        }
+        #[cfg(target_os = "linux")]
+        let mut collector = measurements::with_supervisor_compression(
+            supervisor_quota.map(|_| core_protocol::SUPERVISOR_READINESS_BYTES as u64),
+            || {
+                if channel {
+                    let policy = measurements::ProducerPolicy {
+                        stream_bytes: supervisor_quota.unwrap_or(
+                            CORE_ADAPTER.producer_policy(CORE_ADAPTER.id()).stream_bytes,
+                        ),
+                        ..CORE_ADAPTER.producer_policy(CORE_ADAPTER.id())
+                    };
+                    if supervisor_quota.is_some() {
+                        measurements::Collector::spawn_with_boundary_channel_reserved(
+                            CORE_ADAPTER.id(),
+                            &CORE_ADAPTER,
+                            command,
+                            route,
+                            captures,
+                            std::time::Duration::from_secs(15),
+                            policy,
+                        )
+                    } else {
+                        measurements::Collector::spawn_with_boundary_channel(
+                            CORE_ADAPTER.id(),
+                            &CORE_ADAPTER,
+                            command,
+                            route,
+                            captures,
+                            std::time::Duration::from_secs(15),
+                            policy,
+                        )
+                    }
+                } else if let Some(stream_bytes) = supervisor_quota {
+                    let policy = measurements::ProducerPolicy {
+                        stream_bytes,
+                        ..CORE_ADAPTER.producer_policy(CORE_ADAPTER.id())
+                    };
+                    measurements::Collector::spawn_with_startup_timeout_and_policy_reserved(
+                        CORE_ADAPTER.id(),
+                        &CORE_ADAPTER,
+                        command,
+                        route,
+                        captures,
+                        std::time::Duration::from_secs(15),
+                        policy,
+                    )
+                } else {
+                    measurements::Collector::spawn_with_startup_timeout(
+                        CORE_ADAPTER.id(),
+                        &CORE_ADAPTER,
+                        command,
+                        route,
+                        captures,
+                        std::time::Duration::from_secs(15),
+                    )
+                }
+            },
+        )?;
         #[cfg(target_os = "linux")]
         if let Some(marker) = self.replay_marker_descriptor.as_ref() {
             use std::os::fd::AsFd;
