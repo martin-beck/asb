@@ -804,7 +804,9 @@ impl CollectorAdapter for LandlockCoreCollector {
             .ok_or("Landlock raw capture unavailable")?;
         let mut counter =
             measurements::turn_attribution::SessionCounter::new(boundaries, sessions)?;
-        let mut candidates = callbacks.map(measurements::callback_windows::CandidateCounter::new);
+        let mut candidates = callbacks.map(|projection| {
+            measurements::callback_windows::CandidateCounter::new(projection, sessions)
+        });
         let mut observed = 0u64;
         let summary = core_protocol::visit_with_losses(
             std::io::BufReader::new(capture.reader()?),
@@ -829,7 +831,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         let mut document = counter.document("landlock");
         document["callback_candidates"] = candidates.map_or_else(
             || serde_json::json!({"schema_version":1,"status":"unavailable"}),
-            |counter| counter.document(),
+            |counter| counter.bounded_document(),
         );
         document["publication"] = serde_json::json!(publication);
         document["capture_quality"] = serde_json::json!({

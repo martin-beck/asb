@@ -400,10 +400,18 @@ mod tests {
     #[test]
     fn callback_candidates_require_current_published_session_turn() {
         let token = "current";
-        let (boundaries, timeline) = temporal_timeline_fixture(token);
-        let mut documents = BTreeMap::from([
+        let (boundaries, timeline, evidence, candidates) =
+            crate::measurements::callback_windows::tests::report_fixture(token);
+        assert_eq!(candidates["delegated_quality"], "partial");
+        assert_eq!(
+            candidates["candidates"][0]["operation"],
+            "session-2-turn-1-tool-1"
+        );
+        assert_eq!(candidates["incomplete_turn"], 1);
+        let base = BTreeMap::from([
             ("agent-turns".into(), boundaries),
             ("agent-sessions".into(), timeline),
+            ("callback-window-evidence".into(), evidence),
             (
                 "turn-measurements".into(),
                 serde_json::json!({"session_temporal_publication":token}),
@@ -411,27 +419,137 @@ mod tests {
             (
                 "apparmor-session-temporal".into(),
                 serde_json::json!({"publication":token,
-                "status":"temporal-observation","by_session_turn":[],"callback_candidates":{
-                    "status":"candidate-temporal-observation","candidates":[{"session":1,"turn":1}]}}),
+                "status":"temporal-observation","by_session_turn":[],"callback_candidates":candidates}),
             ),
         ]);
         let run = serde_json::json!({"session_temporal_publication":token});
+        let mut documents = base.clone();
         validate_session_temporal_publication(&mut documents, Some(&run));
         assert_eq!(
             documents["apparmor-session-temporal"]["callback_candidates"]["status"],
             "candidate-temporal-observation"
         );
-        documents.get_mut("apparmor-session-temporal").unwrap()["callback_candidates"]["candidates"]
-            [0]["session"] = 2.into();
-        validate_session_temporal_publication(&mut documents, Some(&run));
-        assert_eq!(
-            documents["apparmor-session-temporal"]["callback_candidates"]["status"],
-            "unavailable"
+        for case in [
+            "wrong-session",
+            "wrong-turn",
+            "stale-operation",
+            "private",
+            "missing",
+            "malformed",
+            "stale-evidence",
+        ] {
+            let mut documents = base.clone();
+            match case {
+                "wrong-session" => {
+                    documents.get_mut("apparmor-session-temporal").unwrap()["callback_candidates"]
+                        ["candidates"][0]["session"] = 1.into()
+                }
+                "wrong-turn" => {
+                    documents.get_mut("apparmor-session-temporal").unwrap()["callback_candidates"]
+                        ["candidates"][0]["turn"] = 2.into()
+                }
+                "stale-operation" => {
+                    documents.get_mut("apparmor-session-temporal").unwrap()["callback_candidates"]
+                        ["candidates"][0]["operation"] = "session-2-turn-1-tool-2".into()
+                }
+                "private" => {
+                    documents.get_mut("apparmor-session-temporal").unwrap()["callback_candidates"]
+                        ["candidates"][0]["operation"] = "private-secret-value".into()
+                }
+                "missing" => {
+                    documents.remove("callback-window-evidence");
+                }
+                "malformed" => {
+                    documents.get_mut("callback-window-evidence").unwrap()["delegated"]["unexpected"] =
+                        true.into()
+                }
+                _ => {
+                    documents.get_mut("callback-window-evidence").unwrap()["publication"] =
+                        "old".into()
+                }
+            }
+            validate_session_temporal_publication(&mut documents, Some(&run));
+            assert_eq!(
+                documents["apparmor-session-temporal"]["callback_candidates"]["status"],
+                "unavailable",
+                "{case}"
+            );
+            assert_eq!(
+                documents["apparmor-session-temporal"]["status"], "temporal-observation",
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn callback_candidates_actual_loader_and_report_reject_private_and_stale_sources() {
+        use serde_json::json;
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-callback-load-")
+            .unwrap();
+        let (boundaries, timeline, evidence, candidates) =
+            crate::measurements::callback_windows::tests::report_fixture("current");
+        let write =
+            |name: &str, value: &Value| fs::write(root.join(name), value.to_string()).unwrap();
+        write(
+            "run.json",
+            &json!({"session_temporal_publication":"current"}),
         );
-        assert_eq!(
-            documents["apparmor-session-temporal"]["status"],
-            "temporal-observation"
+        write(
+            "turn-measurements.json",
+            &json!({"session_temporal_publication":"current"}),
         );
+        write("agent-turns.json", &boundaries);
+        write("agent-sessions.json", &timeline);
+        write("callback-window-evidence.json", &evidence);
+        let mut summary = json!({"schema_version":1,"collector":"apparmor","status":"temporal-observation",
+            "publication":"current","observed":0,"outside_observed_windows":0,"boundary":0,
+            "overlapping_windows":0,"invalid_clock_or_interval":0,"by_session_turn":[],"callback_candidates":candidates});
+        write("apparmor-session-temporal.json", &summary);
+        let render = || {
+            let documents = load_collectors(&root, true, &mut BTreeMap::new())
+                .unwrap()
+                .3;
+            super::super::rendering::render_session_temporal_summaries(&documents)
+        };
+        let html = render();
+        assert!(html.contains("session-2-turn-1-tool-1"));
+        assert!(html.contains("incomplete turn: 1"));
+        let valid_html = super::super::rendering::render_session_temporal_summaries(
+            &load_collectors_for_run(
+                &root,
+                true,
+                &mut BTreeMap::new(),
+                &json!({"session_temporal_publication":"current"}),
+            )
+            .unwrap()
+            .3,
+        );
+        assert!(valid_html.contains("session-2-turn-1-tool-1"));
+        let stale_run_html = super::super::rendering::render_session_temporal_summaries(
+            &load_collectors_for_run(
+                &root,
+                true,
+                &mut BTreeMap::new(),
+                &json!({"session_temporal_publication":"other"}),
+            )
+            .unwrap()
+            .3,
+        );
+        assert!(!stale_run_html.contains("session-2-turn-1-tool-1"));
+        summary["callback_candidates"]["candidates"][0]["operation"] =
+            "private-secret-value".into();
+        write("apparmor-session-temporal.json", &summary);
+        let html = render();
+        assert!(!html.contains("private-secret-value"));
+        assert!(html.contains("Callback candidate observations unavailable or invalid"));
+        summary["callback_candidates"]["candidates"][0]["operation"] =
+            "session-2-turn-1-tool-1".into();
+        write("apparmor-session-temporal.json", &summary);
+        let mut stale = evidence.clone();
+        stale["publication"] = "old".into();
+        write("callback-window-evidence.json", &stale);
+        assert!(!render().contains("session-2-turn-1-tool-1"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1626,7 +1744,6 @@ fn load_attempt(
     }
     let (series, host_metadata, components, mut collector_documents) =
         load_collectors_for_run(&measurement_dir, measured, &mut metrics, &run_value)?;
-    validate_session_temporal_publication(&mut collector_documents, Some(&run_value));
     collector_documents.remove("agent-sessions");
     attach_supervisor_run_observation(&run_value, &mut collector_documents);
     super::analysis::regenerate(&mut collector_documents, &mut metrics)?;
@@ -2284,6 +2401,12 @@ fn validate_session_temporal_publication(
     let run_publication = run
         .and_then(|value| value.get("session_temporal_publication"))
         .and_then(Value::as_str);
+    let boundaries = documents
+        .get("agent-turns")
+        .and_then(|value| {
+            serde_json::from_value::<crate::measurements::turns::Boundaries>(value.clone()).ok()
+        })
+        .filter(|boundaries| boundaries.validate(Some(boundaries.total_turns)).is_ok());
     let timeline = documents
         .get("agent-sessions")
         .and_then(|value| {
@@ -2291,16 +2414,18 @@ fn validate_session_temporal_publication(
                 .ok()
         })
         .filter(|timeline| {
-            documents
-                .get("agent-turns")
-                .and_then(|value| {
-                    serde_json::from_value::<crate::measurements::turns::Boundaries>(value.clone())
-                        .ok()
-                })
-                .is_some_and(|boundaries| {
-                    boundaries.validate(Some(boundaries.total_turns)).is_ok()
-                        && timeline.temporal_windows(&boundaries).is_ok()
-                })
+            boundaries
+                .as_ref()
+                .is_some_and(|boundaries| timeline.observed_temporal_windows(boundaries).is_ok())
+        });
+    let inventory = publication
+        .as_deref()
+        .zip(boundaries.as_ref())
+        .zip(timeline.as_ref())
+        .and_then(|((publication, boundaries), timeline)| {
+            let evidence: crate::measurements::callback_windows::Evidence =
+                serde_json::from_value(documents.get("callback-window-evidence")?.clone()).ok()?;
+            evidence.validated_projection(publication, boundaries, timeline)
         });
     for name in ["apparmor-session-temporal", "landlock-session-temporal"] {
         if let Some(value) = documents.get_mut(name)
@@ -2327,21 +2452,29 @@ fn validate_session_temporal_publication(
         }
         if let Some(value) = documents.get_mut(name)
             && value["callback_candidates"]["status"] == "candidate-temporal-observation"
-            && !value["callback_candidates"]["candidates"]
-                .as_array()
-                .is_some_and(|rows| {
-                    rows.len() <= 4096
-                        && rows.iter().all(|row| {
-                            row["session"]
-                                .as_u64()
-                                .zip(row["turn"].as_u64())
-                                .is_some_and(|(session, turn)| {
-                                    timeline.as_ref().is_some_and(|timeline| {
-                                        timeline.contains_turn(session, turn)
+            && (inventory.is_none()
+                || !value["callback_candidates"]["candidates"]
+                    .as_array()
+                    .is_some_and(|rows| {
+                        rows.len() <= 4096
+                            && rows.iter().all(|row| {
+                                row["session"]
+                                    .as_u64()
+                                    .zip(row["turn"].as_u64())
+                                    .zip(row["operation"].as_str())
+                                    .is_some_and(|((session, turn), operation)| {
+                                        timeline.as_ref().is_some_and(|timeline| {
+                                            timeline.contains_turn(session, turn)
+                                        }) && inventory.as_ref().is_some_and(|projection| {
+                                            projection.windows.iter().any(|window| {
+                                                window.session == session
+                                                    && window.turn == turn
+                                                    && window.operation == operation
+                                            })
+                                        })
                                     })
-                                })
-                        })
-                })
+                            })
+                    }))
         {
             value["callback_candidates"] =
                 serde_json::json!({"schema_version":1,"status":"unavailable"});
@@ -2481,11 +2614,15 @@ fn load_collectors_inner(
             .file_stem()
             .and_then(|value| value.to_str())
             .unwrap_or("collector");
-        if name == "agent-sessions" {
-            let value =
-                read_text_limit_with_policy(&file, "optional session timeline", 1024 * 1024, true)
-                    .ok()
-                    .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        if matches!(name, "agent-sessions" | "callback-window-evidence") {
+            let value = read_text_limit_with_policy(
+                &file,
+                "optional session timeline",
+                crate::measurements::callback_windows::Evidence::MAX_BYTES as u64,
+                true,
+            )
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
             if let Some(value) = value {
                 documents.insert(name.to_owned(), value);
             }
@@ -2630,17 +2767,21 @@ fn load_collectors_inner(
         }
     }
     after_load();
-    let temporal_run = documents.get("run").cloned().or_else(|| {
-        read_text_limit_with_policy(
-            &measurement_dir.join("run.json"),
-            "run measurement",
-            MAX_BYTES,
-            true,
-        )
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-    });
+    let temporal_run = run
+        .cloned()
+        .or_else(|| documents.get("run").cloned())
+        .or_else(|| {
+            read_text_limit_with_policy(
+                &measurement_dir.join("run.json"),
+                "run measurement",
+                MAX_BYTES,
+                true,
+            )
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        });
     validate_session_temporal_publication(&mut documents, temporal_run.as_ref());
+    documents.remove("callback-window-evidence");
     validate_recorded_semantic_operations(&mut documents)?;
     let mut apparmor_details_verified = false;
     if let Some(collector) = pending_apparmor_analysis

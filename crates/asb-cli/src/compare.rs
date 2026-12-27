@@ -538,6 +538,7 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
         "apparmor-session-temporal.json",
         "landlock-session-temporal.json",
         "agent-sessions.json",
+        "callback-window-evidence.json",
     ]
     .map(|name| measurement_dir.join(name));
     let private_document_identities: BTreeSet<_> = private_documents
@@ -2695,6 +2696,18 @@ mod tests {
             measurements.join("timeline-link-alias.txt"),
         )
         .unwrap();
+        let callback_evidence = measurements.join("callback-window-evidence.json");
+        std::fs::write(&callback_evidence, "private-callback-secret").unwrap();
+        std::fs::hard_link(
+            &callback_evidence,
+            measurements.join("callback-hard-alias.txt"),
+        )
+        .unwrap();
+        symlink(
+            "callback-window-evidence.json",
+            measurements.join("callback-link-alias.txt"),
+        )
+        .unwrap();
         std::fs::hard_link(&summary, measurements.join("hard-alias.txt")).unwrap();
         symlink(
             "apparmor-session-temporal.json",
@@ -2714,6 +2727,10 @@ mod tests {
                 "agent-sessions.json",
                 "timeline-hard-alias",
                 "timeline-link-alias",
+                "callback-window-evidence.json",
+                "callback-hard-alias",
+                "callback-link-alias",
+                "private-callback-secret",
             ] {
                 assert!(
                     !output.contains(private),

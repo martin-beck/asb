@@ -276,14 +276,12 @@ impl SessionTimeline {
         self.sessions.iter().map(|session| session.id).collect()
     }
 
-    pub(crate) fn temporal_windows(
+    /// Completed turns remain useful observations even if a child session is active.
+    pub(crate) fn observed_temporal_windows(
         &self,
         boundaries: &Boundaries,
     ) -> Result<Vec<super::turn_attribution::TurnWindow>, String> {
         self.validate(boundaries)?;
-        if self.sessions.iter().any(|session| !session.completed) {
-            return Err("session timeline contains an incomplete session".into());
-        }
         Ok(self
             .sessions
             .iter()
@@ -317,6 +315,10 @@ impl SessionTimeline {
         self.sessions
             .iter()
             .any(|entry| entry.id == session && entry.turns.iter().any(|item| item.index == turn))
+    }
+
+    pub(crate) fn incomplete_sessions(&self) -> bool {
+        self.sessions.iter().any(|session| !session.completed)
     }
 
     /// Pi observes only its root session; this does not assert no delegation.
@@ -2368,22 +2370,28 @@ pub(crate) fn publish(
         && timing_result.is_ok()
         && (delegated.is_none() || delegated_result.is_ok())
     {
-        published_sessions
-            .and_then(|sessions| {
-                super::callback_windows::project(
-                    &raw_boundaries,
-                    sessions,
-                    &semantic_operations,
-                    accepted_markers.as_ref(),
-                    timing,
-                    delegated,
-                )
-                .ok()
-            })
-            .filter(|projection| {
-                projection.primary_quality != super::callback_windows::Quality::Unavailable
-                    || projection.delegated_quality != super::callback_windows::Quality::Unavailable
-            })
+        published_sessions.and_then(|sessions| {
+            let evidence = super::callback_windows::Evidence::new(
+                &temporal_publication,
+                &semantic_operations,
+                accepted_markers.as_ref(),
+                timing,
+                delegated,
+            );
+            let projection =
+                evidence.validated_projection(&temporal_publication, &raw_boundaries, sessions)?;
+            let bytes = crate::evidence::json_bytes(&evidence).ok()?;
+            if bytes.len() > super::callback_windows::Evidence::MAX_BYTES {
+                eprintln!("ASB: optional callback evidence exceeds its size limit");
+                return None;
+            }
+            crate::evidence::write_prepared_json(
+                &session.dir.join("callback-window-evidence.json"),
+                &bytes,
+            )
+            .ok()?;
+            Some(projection)
+        })
     } else {
         None
     };

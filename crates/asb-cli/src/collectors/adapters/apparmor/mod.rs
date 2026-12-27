@@ -1190,7 +1190,9 @@ impl CollectorAdapter for AppArmorCollector {
             .ok_or("AppArmor event pages unavailable")?;
         let mut counter =
             measurements::turn_attribution::SessionCounter::new(boundaries, sessions)?;
-        let mut candidates = callbacks.map(measurements::callback_windows::CandidateCounter::new);
+        let mut candidates = callbacks.map(|projection| {
+            measurements::callback_windows::CandidateCounter::new(projection, sessions)
+        });
         detail::visit_pages(&session.dir, manifest, |events| {
             for event in events {
                 let start = event["entry_kernel_ns"]
@@ -1209,7 +1211,7 @@ impl CollectorAdapter for AppArmorCollector {
         let mut document = counter.document("apparmor");
         document["callback_candidates"] = candidates.map_or_else(
             || serde_json::json!({"schema_version":1,"status":"unavailable"}),
-            |counter| counter.document(),
+            |counter| counter.bounded_document(),
         );
         document["publication"] = serde_json::json!(publication);
         document["capture_quality"] = serde_json::json!({
