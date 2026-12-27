@@ -96,19 +96,21 @@ pub(crate) fn valid_supervisor_hook_counts(value: &serde_json::Value) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn attach_supervisor_temporal_publication(
+fn attach_supervisor_temporal_observations(
     record: &mut serde_json::Value,
-    publication: Option<&str>,
+    observations: Option<&[serde_json::Value; 2]>,
 ) {
-    let Some(publication) = publication else {
+    let Some(observations) = observations else {
         return;
     };
-    record["supervisor_temporal_publication"] = serde_json::json!(publication);
+    record["supervisor_temporal_observations"] = serde_json::json!({
+        "apparmor": observations[0], "landlock": observations[1]
+    });
     if crate::evidence::json_bytes(record).map_or(true, |bytes| bytes.len() > 1024 * 1024) {
         record
             .as_object_mut()
             .unwrap()
-            .remove("supervisor_temporal_publication");
+            .remove("supervisor_temporal_observations");
     }
 }
 
@@ -1127,7 +1129,7 @@ pub struct Session {
     #[cfg(target_os = "linux")]
     pub(crate) supervisor_stream_target: Option<ProcessIdentity>,
     #[cfg(target_os = "linux")]
-    supervisor_temporal_publication: Option<String>,
+    supervisor_temporal_observations: Option<[serde_json::Value; 2]>,
     #[cfg(target_os = "linux")]
     boundary_handshake_incomplete: bool,
     #[cfg(target_os = "linux")]
@@ -1513,7 +1515,7 @@ impl Session {
             #[cfg(target_os = "linux")]
             supervisor_stream_target: None,
             #[cfg(target_os = "linux")]
-            supervisor_temporal_publication: None,
+            supervisor_temporal_observations: None,
             #[cfg(target_os = "linux")]
             boundary_handshake_incomplete: false,
             #[cfg(target_os = "linux")]
@@ -2118,11 +2120,12 @@ impl Session {
             observe(adapter.finish(&mut self));
         }
         observe(self.write_component_measurements());
-        observe(turns::publish(
-            &mut self,
-            measurement.steps,
-            measurement.tool_calls,
-        ));
+        let turns_result = turns::publish(&mut self, measurement.steps, measurement.tool_calls);
+        #[cfg(target_os = "linux")]
+        if turns_result.is_err() {
+            self.supervisor_temporal_observations = None;
+        }
+        observe(turns_result);
         observe(write_json(
             &self.dir.join("execution-window.json"),
             &self.execution_window_document(),
@@ -2142,7 +2145,7 @@ impl Session {
             Ok(()) => {
                 measurement.supervisor_observation = None;
                 observe(
-                    self.run_measurement_record(&measurement)
+                    self.summary_measurement_record(&measurement)
                         .and_then(|record| {
                             crate::workloads::summary::update_summary(&self.dir, record)
                         }),
@@ -2372,11 +2375,12 @@ impl Session {
             observe(adapter.finish(&mut self));
         }
         observe(self.write_component_measurements());
-        observe(turns::publish(
-            &mut self,
-            measurement.steps,
-            measurement.tool_calls,
-        ));
+        let turns_result = turns::publish(&mut self, measurement.steps, measurement.tool_calls);
+        #[cfg(target_os = "linux")]
+        if turns_result.is_err() {
+            self.supervisor_temporal_observations = None;
+        }
+        observe(turns_result);
         observe(write_json(
             &self.dir.join("execution-window.json"),
             &self.execution_window_document(),
@@ -2413,7 +2417,7 @@ impl Session {
             measurement.supervisor_observation = None;
             crate::workloads::summary::update_summary(
                 &self.dir,
-                self.run_measurement_record(&measurement)?,
+                self.summary_measurement_record(&measurement)?,
             )?;
             return Err(custody_error);
         }
@@ -2432,7 +2436,7 @@ impl Session {
             measurement.supervisor_observation = None;
             crate::workloads::summary::update_summary(
                 &self.dir,
-                self.run_measurement_record(&measurement)?,
+                self.summary_measurement_record(&measurement)?,
             )?;
             let failure = self.boundary_publication_failure.as_deref().unwrap_or("");
             return Err(format!(
@@ -2483,14 +2487,10 @@ impl Session {
                     .remove("supervisor_observation");
             }
         }
-        #[cfg(target_os = "linux")]
-        attach_supervisor_temporal_publication(
-            &mut record,
-            self.supervisor_temporal_publication.as_deref(),
-        );
         self.write_bounded_run_record(record.clone())?;
         if let Some(record) = record.as_object_mut() {
             record.remove("supervisor_observation");
+            record.remove("supervisor_temporal_observations");
         }
         crate::workloads::summary::update_summary(&self.dir, record)?;
         Ok(errors)
@@ -2509,9 +2509,9 @@ impl Session {
                 serde_json::Value::String(self.session_temporal_publication.clone()),
             );
         #[cfg(target_os = "linux")]
-        attach_supervisor_temporal_publication(
+        attach_supervisor_temporal_observations(
             &mut record,
-            self.supervisor_temporal_publication.as_deref(),
+            self.supervisor_temporal_observations.as_ref(),
         );
         Ok(record)
     }
@@ -2520,11 +2520,27 @@ impl Session {
         self.write_bounded_run_record(self.run_measurement_record(measurement)?)
     }
 
+    fn summary_measurement_record(
+        &self,
+        measurement: &RunMeasurement<'_>,
+    ) -> Result<serde_json::Value, String> {
+        let mut record = self.run_measurement_record(measurement)?;
+        if let Some(object) = record.as_object_mut() {
+            object.remove("supervisor_temporal_observations");
+        }
+        Ok(record)
+    }
+
     fn write_bounded_run_record(&self, mut record: serde_json::Value) -> Result<(), String> {
         if crate::evidence::json_bytes(&record).is_ok_and(|bytes| bytes.len() > 1024 * 1024)
             && let Some(object) = record.as_object_mut()
         {
             object.remove("supervisor_observation");
+        }
+        if crate::evidence::json_bytes(&record).is_ok_and(|bytes| bytes.len() > 1024 * 1024)
+            && let Some(object) = record.as_object_mut()
+        {
+            object.remove("supervisor_temporal_observations");
         }
         write_json(&self.dir.join("run.json"), &record)
     }
@@ -3290,11 +3306,72 @@ mod tests {
     fn optional_supervisor_publication_never_expands_run_past_limit() {
         let mut run = serde_json::json!({"payload":"x".repeat(1024 * 1024 - 30)});
         let original = run.clone();
-        attach_supervisor_temporal_publication(&mut run, Some("token"));
+        let summaries = [
+            serde_json::json!({"status":"unavailable"}),
+            serde_json::json!({"status":"unavailable"}),
+        ];
+        attach_supervisor_temporal_observations(&mut run, Some(&summaries));
         assert_eq!(run, original);
         let mut small = serde_json::json!({});
-        attach_supervisor_temporal_publication(&mut small, Some("token"));
-        assert_eq!(small["supervisor_temporal_publication"], "token");
+        attach_supervisor_temporal_observations(&mut small, Some(&summaries));
+        assert_eq!(
+            small["supervisor_temporal_observations"]["apparmor"],
+            summaries[0]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn optional_supervisor_observations_are_not_repeated_in_aggregate_summary() {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-supervisor-summary-bound-",
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        session.supervisor_temporal_observations = Some([
+            serde_json::json!({"collector":"apparmor", "status":"unavailable"}),
+            serde_json::json!({"collector":"landlock", "status":"unavailable"}),
+        ]);
+        let measurement = publication_tests::fixture_measurement();
+        let run = session.run_measurement_record(&measurement).unwrap();
+        let summary = session.summary_measurement_record(&measurement).unwrap();
+        assert!(run.get("supervisor_temporal_observations").is_some());
+        assert!(summary.get("supervisor_temporal_observations").is_none());
+        drop(session);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_turn_publication_does_not_commit_supervisor_observations() {
+        use crate::evidence::{FaultPoint, tests::Scope};
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-supervisor-turn-failure-",
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        session.supervisor_temporal_observations = Some([
+            serde_json::json!({"collector":"apparmor", "status":"partial"}),
+            serde_json::json!({"collector":"landlock", "status":"partial"}),
+        ]);
+        let fault = Scope::new(
+            root.join("agent-turns.json"),
+            Some(FaultPoint::FileSync),
+            vec![],
+        );
+        assert!(
+            session
+                .finish(publication_tests::fixture_measurement())
+                .is_err()
+        );
+        assert_eq!(fault.hits(), 1);
+        drop(fault);
+        let run: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("run.json")).unwrap()).unwrap();
+        assert!(run.get("supervisor_temporal_observations").is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

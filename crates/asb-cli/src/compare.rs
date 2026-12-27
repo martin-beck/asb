@@ -517,6 +517,10 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
     let private_documents = [
         "operation-events.json",
         "supervisor-marker-observation.json",
+        "apparmor-session-temporal.json",
+        "landlock-session-temporal.json",
+        "apparmor-supervisor-session-temporal.json",
+        "landlock-supervisor-session-temporal.json",
     ]
     .map(|name| measurement_dir.join(name));
     let private_document_identities: BTreeSet<_> = private_documents
@@ -2546,6 +2550,24 @@ mod tests {
             measurements.join("link-alias.txt"),
         )
         .unwrap();
+        for (index, name) in [
+            "apparmor-session-temporal.json",
+            "landlock-session-temporal.json",
+            "apparmor-supervisor-session-temporal.json",
+            "landlock-supervisor-session-temporal.json",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let path = measurements.join(name);
+            std::fs::write(&path, "malformed stale private evidence").unwrap();
+            std::fs::hard_link(
+                &path,
+                measurements.join(format!("private-hard-{index}.txt")),
+            )
+            .unwrap();
+            symlink(name, measurements.join(format!("private-link-{index}.txt"))).unwrap();
+        }
         std::fs::write(measurements.join("public.txt"), "public evidence").unwrap();
 
         let check = |has_current: bool| {
@@ -2561,6 +2583,10 @@ mod tests {
                     "hard-alias",
                     "link-alias",
                     "stale-supervisor-secret",
+                    "session-temporal",
+                    "private-hard-",
+                    "private-link-",
+                    "malformed stale private evidence",
                 ] {
                     assert!(
                         !output.contains(private),

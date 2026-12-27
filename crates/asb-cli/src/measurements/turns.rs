@@ -2264,59 +2264,24 @@ pub(crate) fn publish(
             .zip(raw_boundaries.as_ref().zip(sessions.as_ref()))
             .ok_or_else(|| "session timeline unavailable".to_owned())
             .and_then(|(target, (boundaries, sessions))| {
-                super::supervisor_stream::summarize(
-                    &stream.file,
+                super::supervisor_stream::summarize_bounded(
+                    stream,
                     target,
-                    boundaries,
-                    sessions,
-                    &execution,
+                    boundaries.clone(),
+                    sessions.clone(),
+                    execution,
+                    std::time::Instant::now() + std::time::Duration::from_secs(2),
                 )
             });
-        // The supervisor summaries share one publication: a partial or failed
-        // write cannot make either previous summary appear current.
-        let publication =
-            crate::workloads::TaskIdentity::local("supervisor-temporal", None).attempt_id;
-        let mut published = true;
-        for (index, name) in ["apparmor", "landlock"].iter().enumerate() {
-            let mut document = match &result {
-                Ok(documents) => documents[index].clone(),
-                Err(_) => {
-                    serde_json::json!({"schema_version":1,"collector":name,"status":"unavailable",
-                    "reason":"supervisor stream or common session clock unavailable"})
-                }
-            };
-            document["publication"] = serde_json::json!(publication);
-            if super::write_json(
-                &session
-                    .dir
-                    .join(format!("{name}-supervisor-session-temporal.json")),
-                &document,
-            )
-            .is_err()
-            {
-                published = false;
-                eprintln!("ASB: optional supervisor temporal summary unavailable");
-            }
-        }
-        if published {
-            session.supervisor_temporal_publication = Some(publication);
-        }
+        session.supervisor_temporal_observations = Some(result.unwrap_or_else(|_| {
+            std::array::from_fn(|index| serde_json::json!({
+                "schema_version":1,"collector":(["apparmor", "landlock"][index]),
+                "status":"unavailable", "reason":"supervisor stream or common session clock unavailable"
+            }))
+        }));
     }
-    for (name, collector) in [
-        ("apparmor-session-temporal.json", "apparmor"),
-        ("landlock-session-temporal.json", "landlock"),
-    ] {
-        let path = session.dir.join(name);
-        if path.exists()
-            && super::write_json(
-                &path,
-                &serde_json::json!({"schema_version":1,"collector":collector,"status":"unavailable",
-                    "reason":"session temporal observations have not been established for this measurement publication"}),
-            ).is_err()
-        {
-            eprintln!("ASB: optional session temporal reset unavailable");
-        }
-    }
+    // Keep the last committed result readable until a replacement run record
+    // commits. Readers reject summaries whose publication token does not match.
     let temporal_publication = session.session_temporal_publication.clone();
     let boundary_validation = raw_boundaries
         .as_ref()
@@ -4455,7 +4420,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn optional_supervisor_partial_write_does_not_authorize_either_summary() {
+    fn optional_supervisor_summary_ignores_blocked_legacy_file() {
         let dir =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-supervisor-partial-")
                 .unwrap();
@@ -4484,7 +4449,13 @@ mod tests {
             start_time_ticks: 100,
         });
         publish(&mut session, Some(2), &[]).unwrap();
-        assert!(session.supervisor_temporal_publication.is_none());
+        let observations = session.supervisor_temporal_observations.as_ref().unwrap();
+        assert_eq!(observations[0]["status"], "unavailable");
+        assert_eq!(observations[1]["status"], "unavailable");
+        assert!(
+            dir.join("landlock-supervisor-session-temporal.json")
+                .is_dir()
+        );
         assert!(dir.join("agent-turns.json").is_file());
         assert!(dir.join("operation-events.json").is_file());
         drop(session);

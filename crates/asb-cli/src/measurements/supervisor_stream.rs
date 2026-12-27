@@ -309,10 +309,55 @@ pub(crate) fn has_valid_turn_evidence(
     })
 }
 
+/// Bound the caller's wait for optional aggregation. A timed-out worker keeps
+/// its stream reservation until it exits and cannot publish a late result.
+pub(crate) fn summarize_bounded(
+    stream: ReservedStream,
+    target: ProcessIdentity,
+    boundaries: Boundaries,
+    sessions: SessionTimeline,
+    execution: serde_json::Value,
+    deadline: std::time::Instant,
+) -> Result<[serde_json::Value; 2], String> {
+    wait_bounded(deadline, move || {
+        summarize(&stream.file, target, &boundaries, &sessions, &execution)
+    })?
+}
+
+fn wait_bounded<T: Send + 'static>(
+    deadline: std::time::Instant,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("asb-supervisor-summary".into())
+        .spawn(move || {
+            let _ = sender.send(work());
+        })
+        .map_err(|error| error.to_string())?;
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    receiver
+        .recv_timeout(remaining)
+        .map_err(|_| "supervisor summary deadline exceeded".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::measurements::turns::{self, Turn};
+
+    #[test]
+    fn stalled_summary_is_bounded_and_late_result_is_not_published() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        let result = wait_bounded(start + std::time::Duration::from_millis(50), move || {
+            let _ = blocked.recv();
+            "late summary"
+        });
+        assert!(result.is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        release.send(()).unwrap();
+    }
 
     fn fixture() -> (Boundaries, SessionTimeline, serde_json::Value) {
         let evidence = turns::current_monotonic_clock_evidence().unwrap();

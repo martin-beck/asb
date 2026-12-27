@@ -382,7 +382,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn supervisor_temporal_requires_matching_published_run() {
+    fn supervisor_temporal_uses_only_embedded_current_run() {
         let summary = serde_json::json!({"publication":"old","status":"temporal-observation"});
         let name = "apparmor-supervisor-session-temporal".to_owned();
         for run in [
@@ -398,7 +398,19 @@ mod tests {
             &serde_json::json!({"supervisor_temporal_publication":"old"}),
             &mut docs,
         );
-        assert_eq!(docs[&name], summary);
+        assert_eq!(docs[&name]["status"], "unavailable");
+        let current = serde_json::json!({"collector":"apparmor", "status":"temporal-observation"});
+        let mut docs = BTreeMap::from([(name.clone(), summary)]);
+        validate_supervisor_temporal_publication(
+            &serde_json::json!({"supervisor_temporal_observations":{
+                "apparmor":current,"landlock":{"status":"unavailable"}}}),
+            &mut docs,
+        );
+        assert_eq!(docs[&name], current);
+        assert_eq!(
+            docs["landlock-supervisor-session-temporal"]["status"],
+            "unavailable"
+        );
     }
 
     #[test]
@@ -1486,6 +1498,7 @@ fn load_attempt(
             "planning.",
             "effective_budgets.",
             "supervisor_observation.",
+            "supervisor_temporal_observations.",
         ]
         .iter()
         .any(|prefix| key.starts_with(prefix))
@@ -1674,19 +1687,26 @@ fn load_attempt(
 }
 
 fn validate_supervisor_temporal_publication(run: &Value, documents: &mut BTreeMap<String, Value>) {
-    let publication = run
-        .get("supervisor_temporal_publication")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty() && value.len() <= 128);
-    for name in [
-        "apparmor-supervisor-session-temporal",
-        "landlock-supervisor-session-temporal",
+    let embedded = run
+        .get("supervisor_temporal_observations")
+        .and_then(Value::as_object)
+        .filter(|value| {
+            value.len() == 2 && value.contains_key("apparmor") && value.contains_key("landlock")
+        });
+    for (name, collector) in [
+        ("apparmor-supervisor-session-temporal", "apparmor"),
+        ("landlock-supervisor-session-temporal", "landlock"),
     ] {
-        if let Some(document) = documents.get_mut(name)
-            && (publication.is_none()
-                || document.get("publication").and_then(Value::as_str) != publication)
-        {
-            *document = serde_json::json!({"schema_version":1,"status":"unavailable"});
+        // Standalone files are not current-run evidence. Replace even a
+        // matching legacy token with the atomic run-record snapshot.
+        let had_file = documents.remove(name).is_some();
+        if let Some(value) = embedded.and_then(|items| items.get(collector)) {
+            documents.insert(name.into(), value.clone());
+        } else if had_file {
+            documents.insert(
+                name.into(),
+                serde_json::json!({"schema_version":1,"status":"unavailable"}),
+            );
         }
     }
 }

@@ -126,8 +126,14 @@ transports path-free hook intervals to the controller. After final session
 windows are available, ASB streams these intervals through the shared temporal
 classifier only when the controller and agent boot/clock evidence agrees.
 Incomplete frames, unavailable clocks, and failed settlement produce no
-temporal summary. The descriptor has a 256 MiB cap; exceeding it makes this
-optional summary unavailable. A temporal match is not causal ownership and
+temporal summary. The descriptor has a 16 MiB per-stream cap and one stream
+reservation per ASB process; contention makes optional summaries unavailable
+instead of delaying the run. This is not a global budget across ASB processes.
+Exceeding the descriptor cap makes this optional summary unavailable. Optional
+aggregation has a two-second wait limit; a worker that outlives that limit
+retains its reservation and cannot publish a late result. Summaries are embedded
+in the committed run record, subject to its size limit, rather than separately
+rewriting an earlier run's evidence. A temporal match is not causal ownership and
 the live attachment does not establish capture completeness.
 
 Snapshot replay offers an opt-in bounded application witness for an embedding
