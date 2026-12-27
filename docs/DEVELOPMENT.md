@@ -1,5 +1,14 @@
 # Development
 
+AppArmor and Landlock analysis report buffered producer pipe drainage, helper
+detach-call status and the last empty ring poll separately. Buffered drainage
+does not establish pipe EOF. Existing wire versions do not
+reliably identify whether detach failures were counted; detach remains
+unconfirmed. Neither an
+empty poll nor successful detach calls establish callback quiescence, a common
+end boundary, or complete process-tree capture. Those remain unknown and do
+not change the collectors' existing incomplete-coverage claims.
+
 Optional supervisor turn observations use an anonymous project-filesystem
 spool, bounded to 2 GiB and preallocated before use. Filesystems without
 anonymous temporary files or preallocation leave this optional observation

@@ -466,6 +466,12 @@ pub(crate) fn verify_report_details_and_qualification(
     if analysis["captured_hook_events"].as_u64() != Some(stream.event_count as u64) {
         return Err("Landlock raw capture event count differs from analysis".into());
     }
+    if let Some(shutdown) = analysis["coverage"].get("shutdown_evidence") {
+        crate::collectors::CollectorShutdownEvidence::verify_receipt(
+            shutdown,
+            stream.integrity.terminal_ring_poll_zero,
+        )?;
+    }
     match (
         stream.lifecycle,
         analysis["coverage"].get("lifecycle_records"),
