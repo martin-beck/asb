@@ -82,6 +82,7 @@ struct CheckedReader<R> {
     inner: R,
     hash: Sha256,
     count: u64,
+    limit: u64,
 }
 
 impl<R: Read> Read for CheckedReader<R> {
@@ -90,7 +91,7 @@ impl<R: Read> Read for CheckedReader<R> {
         self.count = self
             .count
             .checked_add(count as u64)
-            .filter(|count| *count <= MAX_SPOOL_BYTES)
+            .filter(|count| *count <= self.limit)
             .ok_or_else(|| std::io::Error::other("supervisor spool exceeds its bound"))?;
         self.hash.update(&output[..count]);
         Ok(count)
@@ -103,7 +104,10 @@ impl<R> CheckedReader<R> {
     }
 }
 
-fn checked_reader(file: &std::fs::File) -> Result<CheckedReader<BufReader<std::fs::File>>, String> {
+fn checked_reader(
+    file: &std::fs::File,
+    limit: u64,
+) -> Result<CheckedReader<BufReader<std::fs::File>>, String> {
     let reopened = std::fs::File::open(format!(
         "/proc/self/fd/{}",
         std::os::fd::AsRawFd::as_raw_fd(file)
@@ -113,6 +117,7 @@ fn checked_reader(file: &std::fs::File) -> Result<CheckedReader<BufReader<std::f
         inner: BufReader::new(reopened),
         hash: Sha256::new(),
         count: 0,
+        limit,
     })
 }
 
@@ -263,7 +268,10 @@ fn capture_space_check(
     Ok(())
 }
 
-pub(crate) fn validate_capture_space(path: &std::path::Path) -> Result<(), String> {
+pub(crate) fn validate_capture_space(path: &std::path::Path, spool: u64) -> Result<(), String> {
+    if spool == 0 || spool > MAX_SPOOL_BYTES {
+        return Err("invalid supervisor spool bound".into());
+    }
     let apparmor = capture_quota(APPARMOR_QUOTA_ENV)?;
     let landlock = capture_quota(LANDLOCK_QUOTA_ENV)?;
     let available = crate::disk_space::available_mib(path)
@@ -273,7 +281,7 @@ pub(crate) fn validate_capture_space(path: &std::path::Path) -> Result<(), Strin
     capture_space_check(
         collector_budget(apparmor, apparmor_stored),
         collector_budget(landlock, landlock_stored),
-        spool_limit()? as u64,
+        spool,
         available,
     )
 }
@@ -513,7 +521,7 @@ pub(crate) struct ReservedStream {
 enum StreamIntegrity {
     #[cfg(test)]
     Sealed,
-    Disk,
+    Disk(u64),
 }
 
 /// A producer with an unconfirmed exit may still hold its spool. Keep the
@@ -532,11 +540,11 @@ impl ReservedStream {
         }
     }
 
-    pub(crate) fn disk(file: std::fs::File, permit: StreamPermit) -> Self {
+    pub(crate) fn disk(file: std::fs::File, permit: StreamPermit, limit: u64) -> Self {
         Self {
             file,
             _permit: permit,
-            integrity: StreamIntegrity::Disk,
+            integrity: StreamIntegrity::Disk(limit),
         }
     }
 
@@ -838,16 +846,20 @@ fn summarize_with_binding(
     binding: &JoinBinding,
     integrity: StreamIntegrity,
 ) -> Result<[serde_json::Value; 2], String> {
-    match integrity {
+    let limit = match integrity {
         #[cfg(test)]
         StreamIntegrity::Sealed => {
             marker_descriptor::validate_sealed(file.as_fd(), MAX_BYTES as i64)
+                .map_err(|error| error.to_string())?;
+            MAX_BYTES as u64
         }
-        StreamIntegrity::Disk => {
-            marker_descriptor::validate_disk_stream(file.as_fd(), MAX_SPOOL_BYTES as i64)
+        StreamIntegrity::Disk(limit) => {
+            let bound = i64::try_from(limit).map_err(|_| "invalid supervisor spool bound")?;
+            marker_descriptor::validate_disk_stream(file.as_fd(), bound)
+                .map_err(|error| error.to_string())?;
+            limit
         }
-    }
-    .map_err(|error| error.to_string())?;
+    };
     let initial_size = file.metadata().map_err(|error| error.to_string())?.len();
     let clock = super::turns::supervisor_kernel_clock(boundaries, execution)
         .ok_or("supervisor/agent clock correspondence unavailable")?;
@@ -855,7 +867,7 @@ fn summarize_with_binding(
         SessionCounter::new(boundaries, sessions)?,
         SessionCounter::new(boundaries, sessions)?,
     ];
-    let mut reader = checked_reader(file)?;
+    let mut reader = checked_reader(file, limit)?;
     let mut head = [0; 20];
     reader
         .read_exact(&mut head)
@@ -1001,6 +1013,7 @@ fn summarize_with_binding(
         &marker_joins,
         marker_quality,
         unavailable,
+        limit,
     )?;
     validate_passes(
         initial_size,
@@ -1024,7 +1037,7 @@ fn summarize_with_binding(
         document["spool_consistency"] = serde_json::json!(match integrity {
             #[cfg(test)]
             StreamIntegrity::Sealed => "sealed",
-            StreamIntegrity::Disk => "unsealed-two-pass-digest-match",
+            StreamIntegrity::Disk(_) => "unsealed-two-pass-digest-match",
         });
         document
     }))
@@ -1037,6 +1050,7 @@ fn summarize_marker_join(
     joins: &[MarkerJoin; 2],
     quality: [u8; 2],
     unavailable: [bool; 2],
+    limit: u64,
 ) -> Result<([serde_json::Value; 2], Fingerprint), String> {
     use super::turn_attribution::{Association, Interval, Task, Unattributed, WindowIndex};
     use std::collections::BTreeMap;
@@ -1049,7 +1063,7 @@ fn summarize_marker_join(
             .collect()
     });
     let mut counts = [JoinCounts::default(), JoinCounts::default()];
-    let mut reader = checked_reader(file)?;
+    let mut reader = checked_reader(file, limit)?;
     let mut header = [0; 20];
     reader
         .read_exact(&mut header)
@@ -1606,7 +1620,7 @@ mod tests {
             &sessions,
             &execution,
             &JoinBinding::default(),
-            StreamIntegrity::Disk,
+            StreamIntegrity::Disk(MAX_SPOOL_BYTES),
         )
         .unwrap();
         assert_eq!(result[0]["observed"], count);
@@ -1681,7 +1695,7 @@ mod tests {
             &sessions,
             &execution,
             &JoinBinding::default(),
-            StreamIntegrity::Disk,
+            StreamIntegrity::Disk(MAX_SPOOL_BYTES),
         )
         .unwrap();
         let elapsed = start.elapsed();
@@ -1805,7 +1819,7 @@ mod tests {
             &sessions,
             &execution,
             &JoinBinding::default(),
-            StreamIntegrity::Disk,
+            StreamIntegrity::Disk(MAX_SPOOL_BYTES),
         )
         .unwrap();
         assert_eq!(result[0]["status"], "unavailable");
@@ -1878,7 +1892,7 @@ mod tests {
             &sessions,
             &execution,
             &JoinBinding::default(),
-            StreamIntegrity::Disk,
+            StreamIntegrity::Disk(MAX_SPOOL_BYTES),
         )
         .unwrap();
         eprintln!(
@@ -1945,7 +1959,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut first = checked_reader(&file).unwrap();
+        let mut first = checked_reader(&file, 100).unwrap();
         std::io::copy(&mut first, &mut std::io::sink()).unwrap();
         let first = first.fingerprint();
         let mut writer = std::fs::OpenOptions::new()
@@ -1954,11 +1968,89 @@ mod tests {
             .unwrap();
         writer.write_all(b"AB").unwrap();
         drop(writer);
-        let mut second = checked_reader(&file).unwrap();
+        let mut second = checked_reader(&file, 100).unwrap();
         std::io::copy(&mut second, &mut std::io::sink()).unwrap();
         assert!(validate_passes(8, 8, first, second.fingerprint()).is_err());
         assert!(validate_passes(8, 9, first, first).is_err());
         assert!(validate_passes(8, 8, first, first).is_ok());
+    }
+
+    #[test]
+    fn disk_spool_rechecks_admitted_limit_after_growth() {
+        use std::os::fd::{AsFd, AsRawFd};
+        let directory = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = marker_descriptor::disk_section_stream_until(
+            &directory,
+            8,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            |output| {
+                output
+                    .write_all(b"abcdefgh")
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+        assert!(marker_descriptor::validate_disk_stream(file.as_fd(), 8).is_ok());
+        assert!(marker_descriptor::validate_disk_stream(file.as_fd(), 7).is_err());
+        std::io::copy(&mut checked_reader(&file, 8).unwrap(), &mut std::io::sink()).unwrap();
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .unwrap();
+        writer.write_all(b"i").unwrap();
+        assert!(
+            std::io::copy(&mut checked_reader(&file, 8).unwrap(), &mut std::io::sink()).is_err()
+        );
+        assert!(marker_descriptor::validate_disk_stream(file.as_fd(), 8).is_err());
+    }
+
+    #[test]
+    fn stalled_disk_summary_holds_admitted_reservation() {
+        if std::env::var_os("ASB_TEST_STALLED_DISK_SUMMARY").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "measurements::supervisor_stream::tests::stalled_disk_summary_holds_admitted_reservation"])
+                .env("ASB_TEST_STALLED_DISK_SUMMARY", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let directory = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = marker_descriptor::disk_section_stream_until(
+            &directory,
+            8,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            |output| {
+                output
+                    .write_all(b"abcdefgh")
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+        let reserved = ReservedStream::disk(file, StreamPermit::acquire_for_test(), 8);
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let (entered, entered_rx) = std::sync::mpsc::channel::<()>();
+        let result = wait_bounded(
+            std::time::Instant::now() + std::time::Duration::from_millis(100),
+            move || {
+                let _reserved = reserved;
+                entered.send(()).unwrap();
+                blocked.recv().unwrap();
+            },
+        );
+        assert!(result.is_err());
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(StreamPermit::try_acquire().is_none());
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while StreamPermit::try_acquire().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -2001,7 +2093,7 @@ mod tests {
             &sessions,
             &execution,
             &JoinBinding::default(),
-            StreamIntegrity::Disk,
+            StreamIntegrity::Disk(MAX_SPOOL_BYTES),
         )
         .unwrap();
         assert_eq!(result[0]["status"], "unavailable");
@@ -2642,7 +2734,7 @@ mod tests {
             &sessions,
             &execution,
             &JoinBinding::default(),
-            StreamIntegrity::Disk,
+            StreamIntegrity::Disk(MAX_SPOOL_BYTES),
         )
         .unwrap();
         assert_eq!(result[0]["status"], "unavailable");

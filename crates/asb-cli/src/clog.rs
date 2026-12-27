@@ -2831,9 +2831,10 @@ fn attach_selected(
                 });
                 if stream
                     .and_then(|stream| {
+                        let limit = crate::measurements::supervisor_stream::spool_limit()?;
                         crate::measurements::marker_descriptor::validate_disk_stream(
                             stream.as_fd(),
-                            crate::measurements::supervisor_stream::MAX_SPOOL_BYTES as i64,
+                            i64::try_from(limit).map_err(|_| "invalid supervisor spool bound")?,
                         )
                         .and_then(|()| {
                             crate::measurements::marker_descriptor::send_with_check(
