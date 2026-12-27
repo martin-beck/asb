@@ -5910,8 +5910,7 @@ mod tests {
                 _: &Boundaries,
                 _: Option<&SessionTimeline>,
                 _: &str,
-            ) -> Result<Option<Box<dyn FnOnce() -> Result<serde_json::Value, String> + Send>>, String>
-            {
+            ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
                 Ok(Some(Box::new(|| {
                     Err("simulated optional read failure".into())
                 })))
@@ -5959,8 +5958,7 @@ mod tests {
                 _: &Boundaries,
                 _: Option<&SessionTimeline>,
                 _: &str,
-            ) -> Result<Option<Box<dyn FnOnce() -> Result<serde_json::Value, String> + Send>>, String>
-            {
+            ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
                 Ok(Some(Box::new(|| {
                     while !RELEASED.load(std::sync::atomic::Ordering::Acquire) {
                         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -6006,8 +6004,7 @@ mod tests {
                 _: &Boundaries,
                 sessions: Option<&SessionTimeline>,
                 publication: &str,
-            ) -> Result<Option<Box<dyn FnOnce() -> Result<serde_json::Value, String> + Send>>, String>
-            {
+            ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
                 let sessions = sessions.ok_or("timeline unavailable")?.clone();
                 let publication = publication.to_owned();
                 Ok(Some(Box::new(move || {

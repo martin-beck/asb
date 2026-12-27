@@ -846,7 +846,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         boundaries: &turns::Boundaries,
         sessions: Option<&turns::SessionTimeline>,
         publication: &str,
-    ) -> Result<Option<Box<dyn FnOnce() -> Result<serde_json::Value, String> + Send>>, String> {
+    ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
         if !session.state::<CoreState>().borrow().enabled {
             return Ok(None);
         }

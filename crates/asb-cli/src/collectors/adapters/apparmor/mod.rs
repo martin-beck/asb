@@ -1218,7 +1218,7 @@ impl CollectorAdapter for AppArmorCollector {
         boundaries: &turns::Boundaries,
         sessions: Option<&turns::SessionTimeline>,
         publication: &str,
-    ) -> Result<Option<Box<dyn FnOnce() -> Result<serde_json::Value, String> + Send>>, String> {
+    ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
         if !session.state::<State>().borrow().enabled {
             return Ok(None);
         }

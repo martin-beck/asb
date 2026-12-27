@@ -77,7 +77,7 @@ impl Drop for AgentSummaryPermit {
 }
 
 pub(crate) fn summarize_agent_bounded(
-    job: Box<dyn FnOnce() -> Result<serde_json::Value, String> + Send>,
+    job: crate::collectors::SessionTemporalJob,
     deadline: std::time::Instant,
 ) -> Result<serde_json::Value, String> {
     let permit = AgentSummaryPermit::try_acquire().ok_or("optional agent summary busy")?;
