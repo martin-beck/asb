@@ -29,6 +29,7 @@ app_settle = body(apparmor, "static __noinline void settle_task_hooks(")
 app_prepare = body(apparmor, "static __always_inline void check_prepare_exec(")
 land_exit = body(landlock, "static __always_inline void release_task(")
 land_fork = body(landlock, "int BPF_PROG(landlock_admit_fork,")
+land_exec = body(landlock, "int BPF_PROG(landlock_admit_exec,")
 land_current = body(landlock, "static __always_inline int admitted_current(")
 land_capability = body(landlock, "static __always_inline int capability_set(")
 
@@ -63,7 +64,7 @@ struct lifecycle_event {
 struct integrity { __u64 lifecycle_gaps, lifecycle_causes[9], unmatched_entries, ring_drops; };
 static int admitted_tasks, root_task, depths, inflight, events, live_attach;
 enum { BPF_NOEXIST = 1, MAX_DEPTH = 8, APPARMOR_HOOK_COUNT = 81, LIFECYCLE_IDENTITY_MISMATCH = 0,
-       LIFECYCLE_FORK_MISSING_START = 1, LIFECYCLE_FORK_MAP_UPDATE = 2,
+       LIFECYCLE_FORK_MISSING_START = 1, LIFECYCLE_FORK_MAP_UPDATE = 2, LIFECYCLE_AMBIGUOUS_EXEC = 4,
        LIFECYCLE_FORK_PARENT_MISMATCH = 5, LIFECYCLE_GENERATION_MISMATCH = 7 };
 static struct lifetime app_slot, app_root;
 static struct task_lifetime land_slot;
@@ -165,6 +166,7 @@ static void apparmor_prepare(struct task_struct *task) { @APP_PREPARE@ }
 #undef ring_drops
 static void landlock_exit(struct task_struct *task) { @LAND_EXIT@ }
 static int landlock_fork(struct task_struct *parent, struct task_struct *child) { @LAND_FORK@ }
+static int landlock_exec(struct task_struct *task, __u32 old_pid) { @LAND_EXEC@ }
 static int landlock_current(struct task_lifetime *identity) { @LAND_CURRENT@ }
 int main(void) {
     struct task_struct old = { .pid = 9, .tgid = 9, .start_boottime = 10 };
@@ -231,6 +233,9 @@ int main(void) {
     assert(landlock_fork(&old, &child) == 0 && slot_tid == 11 && submitted == 1);
     assert(land_record.kind == 1 && land_record.parent_tid == 9 && land_record.child_tid == 11 &&
            land_record.parent_start_boottime_ns == 10 && land_record.child_start_boottime_ns == 20);
+    __u64 before_exec_gaps = integrity.lifecycle_gaps;
+    assert(landlock_exec(&old, 11) == 0 && integrity.lifecycle_gaps == before_exec_gaps + 1 &&
+           integrity.lifecycle_causes[LIFECYCLE_AMBIGUOUS_EXEC] == 1 && slot_tid == 11);
     reserved = submitted = discarded = 0; slot_tid = 9; land_slot = (struct task_lifetime){.tgid = 9, .start_ticks = 10};
     reserve_failure = 1;
     assert(landlock_fork(&old, &child) == 0 && slot_tid == 11 && integrity.ring_drops == 1 && !submitted);
@@ -258,7 +263,7 @@ int main(void) {
     assert(!landlock_current(&observed) && integrity.lifecycle_gaps == 4 && !deleted);
     return 0;
 }
-""".replace("@LAND_CURRENT@", land_current).replace("@LAND_FORK@", land_fork).replace("@APP_FORK@", fork).replace("@APP_EXIT@", app_exit).replace("@APP_SETTLE@", app_settle).replace("@APP_PREPARE@", app_prepare).replace("@LAND_EXIT@", land_exit)
+""".replace("@LAND_CURRENT@", land_current).replace("@LAND_FORK@", land_fork).replace("@LAND_EXEC@", land_exec).replace("@APP_FORK@", fork).replace("@APP_EXIT@", app_exit).replace("@APP_SETTLE@", app_settle).replace("@APP_PREPARE@", app_prepare).replace("@LAND_EXIT@", land_exit)
 
 with tempfile.TemporaryDirectory(prefix="asb-bpf-lifecycle-") as temporary:
     source = pathlib.Path(temporary) / "fixture.c"

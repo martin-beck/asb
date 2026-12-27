@@ -496,6 +496,12 @@ before child admission and timestamps that reservation before the map update;
 reservation or insertion failure remains fatal. The map lookup, comparison
 and delete are not atomic; same-tick reuse and exit/insert races are not
 proven impossible. These changes do not establish causal ownership.
+Both helpers attach their exit and exec observers before their fork observer so
+a child cannot be admitted by the fork callback before those observers attach.
+On an arm64 5.15.0-208 guest, an exit-first AppArmor helper matched 388 observed
+child forks to exits in a finite live-attach workload; the fork-first control
+missed five early exits. This does not eliminate live-snapshot, shutdown, or
+other unobserved callback races, and a live attachment remains incomplete.
 Their exit probes use the ordinary `sched:sched_process_exit` tracepoint and
 the current kernel task, rather than a `tp_btf` program: on the disposable
 arm64 Linux 7.3.8 PREEMPT guest, 100 synchronized 32-thread group exits
