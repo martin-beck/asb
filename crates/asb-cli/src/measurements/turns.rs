@@ -276,14 +276,12 @@ impl SessionTimeline {
         self.sessions.iter().map(|session| session.id).collect()
     }
 
-    pub(crate) fn temporal_windows(
+    /// Completed turns remain useful observations even if a child session is active.
+    pub(crate) fn observed_temporal_windows(
         &self,
         boundaries: &Boundaries,
     ) -> Result<Vec<super::turn_attribution::TurnWindow>, String> {
         self.validate(boundaries)?;
-        if self.sessions.iter().any(|session| !session.completed) {
-            return Err("session timeline contains an incomplete session".into());
-        }
         Ok(self
             .sessions
             .iter()
@@ -317,6 +315,10 @@ impl SessionTimeline {
         self.sessions
             .iter()
             .any(|entry| entry.id == session && entry.turns.iter().any(|item| item.index == turn))
+    }
+
+    pub(crate) fn incomplete_sessions(&self) -> bool {
+        self.sessions.iter().any(|session| !session.completed)
     }
 
     /// Pi observes only its root session; this does not assert no delegation.
@@ -2393,12 +2395,42 @@ pub(crate) fn publish(
     boundary_validation.expect("present boundaries were validated")?;
     let published_sessions = sessions
         .as_ref()
-        .filter(|sessions| sessions.temporal_windows(&raw_boundaries).is_ok());
+        .filter(|sessions| sessions.observed_temporal_windows(&raw_boundaries).is_ok());
     session.agent_temporal_timeline = published_sessions.cloned().map(|mut timeline| {
         timeline.publication = Some(temporal_publication.clone());
         timeline
     });
     validate_semantic_operations(&semantic_operations, &raw_boundaries)?;
+    // Keep callback candidates tied to this attempt's successfully published evidence.
+    let callback_projection = if marker_publication.is_ok()
+        && timing_result.is_ok()
+        && (delegated.is_none() || delegated_result.is_ok())
+    {
+        published_sessions.and_then(|sessions| {
+            let evidence = super::callback_windows::Evidence::new(
+                &temporal_publication,
+                &semantic_operations,
+                accepted_markers.as_ref(),
+                timing,
+                delegated,
+            );
+            let projection =
+                evidence.validated_projection(&temporal_publication, &raw_boundaries, sessions)?;
+            let bytes = crate::evidence::json_bytes(&evidence).ok()?;
+            if bytes.len() > super::callback_windows::Evidence::MAX_BYTES {
+                eprintln!("ASB: optional callback evidence exceeds its size limit");
+                return None;
+            }
+            crate::evidence::write_prepared_json(
+                &session.dir.join("callback-window-evidence.json"),
+                &bytes,
+            )
+            .ok()?;
+            Some(projection)
+        })
+    } else {
+        None
+    };
     let execution = session.execution_window_document();
     let controller_execution_envelope =
         controller_execution_envelope_from_document(&execution, &raw_boundaries);
@@ -2431,6 +2463,7 @@ pub(crate) fn publish(
                     &raw_boundaries,
                     published_sessions,
                     &temporal_publication,
+                    callback_projection.as_ref(),
                 )
                 .and_then(|job| job.ok_or_else(|| "collector unavailable".to_owned()))
                 .and_then(|job| {
@@ -5930,6 +5963,7 @@ mod tests {
                 _: &Boundaries,
                 _: Option<&SessionTimeline>,
                 _: &str,
+                _: Option<&super::super::callback_windows::Projection>,
             ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
                 Ok(Some(Box::new(|| {
                     Err("simulated optional read failure".into())
@@ -5978,6 +6012,7 @@ mod tests {
                 _: &Boundaries,
                 _: Option<&SessionTimeline>,
                 _: &str,
+                _: Option<&super::super::callback_windows::Projection>,
             ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
                 Ok(Some(Box::new(|| {
                     while !RELEASED.load(std::sync::atomic::Ordering::Acquire) {
@@ -6036,6 +6071,7 @@ mod tests {
                 _: &Boundaries,
                 sessions: Option<&SessionTimeline>,
                 publication: &str,
+                _: Option<&super::super::callback_windows::Projection>,
             ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
                 let sessions = sessions.ok_or("timeline unavailable")?.clone();
                 let publication = publication.to_owned();
@@ -6120,7 +6156,39 @@ mod tests {
             serde_json::json!([{"session":2,"turn":1,"events":1,"hooks":[]}])
         );
         graph.sessions[1].completed = false;
-        assert!(super::super::turn_attribution::SessionCounter::new(&root, &graph).is_err());
+        let mut counter =
+            super::super::turn_attribution::SessionCounter::new(&root, &graph).unwrap();
+        counter.observe(Some(32), Some(33));
+        let output = counter.document("landlock");
+        assert_eq!(output["incomplete_session_uncertain"], 1);
+        assert_eq!(output["by_session_turn"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn security_session_counter_keeps_parent_matches_uncertain_for_active_child() {
+        let root = boundaries();
+        let mut graph = SessionTimeline::pi_root(&root);
+        graph.source = OPENCODE_OPERATION_SOURCE.into();
+        graph.sessions.push(ObservedSession {
+            id: 2,
+            parent: Some(1),
+            completed: false,
+            turns: vec![],
+        });
+        let mut counter =
+            super::super::turn_attribution::SessionCounter::new(&root, &graph).unwrap();
+        // The child's active turn has no retained end, so the first interval
+        // might overlap it even though it fits one completed parent turn.
+        counter.observe(Some(11), Some(12));
+        counter.observe(Some(1), Some(2));
+        counter.observe(None, Some(12));
+        let output = counter.document("landlock");
+        assert_eq!(output["incomplete_sessions"], true);
+        assert_eq!(output["observed"], 3);
+        assert_eq!(output["by_session_turn"], serde_json::json!([]));
+        assert_eq!(output["incomplete_session_uncertain"], 1);
+        assert_eq!(output["outside_observed_windows"], 1);
+        assert_eq!(output["invalid_clock_or_interval"], 1);
     }
 
     #[test]

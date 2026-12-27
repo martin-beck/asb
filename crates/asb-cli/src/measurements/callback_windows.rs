@@ -7,10 +7,80 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use super::turns::{
     Boundaries, DelegatedCallbacks, SemanticMarkerTiming, SemanticMarkers, SemanticOperation,
     SessionTimeline, validate_semantic_operations,
 };
+
+/// A bounded, run-bound copy of the validated callback sources needed for
+/// report-time revalidation. It contains no tool arguments or native IDs.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Evidence {
+    schema_version: u8,
+    publication: String,
+    operations: Vec<SemanticOperation>,
+    markers: Option<SemanticMarkers>,
+    timing: Option<SemanticMarkerTiming>,
+    delegated: Option<DelegatedCallbacks>,
+}
+
+impl Evidence {
+    pub(crate) const MAX_BYTES: usize = 1024 * 1024;
+
+    pub(crate) fn new(
+        publication: &str,
+        operations: &[SemanticOperation],
+        markers: Option<&SemanticMarkers>,
+        timing: Option<&SemanticMarkerTiming>,
+        delegated: Option<&DelegatedCallbacks>,
+    ) -> Self {
+        let mut operations = operations.to_vec();
+        for operation in &mut operations {
+            operation.proxy_call_id_sha256 = None;
+            operation.native_call_id_sha256 = None;
+        }
+        Self {
+            schema_version: 1,
+            publication: publication.into(),
+            operations,
+            markers: markers.cloned(),
+            timing: timing.cloned(),
+            delegated: delegated.cloned(),
+        }
+    }
+
+    pub(crate) fn validated_projection(
+        &self,
+        publication: &str,
+        boundaries: &Boundaries,
+        sessions: &SessionTimeline,
+    ) -> Option<Projection> {
+        if self.schema_version != 1
+            || self.publication != publication
+            || self.operations.iter().any(|operation| {
+                operation.proxy_call_id_sha256.is_some()
+                    || operation.native_call_id_sha256.is_some()
+            })
+        {
+            return None;
+        }
+        let projection = project(
+            boundaries,
+            sessions,
+            &self.operations,
+            self.markers.as_ref(),
+            self.timing.as_ref(),
+            self.delegated.as_ref(),
+        )
+        .ok()?;
+        (projection.primary_quality != Quality::Unavailable
+            || projection.delegated_quality != Quality::Unavailable)
+            .then_some(projection)
+    }
+}
 
 /// A callback-observed interval, not an actual tool execution boundary.
 #[allow(dead_code)] // Integration with a collector consumer is a separate step.
@@ -43,6 +113,23 @@ pub(crate) struct Projection {
     sessions: BTreeSet<u64>,
 }
 
+#[cfg(test)]
+pub(crate) fn fixture_projection(start_ns: u64, end_ns: u64) -> Projection {
+    Projection {
+        clock_domain: "fixture".into(),
+        primary_quality: Quality::Partial,
+        delegated_quality: Quality::Unavailable,
+        windows: vec![CallbackWindow {
+            session: 1,
+            turn: 1,
+            operation: "turn-1-tool-1".into(),
+            start_ns,
+            end_ns,
+        }],
+        sessions: BTreeSet::from([1]),
+    }
+}
+
 /// A separate producer must establish delegation coverage for this attempt.
 /// Existing adapter timelines alone cannot construct this proof.
 #[allow(dead_code)] // No production consumer has established this contract yet.
@@ -60,6 +147,125 @@ pub(crate) enum Classification<'a> {
     Ambiguous,
     Unavailable,
     Outside,
+}
+
+/// Candidate counts are temporal observations, not ownership or exhaustive coverage.
+pub(crate) struct CandidateCounter {
+    windows: super::turn_attribution::WindowIndex<usize>,
+    projection: Projection,
+    counts: BTreeMap<usize, u64>,
+    observed: u64,
+    outside: u64,
+    boundary: u64,
+    overlap: u64,
+    invalid: u64,
+    active_turn: u64,
+    completed_turns: BTreeSet<(u64, u64)>,
+}
+
+impl CandidateCounter {
+    pub(crate) fn new(projection: &Projection, sessions: &SessionTimeline) -> Self {
+        use super::turn_attribution::{Interval, WindowIndex};
+        Self {
+            windows: WindowIndex::new(
+                projection
+                    .windows
+                    .iter()
+                    .enumerate()
+                    .map(|(index, window)| {
+                        (
+                            Interval {
+                                start: window.start_ns,
+                                end: window.end_ns,
+                            },
+                            index,
+                        )
+                    })
+                    .collect(),
+            ),
+            projection: projection.clone(),
+            counts: BTreeMap::new(),
+            observed: 0,
+            outside: 0,
+            boundary: 0,
+            overlap: 0,
+            invalid: 0,
+            active_turn: 0,
+            completed_turns: projection
+                .windows
+                .iter()
+                .filter_map(|window| {
+                    sessions
+                        .contains_turn(window.session, window.turn)
+                        .then_some((window.session, window.turn))
+                })
+                .collect(),
+        }
+    }
+
+    /// Omit oversized optional rows without discarding the collector summary.
+    pub(crate) fn bounded_document(&self) -> serde_json::Value {
+        let document = self.document();
+        if serde_json::to_vec(&document).is_ok_and(|bytes| bytes.len() <= 384 * 1024) {
+            document
+        } else {
+            serde_json::json!({"schema_version":1,"status":"unavailable"})
+        }
+    }
+
+    pub(crate) fn observe(&mut self, start: Option<u64>, end: Option<u64>) -> Result<(), String> {
+        use super::turn_attribution::{Association, Interval, Unattributed};
+        self.observed = self
+            .observed
+            .checked_add(1)
+            .ok_or("callback count overflow")?;
+        let Some((start, end)) = start
+            .zip(end)
+            .filter(|(start, end)| *start > 0 && start < end)
+        else {
+            self.invalid = self
+                .invalid
+                .checked_add(1)
+                .ok_or("callback count overflow")?;
+            return Ok(());
+        };
+        let slot = match self.windows.classify(Interval { start, end }) {
+            Association::Associated(index)
+                if self.completed_turns.contains(&(
+                    self.projection.windows[index].session,
+                    self.projection.windows[index].turn,
+                )) =>
+            {
+                self.counts.entry(index).or_default()
+            }
+            Association::Associated(_) => &mut self.active_turn,
+            Association::Unattributed(Unattributed::NoWindow) => &mut self.outside,
+            Association::Unattributed(Unattributed::Boundary) => &mut self.boundary,
+            Association::Unattributed(Unattributed::OverlappingWindows) => &mut self.overlap,
+            Association::Unattributed(_) => &mut self.invalid,
+        };
+        *slot = slot.checked_add(1).ok_or("callback count overflow")?;
+        Ok(())
+    }
+
+    pub(crate) fn document(&self) -> serde_json::Value {
+        let quality = |value| match value {
+            Quality::Observed => "observed",
+            Quality::Partial => "partial",
+            Quality::Unavailable => "unavailable",
+        };
+        let rows: Vec<_> = self.counts.iter().map(|(index, events)| {
+            let window = &self.projection.windows[*index];
+            serde_json::json!({"session":window.session,"turn":window.turn,"operation":window.operation,"events":events})
+        }).collect();
+        serde_json::json!({"schema_version":1,"status":"candidate-temporal-observation",
+            "interpretation":"Observed callback overlap only; not causal ownership or complete delegation coverage.",
+            "delegation_coverage":"unknown", "primary_quality":quality(self.projection.primary_quality),
+            "delegated_quality":quality(self.projection.delegated_quality),
+            "observed":self.observed,"candidates":rows,"outside_observed_windows":self.outside,
+            "boundary":self.boundary,"overlapping_windows":self.overlap,"invalid_clock_or_interval":self.invalid,
+            "incomplete_turn":self.active_turn})
+    }
 }
 
 #[allow(dead_code)]
@@ -269,6 +475,9 @@ pub(crate) fn project(
                         && binding.turn == turn
                         && start_ns < end_ns
                     {
+                        if !sessions.contains_turn(session, turn) {
+                            result.delegated_quality = Quality::Partial;
+                        }
                         result.windows.push(CallbackWindow {
                             session,
                             turn,
@@ -293,7 +502,7 @@ pub(crate) fn project(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{Value, json};
 
@@ -338,6 +547,54 @@ mod tests {
             "quality":"complete-callback-stream","timestamps":[101,120,180,199],
             "bindings":[{"marker_operation":"tool-1","semantic_operation":"turn-1-tool-1","turn":1}],"binding_quality":"partial"});
         (boundaries, sessions, operations, markers, timing)
+    }
+
+    pub(crate) fn report_fixture(publication: &str) -> (Value, Value, Value, Value) {
+        let (boundaries, mut sessions, operations, markers, timing) =
+            primary("opencode-plugin-lifecycle-v1");
+        let mut session_document = serde_json::to_value(&sessions).unwrap();
+        session_document["sessions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":2,"parent":1,"completed":false,
+            "turns":[{"index":1,"start_ns":110,"end_ns":140}]}));
+        session_document["publication"] = publication.into();
+        sessions = serde_json::from_value(session_document.clone()).unwrap();
+        let delegated: DelegatedCallbacks = serde_json::from_value(json!({"schema_version":1,
+            "source":"opencode-plugin-child-callback-v1","clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "kernel_monotonic_boot_domain":"b".repeat(64),"timestamp_origin":"adapter-callback-observed",
+            "causal_ownership":"unproven","quality":"incomplete","observed_sequences":7,"overflow":false,
+            "events":[{"sequence":1,"session":2,"turn":1,"kind":"turn-start","timestamp_ns":111},
+                {"sequence":2,"session":2,"turn":1,"kind":"tool-start","operation":"child-tool-1","timestamp_ns":115},
+                {"sequence":3,"session":2,"turn":1,"kind":"tool-end","operation":"child-tool-1","timestamp_ns":125},
+                {"sequence":4,"session":2,"turn":1,"kind":"turn-end","timestamp_ns":140},
+                {"sequence":5,"session":2,"turn":2,"kind":"turn-start","timestamp_ns":185},
+                {"sequence":6,"session":2,"turn":2,"kind":"tool-start","operation":"child-tool-2","timestamp_ns":190},
+                {"sequence":7,"session":2,"turn":2,"kind":"tool-end","operation":"child-tool-2","timestamp_ns":195}],
+            "bindings":[{"session":2,"turn":1,"operation":"child-tool-1","semantic_operation":"session-2-turn-1-tool-1"},
+                {"session":2,"turn":2,"operation":"child-tool-2","semantic_operation":"session-2-turn-2-tool-2"}]})).unwrap();
+        let markers = serde_json::from_value(markers).unwrap();
+        let timing = serde_json::from_value(timing).unwrap();
+        let evidence = Evidence::new(
+            publication,
+            &operations,
+            Some(&markers),
+            Some(&timing),
+            Some(&delegated),
+        );
+        let projection = evidence
+            .validated_projection(publication, &boundaries, &sessions)
+            .unwrap();
+        let mut counter = CandidateCounter::new(&projection, &sessions);
+        counter.observe(Some(116), Some(117)).unwrap();
+        counter.observe(Some(191), Some(192)).unwrap();
+        (
+            serde_json::to_value(boundaries).unwrap(),
+            session_document,
+            serde_json::to_value(evidence).unwrap(),
+            counter.document(),
+        )
     }
 
     fn run(source: &str, change: impl FnOnce(&mut Value, &mut Value)) -> Projection {
@@ -409,6 +666,74 @@ mod tests {
                 Classification::Unavailable
             );
         }
+    }
+
+    #[test]
+    fn candidate_counts_are_observational_bounded_and_partitioned() {
+        for source in ["pi-extension-lifecycle-v1", "opencode-plugin-lifecycle-v1"] {
+            let mut projection = run(source, |_, _| {});
+            projection.primary_quality = Quality::Partial;
+            projection.windows.push(CallbackWindow {
+                session: 2,
+                turn: 1,
+                operation: "session-2-turn-1-tool-1".into(),
+                start_ns: 150,
+                end_ns: 170,
+            });
+            let (_, sessions, _, _, _) = primary(source);
+            let mut counter = CandidateCounter::new(&projection, &sessions);
+            for (start, end) in [
+                (Some(125), Some(130)),
+                (Some(120), Some(130)),
+                (Some(155), Some(160)),
+                (Some(190), Some(195)),
+                (None, Some(140)),
+            ] {
+                counter.observe(start, end).unwrap();
+            }
+            let document = counter.document();
+            assert_eq!(document["observed"], 5);
+            assert_eq!(document["candidates"][0]["events"], 1);
+            assert_eq!(document["boundary"], 1);
+            assert_eq!(document["overlapping_windows"], 1);
+            assert_eq!(document["outside_observed_windows"], 1);
+            assert_eq!(document["invalid_clock_or_interval"], 1);
+            assert_eq!(document["primary_quality"], "partial");
+            assert_eq!(document["delegation_coverage"], "unknown");
+        }
+    }
+
+    #[test]
+    fn active_child_callback_stays_unassigned_and_preserves_completed_candidates() {
+        let (_, _, _, document) = report_fixture("current");
+        assert_eq!(document["observed"], 2);
+        assert_eq!(
+            document["candidates"][0]["operation"],
+            "session-2-turn-1-tool-1"
+        );
+        assert_eq!(document["candidates"][0]["events"], 1);
+        assert_eq!(document["incomplete_turn"], 1);
+        assert_eq!(document["delegated_quality"], "partial");
+    }
+
+    #[test]
+    fn oversized_optional_candidates_do_not_replace_collector_summary() {
+        let (_, sessions, _, _, _) = primary("pi-extension-lifecycle-v1");
+        let mut projection = run("pi-extension-lifecycle-v1", |_, _| {});
+        projection.windows = (0..4096)
+            .map(|index| CallbackWindow {
+                session: 1,
+                turn: 1,
+                operation: "x".repeat(128),
+                start_ns: index * 3 + 1,
+                end_ns: index * 3 + 3,
+            })
+            .collect();
+        let mut counter = CandidateCounter::new(&projection, &sessions);
+        for index in 0..4096 {
+            counter.counts.insert(index, 1);
+        }
+        assert_eq!(counter.bounded_document()["status"], "unavailable");
     }
 
     #[test]

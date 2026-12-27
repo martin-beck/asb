@@ -2297,7 +2297,7 @@ fn write_landlock_report(stage: &Path, prepared: &PreparedReport) -> Result<(), 
     fs::write(stage.join("landlock-analysis-report.html"), html).map_err(crate::io_error)
 }
 
-fn render_session_temporal_summaries(documents: &BTreeMap<String, Value>) -> String {
+pub(super) fn render_session_temporal_summaries(documents: &BTreeMap<String, Value>) -> String {
     let mut html = String::new();
     for (name, collector, label) in [
         ("apparmor-session-temporal", "apparmor", "AppArmor"),
@@ -2358,14 +2358,24 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
     let boundary = document.get("boundary")?.as_u64()?;
     let overlapping = document.get("overlapping_windows")?.as_u64()?;
     let invalid = document.get("invalid_clock_or_interval")?.as_u64()?;
+    let incomplete_uncertain = document
+        .get("incomplete_session_uncertain")
+        .map(Value::as_u64)
+        .unwrap_or(Some(0))?;
+    if document["incomplete_sessions"] == true
+        && document.get("incomplete_session_uncertain").is_none()
+    {
+        return None;
+    }
     let turns = document.get("by_session_turn")?.as_array()?;
-    if turns.len() > 4096 {
+    if turns.len() > 4096 || (document["incomplete_sessions"] == true && !turns.is_empty()) {
         return None;
     }
     let mut total = outside
         .checked_add(boundary)?
         .checked_add(overlapping)?
-        .checked_add(invalid)?;
+        .checked_add(invalid)?
+        .checked_add(incomplete_uncertain)?;
     let mut seen = std::collections::BTreeSet::new();
     let mut rows = String::new();
     for turn in turns {
@@ -2411,9 +2421,109 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
         return None;
     }
     let quality = session_temporal_quality(document.get("capture_quality"), collector);
+    let incomplete_sessions = if document["incomplete_sessions"] == true {
+        "<p>Some observed sessions are incomplete; their active turns are not in the session windows. Otherwise unique matches remain uncertain because an active turn may overlap.</p>"
+    } else {
+        ""
+    };
+    let callbacks = match document.get("callback_candidates") {
+        None => String::new(),
+        Some(value) => render_callback_candidates(value).unwrap_or_else(|| {
+            "<p>Callback candidate observations unavailable or invalid.</p>".into()
+        }),
+    };
     Some(format!(
-        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; invalid clock or interval: {invalid}.</p>{quality}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; incomplete-session uncertainty: {incomplete_uncertain}; invalid clock or interval: {invalid}.</p>{quality}{incomplete_sessions}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>{callbacks}"
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn incomplete_sessions_never_render_unique_session_claims() {
+    let mut document = serde_json::json!({"schema_version":1,"collector":"landlock",
+        "status":"temporal-observation","incomplete_sessions":true,
+        "observed":1,"outside_observed_windows":0,"boundary":0,"overlapping_windows":0,
+        "invalid_clock_or_interval":0,"incomplete_session_uncertain":1,"by_session_turn":[]});
+    let html = session_temporal_summary(&document, "landlock").unwrap();
+    assert!(html.contains("incomplete-session uncertainty: 1"));
+    document["incomplete_session_uncertain"] = 0.into();
+    document["by_session_turn"] = serde_json::json!([{"session":1,"turn":1,"events":1}]);
+    assert!(session_temporal_summary(&document, "landlock").is_none());
+    document
+        .as_object_mut()
+        .unwrap()
+        .remove("incomplete_session_uncertain");
+    assert!(session_temporal_summary(&document, "landlock").is_none());
+}
+
+fn render_callback_candidates(value: &Value) -> Option<String> {
+    if value["schema_version"] != 1
+        || value["status"] != "candidate-temporal-observation"
+        || value["delegation_coverage"] != "unknown"
+    {
+        return None;
+    }
+    let quality = |name: &str| {
+        value[name]
+            .as_str()
+            .filter(|v| matches!(*v, "observed" | "partial" | "unavailable"))
+    };
+    let primary = quality("primary_quality")?;
+    let delegated = quality("delegated_quality")?;
+    let observed = value["observed"].as_u64()?;
+    let outside = value["outside_observed_windows"].as_u64()?;
+    let boundary = value["boundary"].as_u64()?;
+    let overlap = value["overlapping_windows"].as_u64()?;
+    let invalid = value["invalid_clock_or_interval"].as_u64()?;
+    let active_turn = value["incomplete_turn"].as_u64()?;
+    let mut total = outside
+        .checked_add(boundary)?
+        .checked_add(overlap)?
+        .checked_add(invalid)?
+        .checked_add(active_turn)?;
+    let candidates = value["candidates"].as_array()?;
+    if candidates.len() > 4096 {
+        return None;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut rows = String::new();
+    for candidate in candidates {
+        let session = candidate["session"].as_u64()?;
+        let turn = candidate["turn"].as_u64()?;
+        let operation = candidate["operation"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128)?;
+        let events = candidate["events"].as_u64()?;
+        if session == 0 || turn == 0 || events == 0 || !seen.insert((session, turn, operation)) {
+            return None;
+        }
+        total = total.checked_add(events)?;
+        rows.push_str(&format!(
+            "<tr><td>{session}</td><td>{turn}</td><td>{}</td><td>{events}</td></tr>",
+            escape(operation)
+        ));
+    }
+    if total != observed {
+        return None;
+    }
+    Some(format!(
+        "<details><summary>Observed callback candidates (not causal)</summary><p>Callback overlap is not causal ownership; delegation coverage is unknown. Primary callbacks: {primary}; delegated callbacks: {delegated}. Unobserved delegated work can change these candidates.</p><p>Intervals: {observed}; outside observed callbacks: {outside}; crossing a boundary: {boundary}; overlapping callbacks: {overlap}; incomplete turn: {active_turn}; invalid clock or interval: {invalid}.</p><table><thead><tr><th>Session</th><th>Turn</th><th>Operation</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table></details>"
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn callback_candidates_render_uncertainty_and_reject_invalid_partition() {
+    let mut value = serde_json::json!({"schema_version":1,"status":"candidate-temporal-observation",
+        "delegation_coverage":"unknown","primary_quality":"partial","delegated_quality":"unavailable",
+        "observed":3,"outside_observed_windows":1,"boundary":0,"overlapping_windows":1,"invalid_clock_or_interval":0,"incomplete_turn":0,
+        "candidates":[{"session":1,"turn":1,"operation":"<tool>","events":1}]});
+    let html = render_callback_candidates(&value).unwrap();
+    assert!(html.contains("not causal"));
+    assert!(html.contains("delegation coverage is unknown"));
+    assert!(html.contains("&lt;tool&gt;"));
+    value["observed"] = 4.into();
+    assert!(render_callback_candidates(&value).is_none());
 }
 
 fn session_temporal_quality(quality: Option<&Value>, collector: &str) -> String {

@@ -2188,7 +2188,7 @@ mod tests {
         std::fs::create_dir_all(tools.join("bin")).unwrap();
         let perf = tools.join("bin/perf");
         let stat_ready = root.join("stat-ready");
-        std::fs::write(&perf, format!("#!/usr/bin/python3\nimport os,signal,sys,time\nsignal.signal(signal.SIGINT,lambda *_:sys.exit(0))\na=sys.argv[1:]\nif a[0]=='record':\n deadline=time.monotonic()+10\n while not os.path.exists({ready:?}) and time.monotonic()<deadline: time.sleep(.005)\n if not os.path.exists({ready:?}):\n  print('stat fixture did not become ready',file=sys.stderr,flush=True)\n  sys.exit(2)\n print('No such process',file=sys.stderr,flush=True)\n sys.exit(1)\nopen({ready:?},'w').close()\nwhile True: time.sleep(1)\n", ready=stat_ready.to_string_lossy())).unwrap();
+        std::fs::write(&perf, format!("#!/usr/bin/python3\nimport os,signal,sys,time\nsignal.signal(signal.SIGINT,lambda *_:sys.exit(0))\na=sys.argv[1:]\nif a==['--version']:\n print('perf fixture')\n sys.exit(0)\nif a[0]=='record':\n deadline=time.monotonic()+10\n while not os.path.exists({ready:?}) and time.monotonic()<deadline: time.sleep(.005)\n if not os.path.exists({ready:?}):\n  print('stat fixture did not become ready',file=sys.stderr,flush=True)\n  sys.exit(2)\n print('No such process',file=sys.stderr,flush=True)\n sys.exit(1)\nopen({ready:?},'w').close()\nwhile True: time.sleep(1)\n", ready=stat_ready.to_string_lossy())).unwrap();
         std::fs::set_permissions(&perf, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut target = std::process::Command::new("sleep")
             .arg("30")
@@ -2200,6 +2200,10 @@ mod tests {
             Some(&tools),
         )
         .unwrap();
+        assert!(
+            !stat_ready.exists(),
+            "version probe must not signal stat readiness"
+        );
         super::ADAPTER
             .configure(&mut session, &["perf".into()])
             .unwrap();
