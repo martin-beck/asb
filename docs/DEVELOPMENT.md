@@ -1,7 +1,8 @@
 # Development
 
-AppArmor and Landlock analysis report producer pipe drainage, helper detach-call
-status and the last empty ring poll separately. Existing wire versions do not
+AppArmor and Landlock analysis report buffered producer pipe drainage, helper
+detach-call status and the last empty ring poll separately. Buffered drainage
+does not establish pipe EOF. Existing wire versions do not
 reliably identify whether detach failures were counted; detach remains
 unconfirmed. Neither an
 empty poll nor successful detach calls establish callback quiescence, a common
