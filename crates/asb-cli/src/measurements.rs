@@ -96,7 +96,9 @@ pub(crate) fn valid_supervisor_hook_counts(value: &serde_json::Value) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn unavailable_supervisor_temporal_observations(reason: &'static str) -> [serde_json::Value; 2] {
+pub(crate) fn unavailable_supervisor_temporal_observations(
+    reason: &'static str,
+) -> [serde_json::Value; 2] {
     std::array::from_fn(|index| {
         serde_json::json!({
             "schema_version":1,"collector":(["apparmor", "landlock"][index]),

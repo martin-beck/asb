@@ -3844,12 +3844,12 @@ mod tests {
         let script = format!(
             r#"import array,fcntl,os,socket,sys
 s=socket.socket(fileno=0)
-assert s.recv(1)==b''
 fd=os.memfd_create('observation',os.MFD_ALLOW_SEALING)
 os.write(fd,{payload:?}.encode())
 fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
 ro=os.open('/proc/self/fd/'+str(fd),os.O_RDONLY)
 s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro]))])
+assert s.recv(1)==b'S'
 fd2=os.memfd_create('timed',os.MFD_ALLOW_SEALING)
 os.write(fd2,b'timed evidence')
 fcntl.fcntl(fd2,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
@@ -3905,12 +3905,12 @@ s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro2]))])
         let script = format!(
             r#"import array,fcntl,os,socket,time
 s=socket.socket(fileno=0)
-assert s.recv(1)==b''
 fd=os.memfd_create('observation',os.MFD_ALLOW_SEALING)
 os.write(fd,{payload:?}.encode())
 fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_SEAL)
 ro=os.open('/proc/self/fd/'+str(fd),os.O_RDONLY)
 s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro]))])
+assert s.recv(1)==b'S'
 time.sleep(60)
 "#,
             payload = observation.to_string()
