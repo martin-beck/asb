@@ -257,6 +257,8 @@ pub(crate) struct SessionTimeline {
     source: String,
     clock: String,
     clock_domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication: Option<String>,
     sessions: Vec<ObservedSession>,
 }
 
@@ -270,6 +272,66 @@ struct ObservedSession {
 }
 
 impl SessionTimeline {
+    pub(crate) fn temporal_windows(
+        &self,
+        boundaries: &Boundaries,
+    ) -> Result<Vec<super::turn_attribution::TurnWindow>, String> {
+        self.validate(boundaries)?;
+        if self.sessions.iter().any(|session| !session.completed) {
+            return Err("session timeline contains an incomplete session".into());
+        }
+        Ok(self
+            .sessions
+            .iter()
+            .flat_map(|session| {
+                session
+                    .turns
+                    .iter()
+                    .map(move |turn| super::turn_attribution::TurnWindow {
+                        id: super::turn_attribution::TurnId {
+                            session: session.id,
+                            turn: turn.index,
+                        },
+                        interval: super::turn_attribution::Interval {
+                            start: turn.start_ns,
+                            end: turn.end_ns,
+                        },
+                    })
+            })
+            .collect())
+    }
+
+    pub(crate) fn temporal_source(&self) -> &str {
+        &self.source
+    }
+
+    pub(crate) fn publication(&self) -> Option<&str> {
+        self.publication.as_deref()
+    }
+
+    pub(crate) fn contains_turn(&self, session: u64, turn: u64) -> bool {
+        self.sessions
+            .iter()
+            .any(|entry| entry.id == session && entry.turns.iter().any(|item| item.index == turn))
+    }
+
+    /// Pi observes only its root session; this does not assert no delegation.
+    pub(crate) fn pi_root(boundaries: &Boundaries) -> Self {
+        Self {
+            schema_version: 1,
+            source: PI_OPERATION_SOURCE.into(),
+            clock: boundaries.clock.clone(),
+            clock_domain: boundaries.clock_domain.clone(),
+            publication: None,
+            sessions: vec![ObservedSession {
+                id: 1,
+                parent: None,
+                completed: boundaries.completed,
+                turns: boundaries.turns.clone(),
+            }],
+        }
+    }
+
     pub(crate) fn validate(&self, boundaries: &Boundaries) -> Result<(), String> {
         if self.schema_version != 1
             || !matches!(
@@ -2199,6 +2261,7 @@ pub(crate) fn publish(
     let replay_observation = state.replay_observation.clone();
     let replay_attempt = state.replay_attempt.clone();
     drop(state);
+    let temporal_publication = session.session_temporal_publication.clone();
     let boundary_validation = raw_boundaries
         .as_ref()
         .map(|boundaries| boundaries.validate(reported));
@@ -2279,12 +2342,18 @@ pub(crate) fn publish(
         );
     };
     boundary_validation.expect("present boundaries were validated")?;
-    if let Some(sessions) = sessions
-        && (sessions.validate(&raw_boundaries).is_err()
-            || super::write_json(&session.dir.join("agent-sessions.json"), &sessions).is_err())
-    {
-        eprintln!("ASB: optional session timeline is invalid or could not be published");
-    }
+    let published_sessions = sessions.as_ref().filter(|sessions| {
+        let mut timeline = (*sessions).clone();
+        timeline.publication = Some(temporal_publication.clone());
+        if sessions.validate(&raw_boundaries).is_err()
+            || super::write_json(&session.dir.join("agent-sessions.json"), &timeline).is_err()
+        {
+            eprintln!("ASB: optional session timeline is invalid or could not be published");
+            false
+        } else {
+            true
+        }
+    });
     validate_semantic_operations(&semantic_operations, &raw_boundaries)?;
     let execution = session.execution_window_document();
     let controller_execution_envelope =
@@ -2307,6 +2376,17 @@ pub(crate) fn publish(
     let mut operation_sequence = 0usize;
     for adapter in session.adapters.clone() {
         collector_order.push(adapter.id());
+        if let Err(error) = adapter.publish_session_temporal_observations(
+            session,
+            &raw_boundaries,
+            published_sessions,
+            &temporal_publication,
+        ) {
+            eprintln!(
+                "ASB: optional {} session temporal observations unavailable: {error}",
+                adapter.id()
+            );
+        }
         let boundaries = if adapter.supports_phase_enriched_turn_attribution() {
             &phase_boundaries
         } else {
@@ -2502,6 +2582,7 @@ pub(crate) fn publish(
         &session.dir.join("turn-measurements.json"),
         &serde_json::json!({
             "schema_version":1,"status":"observed","turns":raw_boundaries.turns,
+            "session_temporal_publication":temporal_publication,
             "landlock_turn_attribution":"raw-logical-v1",
             "phase_enriched_turns":phase_boundaries.attribution_turns(),
             "adapter_edge_attribution_envelope":raw_boundaries.edge_attribution_envelope,
@@ -5571,6 +5652,7 @@ mod tests {
             source: OPENCODE_OPERATION_SOURCE.into(),
             clock: root.clock.clone(),
             clock_domain: root.clock_domain.clone(),
+            publication: None,
             sessions: vec![
                 ObservedSession {
                     id: 1,
@@ -5592,6 +5674,26 @@ mod tests {
             ],
         };
         assert!(graph.validate(&root).is_ok());
+        assert!(super::super::turn_attribution::SessionCounter::new(&root, &graph).is_err());
+        graph.sessions[1].completed = true;
+        let mut counter =
+            super::super::turn_attribution::SessionCounter::new(&root, &graph).unwrap();
+        counter.observe(Some(11), Some(12));
+        counter.observe(Some(16), Some(17));
+        counter.observe(Some(9), Some(10));
+        counter.observe(Some(31), Some(32));
+        counter.observe(None, Some(32));
+        let document = counter.document("fixture");
+        assert_eq!(document["observed"], 5);
+        assert_eq!(
+            document["by_session_turn"],
+            serde_json::json!([{"session":1,"turn":1,"events":1}])
+        );
+        assert_eq!(document["overlapping_windows"], 1);
+        assert_eq!(document["boundary"], 1);
+        assert_eq!(document["outside_observed_windows"], 1);
+        assert_eq!(document["invalid_clock_or_interval"], 1);
+        graph.sessions[1].completed = false;
         graph.sessions[1].parent = Some(2);
         assert!(graph.validate(&root).is_err());
         graph.sessions[1].parent = Some(1);
@@ -5615,6 +5717,250 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn security_session_counter_rejects_invalid_timeline_and_keeps_distinct_turns() {
+        let root = boundaries();
+        let mut graph = SessionTimeline::pi_root(&root);
+        let mut counter =
+            super::super::turn_attribution::SessionCounter::new(&root, &graph).unwrap();
+        counter.observe(Some(11), Some(12));
+        counter.observe(Some(21), Some(22));
+        counter.observe(Some(20), Some(21));
+        let output = counter.document("landlock");
+        assert_eq!(output["observed"], 3);
+        assert_eq!(
+            output["by_session_turn"],
+            serde_json::json!([
+                {"session":1,"turn":1,"events":1}, {"session":1,"turn":2,"events":1}
+            ])
+        );
+        assert_eq!(output["overlapping_windows"], 1);
+        graph.clock_domain = "b".repeat(64);
+        assert!(super::super::turn_attribution::SessionCounter::new(&root, &graph).is_err());
+    }
+
+    #[test]
+    fn optional_session_summary_write_failure_does_not_fail_turn_publication() {
+        use crate::collectors::CollectorAdapter;
+        struct FailingOptional;
+        impl CollectorAdapter for FailingOptional {
+            fn id(&self) -> &'static str {
+                "failing-optional-session"
+            }
+            fn publish_session_temporal_observations(
+                &self,
+                _: &mut super::super::Session,
+                _: &Boundaries,
+                _: Option<&SessionTimeline>,
+                _: &str,
+            ) -> Result<(), String> {
+                Err("simulated optional write failure".into())
+            }
+        }
+        static ADAPTER: FailingOptional = FailingOptional;
+        let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-optional-turn-")
+            .unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        session.set_test_adapters(vec![&ADAPTER]);
+        session.state::<State>().borrow_mut().boundaries = Some(boundaries());
+        publish(&mut session, Some(2), &[]).unwrap();
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("turn-measurements.json")).unwrap())
+                .unwrap();
+        assert!(document["session_temporal_publication"].as_str().is_some());
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn session_summary_requires_successful_current_timeline_publication() {
+        use crate::collectors::CollectorAdapter;
+        use crate::evidence::{FaultPoint, tests::Scope};
+        struct SummaryAdapter;
+        impl CollectorAdapter for SummaryAdapter {
+            fn id(&self) -> &'static str {
+                "session-timeline-fixture"
+            }
+            fn publish_session_temporal_observations(
+                &self,
+                session: &mut super::super::Session,
+                _: &Boundaries,
+                sessions: Option<&SessionTimeline>,
+                publication: &str,
+            ) -> Result<(), String> {
+                let sessions = sessions.ok_or("timeline unavailable")?;
+                super::super::write_json(
+                    &session.dir.join("session-summary-fixture.json"),
+                    &serde_json::json!({"publication":publication,"timeline":sessions}),
+                )
+            }
+        }
+        static ADAPTER: SummaryAdapter = SummaryAdapter;
+        let dir = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-session-fault-")
+            .unwrap();
+        let timeline_path = dir.join("agent-sessions.json");
+        let summary_path = dir.join("session-summary-fixture.json");
+        std::fs::write(&timeline_path, "old timeline").unwrap();
+        std::fs::write(&summary_path, "old summary").unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        session.set_test_adapters(vec![&ADAPTER]);
+        {
+            let cell = session.state::<State>();
+            let mut state = cell.borrow_mut();
+            let boundaries = boundaries();
+            state.sessions = Some(SessionTimeline::pi_root(&boundaries));
+            state.boundaries = Some(boundaries);
+        }
+        let fault = Scope::new(timeline_path.clone(), Some(FaultPoint::FileSync), vec![]);
+        publish(&mut session, Some(2), &[]).unwrap();
+        assert_eq!(fault.hits(), 1);
+        drop(fault);
+        assert_eq!(
+            std::fs::read_to_string(&timeline_path).unwrap(),
+            "old timeline"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&summary_path).unwrap(),
+            "old summary"
+        );
+        assert!(dir.join("turn-measurements.json").is_file());
+
+        publish(&mut session, Some(2), &[]).unwrap();
+        let timeline: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&timeline_path).unwrap()).unwrap();
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+        let mut timeline_without_publication = timeline.clone();
+        timeline_without_publication
+            .as_object_mut()
+            .unwrap()
+            .remove("publication");
+        assert_eq!(summary["timeline"], timeline_without_publication);
+        assert_eq!(
+            timeline["publication"],
+            session.session_temporal_publication
+        );
+        assert_eq!(summary["publication"], session.session_temporal_publication);
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn security_session_counter_stays_bounded_for_large_stream() {
+        let root = boundaries();
+        let graph = SessionTimeline::pi_root(&root);
+        let mut counter =
+            super::super::turn_attribution::SessionCounter::new(&root, &graph).unwrap();
+        for _ in 0..100_000 {
+            counter.observe(Some(11), Some(12));
+            counter.observe(Some(31), Some(32));
+        }
+        let output = counter.document("apparmor");
+        assert_eq!(output["observed"], 200_000);
+        assert_eq!(output["by_session_turn"][0]["events"], 100_000);
+        assert_eq!(output["outside_observed_windows"], 100_000);
+        assert!(serde_json::to_vec(&output).unwrap().len() < 2048);
+    }
+
+    #[test]
+    fn security_session_counter_finds_observed_child_turn_outside_root() {
+        let root = boundaries();
+        let mut graph = SessionTimeline::pi_root(&root);
+        graph.source = OPENCODE_OPERATION_SOURCE.into();
+        graph.sessions.push(ObservedSession {
+            id: 2,
+            parent: Some(1),
+            completed: true,
+            turns: vec![Turn {
+                index: 1,
+                start_ns: 31,
+                end_ns: 40,
+                tool_calls: None,
+            }],
+        });
+        let mut counter =
+            super::super::turn_attribution::SessionCounter::new(&root, &graph).unwrap();
+        counter.observe(Some(32), Some(33));
+        assert_eq!(
+            counter.document("landlock")["by_session_turn"],
+            serde_json::json!([{"session":2,"turn":1,"events":1}])
+        );
+        graph.sessions[1].completed = false;
+        assert!(super::super::turn_attribution::SessionCounter::new(&root, &graph).is_err());
+    }
+
+    #[test]
+    fn security_session_counter_matches_reference_on_small_window_matrix() {
+        use super::super::turn_attribution::SessionCounter;
+        let root = boundaries();
+        let graph = SessionTimeline::pi_root(&root);
+        let mut counter = SessionCounter::new(&root, &graph).unwrap();
+        let mut expected = [0u64; 5];
+        for start in 1..35 {
+            for end in start + 1..36 {
+                counter.observe(Some(start), Some(end));
+                let overlaps: Vec<_> = root
+                    .turns
+                    .iter()
+                    .filter(|turn| turn.start_ns <= end && turn.end_ns >= start)
+                    .collect();
+                match overlaps.as_slice() {
+                    [] => expected[2] += 1,
+                    [turn] if turn.start_ns < start && end < turn.end_ns => {
+                        expected[(turn.index - 1) as usize] += 1
+                    }
+                    [_] => expected[3] += 1,
+                    _ => expected[4] += 1,
+                }
+            }
+        }
+        let output = counter.document("fixture");
+        assert_eq!(output["by_session_turn"][0]["events"], expected[0]);
+        assert_eq!(output["by_session_turn"][1]["events"], expected[1]);
+        assert_eq!(output["outside_observed_windows"], expected[2]);
+        assert_eq!(output["boundary"], expected[3]);
+        assert_eq!(output["overlapping_windows"], expected[4]);
+    }
+
+    #[test]
+    fn security_session_counter_does_not_claim_ownership_or_complete_coverage() {
+        let root = boundaries();
+        let mut counter = super::super::turn_attribution::SessionCounter::new(
+            &root,
+            &SessionTimeline::pi_root(&root),
+        )
+        .unwrap();
+        counter.observe(Some(11), Some(12));
+        let output = counter.document("fixture");
+        assert_eq!(output["by_session_turn"][0]["events"], 1);
+        assert!(output["scope"].as_str().unwrap().contains("not causal"));
+        assert!(
+            output["quality"]
+                .as_str()
+                .unwrap()
+                .contains("not established")
+        );
+    }
+
+    #[test]
+    fn security_session_counter_rejects_malformed_and_oversized_timeline() {
+        let root = boundaries();
+        let mut graph = SessionTimeline::pi_root(&root);
+        graph.sessions[0].turns[0].end_ns = 21;
+        assert!(super::super::turn_attribution::SessionCounter::new(&root, &graph).is_err());
+        let mut graph = SessionTimeline::pi_root(&root);
+        graph.sessions = (1..=1025)
+            .map(|id| ObservedSession {
+                id,
+                parent: (id > 1).then_some(1),
+                completed: true,
+                turns: Vec::new(),
+            })
+            .collect();
+        graph.sessions[0].turns = root.turns.clone();
+        assert!(super::super::turn_attribution::SessionCounter::new(&root, &graph).is_err());
     }
 
     #[test]

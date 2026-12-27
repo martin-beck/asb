@@ -535,6 +535,9 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
     let private_documents = [
         "operation-events.json",
         "supervisor-marker-observation.json",
+        "apparmor-session-temporal.json",
+        "landlock-session-temporal.json",
+        "agent-sessions.json",
     ]
     .map(|name| measurement_dir.join(name));
     let private_document_identities: BTreeSet<_> = private_documents
@@ -2535,6 +2538,233 @@ mod tests {
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn delegated_landlock_temporal_report_requires_existing_session_turns() {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-delegated-landlock-report-",
+        )
+        .unwrap();
+        let measurements = root.join("sweep-results/000-one/measurements");
+        std::fs::create_dir_all(&measurements).unwrap();
+        std::fs::write(
+            root.join("one.toml"),
+            "agent='opencode'\nworkload='bug-fix'\nprovider='local'\nmodel='m'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("sweep.toml"), "configs=['one.toml']\n").unwrap();
+        std::fs::write(
+            measurements.join("run.json"),
+            json!({
+                "status":"completed","elapsed_ms":12,"session_temporal_publication":"current"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            measurements.join("turn-measurements.json"),
+            json!({
+                "session_temporal_publication":"current"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let boundaries = json!({"schema_version":1,"clock":"CLOCK_MONOTONIC",
+            "clock_domain":"a".repeat(64),"completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":10,"end_ns":100}]});
+        std::fs::write(
+            measurements.join("agent-turns.json"),
+            boundaries.to_string(),
+        )
+        .unwrap();
+        let timeline = json!({
+            "schema_version":1,"source":"opencode-step-finish-v1","clock":"CLOCK_MONOTONIC",
+            "clock_domain":"a".repeat(64),"publication":"current","sessions":[
+                {"id":1,"parent":null,"completed":true,"turns":boundaries["turns"]},
+                {"id":2,"parent":1,"completed":true,"turns":[{"index":1,"start_ns":20,"end_ns":40}]}
+            ]
+        });
+        std::fs::write(
+            measurements.join("agent-sessions.json"),
+            timeline.to_string(),
+        )
+        .unwrap();
+        let summary_path = measurements.join("landlock-session-temporal.json");
+        let mut summary = json!({"schema_version":1,"collector":"landlock",
+            "status":"temporal-observation","publication":"current","observed":2,
+            "outside_observed_windows":0,"boundary":0,"overlapping_windows":0,
+            "invalid_clock_or_interval":0,"by_session_turn":[{"session":2,"turn":1,"events":2}]});
+        let report = root.join("results/sweep-comparison/landlock-analysis-report.html");
+        for (session, turn, valid) in [(2, 1, true), (3, 1, false), (2, 2, false), (1, 1, true)] {
+            summary["by_session_turn"][0]["session"] = json!(session);
+            summary["by_session_turn"][0]["turn"] = json!(turn);
+            std::fs::write(&summary_path, summary.to_string()).unwrap();
+            super::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+            let html = std::fs::read_to_string(&report).unwrap();
+            if valid {
+                assert!(html.contains("Landlock observed session timing (recorded, unverified)"));
+                assert!(html.contains(&format!("<td>{session}</td><td>{turn}</td><td>2</td>")));
+                assert!(html.contains("do not establish causal ownership"));
+            } else {
+                assert!(html.contains("Landlock observed session timing unavailable"));
+                assert!(!html.contains(&format!("<td>{session}</td><td>{turn}</td><td>2</td>")));
+            }
+        }
+        summary["by_session_turn"][0]["session"] = json!(2);
+        std::fs::write(&summary_path, summary.to_string()).unwrap();
+        for (field, invalid) in [
+            ("schema_version", json!(2)),
+            ("clock", json!("CLOCK_REALTIME")),
+            ("clock_domain", json!("invalid")),
+            ("completed", json!(false)),
+            ("turn_end_events", json!(2)),
+            ("total_turns", json!(2)),
+        ] {
+            let mut invalid_boundaries = boundaries.clone();
+            invalid_boundaries[field] = invalid.clone();
+            let mut matching_timeline = timeline.clone();
+            match field {
+                "clock" | "clock_domain" => matching_timeline[field] = invalid,
+                "completed" => matching_timeline["sessions"][0]["completed"] = invalid,
+                _ => {}
+            }
+            std::fs::write(
+                measurements.join("agent-turns.json"),
+                invalid_boundaries.to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                measurements.join("agent-sessions.json"),
+                matching_timeline.to_string(),
+            )
+            .unwrap();
+            super::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+            let html = std::fs::read_to_string(&report).unwrap();
+            assert!(
+                html.contains("Landlock observed session timing unavailable"),
+                "accepted invalid {field}"
+            );
+            assert!(!html.contains("<td>2</td><td>1</td><td>2</td>"));
+        }
+        std::fs::write(
+            measurements.join("agent-turns.json"),
+            boundaries.to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            measurements.join("agent-sessions.json"),
+            timeline.to_string(),
+        )
+        .unwrap();
+        super::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+        let html = std::fs::read_to_string(&report).unwrap();
+        assert!(html.contains("<td>2</td><td>1</td><td>2</td>"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temporal_summary_artifacts_and_aliases_are_never_linked() {
+        use std::os::unix::fs::symlink;
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-private-temporal-")
+                .unwrap();
+        let measurements = root.join("sweep-results/000-one/measurements");
+        std::fs::create_dir_all(&measurements).unwrap();
+        std::fs::write(
+            root.join("one.toml"),
+            "agent='codex'\nworkload='bug-fix'\nprovider='local'\nmodel='m'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("sweep.toml"), "configs=['one.toml']\n").unwrap();
+        let run = json!({"status":"completed","success":true,"success_rate":1.0,"elapsed_ms":12,"session_temporal_publication":"new"});
+        std::fs::write(measurements.join("run.json"), run.to_string()).unwrap();
+        std::fs::write(
+            measurements.join("turn-measurements.json"),
+            r#"{"session_temporal_publication":"new"}"#,
+        )
+        .unwrap();
+        let summary = measurements.join("apparmor-session-temporal.json");
+        std::fs::write(&summary, r#"{"schema_version":1,"status":"temporal-observation","publication":"old","private":"stale-summary-secret"}"#).unwrap();
+        let timeline = measurements.join("agent-sessions.json");
+        std::fs::write(&timeline, "malformed stale timeline").unwrap();
+        std::fs::hard_link(&timeline, measurements.join("timeline-hard-alias.txt")).unwrap();
+        symlink(
+            "agent-sessions.json",
+            measurements.join("timeline-link-alias.txt"),
+        )
+        .unwrap();
+        std::fs::hard_link(&summary, measurements.join("hard-alias.txt")).unwrap();
+        symlink(
+            "apparmor-session-temporal.json",
+            measurements.join("link-alias.txt"),
+        )
+        .unwrap();
+        std::fs::write(measurements.join("public.txt"), "public evidence").unwrap();
+        super::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+        for name in ["report.html", "comparison.json"] {
+            let output =
+                std::fs::read_to_string(root.join("results/sweep-comparison").join(name)).unwrap();
+            for private in [
+                "apparmor-session-temporal.json",
+                "hard-alias",
+                "link-alias",
+                "stale-summary-secret",
+                "agent-sessions.json",
+                "timeline-hard-alias",
+                "timeline-link-alias",
+            ] {
+                assert!(
+                    !output.contains(private),
+                    "stale artifact exposed: {private}"
+                );
+            }
+            assert!(output.contains("public.txt"));
+        }
+        let report = std::fs::read_to_string(
+            root.join("results/sweep-comparison/landlock-analysis-report.html"),
+        )
+        .unwrap();
+        assert!(report.contains("observed session timing unavailable"));
+        std::fs::write(&summary, "malformed").unwrap();
+        super::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+        let report = std::fs::read_to_string(
+            root.join("results/sweep-comparison/landlock-analysis-report.html"),
+        )
+        .unwrap();
+        assert!(report.contains("observed session timing unavailable"));
+        std::fs::write(&summary, json!({"schema_version":1,"collector":"apparmor","status":"temporal-observation","publication":"new","observed":1,"outside_observed_windows":1,"boundary":0,"overlapping_windows":0,"invalid_clock_or_interval":0,"by_session_turn":[]}).to_string()).unwrap();
+        super::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+        let report = std::fs::read_to_string(
+            root.join("results/sweep-comparison/landlock-analysis-report.html"),
+        )
+        .unwrap();
+        assert!(report.contains("observed session timing unavailable"));
+        let boundaries = json!({"schema_version":1,"clock":"CLOCK_MONOTONIC",
+            "clock_domain":"a".repeat(64),"completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20}]});
+        std::fs::write(
+            measurements.join("agent-turns.json"),
+            boundaries.to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &timeline,
+            json!({"schema_version":1,"source":"pi-extension-turn-end-v1",
+            "clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),"publication":"new",
+            "sessions":[{"id":1,"parent":null,"completed":true,"turns":boundaries["turns"]}]})
+            .to_string(),
+        )
+        .unwrap();
+        super::run(root.join("sweep.toml").to_str().unwrap(), &mut Vec::new()).unwrap();
+        let report = std::fs::read_to_string(
+            root.join("results/sweep-comparison/landlock-analysis-report.html"),
+        )
+        .unwrap();
+        assert!(report.contains("AppArmor observed session timing (recorded, unverified)"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
