@@ -34,7 +34,7 @@ static __always_inline int promote_live_thread(struct task_struct *task)
         (root->tgid == tgid && root->start_ticks != leader_ticks)) {
         ASB_LIVE_FAILURE(); return 0;
     }
-    struct ASB_LIVE_IDENTITY identity = { .tgid = tgid, .start_ticks = task_ticks };
+    struct ASB_LIVE_IDENTITY identity = { .tgid = tgid, .pad = 0, .start_ticks = task_ticks };
     if (bpf_map_update_elem(&admitted_tasks, &tid, &identity, BPF_NOEXIST)) {
         struct ASB_LIVE_IDENTITY *existing = bpf_map_lookup_elem(&admitted_tasks, &tid);
         if (!existing || existing->tgid != tgid || existing->start_ticks != task_ticks) {

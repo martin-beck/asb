@@ -104,6 +104,20 @@ static void check_buffered_transport(void) {
   assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0);
   assert(fclose(capture) == 0);
 
+  capture = tmpfile();
+  assert(capture);
+  saved = dup(STDOUT_FILENO);
+  assert(saved >= 0 && dup2(fileno(capture), STDOUT_FILENO) >= 0);
+  struct reader unreadable_reader = {};
+  struct event capset = {.operation = OPERATION_CAPSET, .values = {0, 0, 0, 1}};
+  assert(receive(&unreadable_reader, &capset, sizeof(capset)) == 0);
+  assert(unreadable_reader.truncations == 1 && fflush(stdout) == 0);
+  assert(fstat(fileno(capture), &visible) == 0 && visible.st_size == 0);
+  capset.values[3] = 0;
+  assert(receive(&unreadable_reader, &capset, sizeof(capset)) == 0 && fflush(stdout) == 0);
+  assert(fstat(fileno(capture), &visible) == 0 && visible.st_size == sizeof(struct header) + sizeof(capset));
+  assert(dup2(saved, STDOUT_FILENO) >= 0 && close(saved) == 0 && fclose(capture) == 0);
+
   FILE *full = fopen("/dev/full", "w");
   assert(full);
   saved = dup(STDOUT_FILENO);
@@ -190,6 +204,119 @@ static void check_kernel_field_capabilities(bool fields_present) {
   assert(states[31].status == (fields_present ? HOOK_ATTACHED : HOOK_UNSUPPORTED));
   assert(states[32].status == (fields_present ? HOOK_ATTACHED : HOOK_UNSUPPORTED));
   assert(states[31].fallback == (fields_present ? FALLBACK_NONE : FALLBACK_ATTACHED));
+  btf__free(btf);
+}
+
+static void check_capability_layout(void) {
+  for (unsigned layout = 0; layout <= 2; layout++) {
+    struct btf *btf = btf__new_empty();
+    assert(btf && !libbpf_get_error(btf));
+    int word = btf__add_int(btf, "unsigned int", 4, 0);
+    int value = btf__add_int(btf, "unsigned long", 8, 0);
+    int array = btf__add_array(btf, word, word, 2);
+    int record = btf__add_struct(btf, layout == 2 ? "kernel_cap_struct" : "", 8);
+    assert(word > 0 && value > 0 && array > 0 && record > 0);
+    assert(btf__add_field(btf, layout == 0 ? "unknown" : layout == 1 ? "val" : "cap",
+                          layout == 2 ? array : value, 0, 0) == 0);
+    assert(btf__add_typedef(btf, "kernel_cap_t", record) > 0);
+    int cap_type = -1;
+    assert(capability_layout(btf, &cap_type) == layout);
+    assert(cap_type == record);
+    btf__free(btf);
+  }
+}
+
+static void check_capability_type_contract(void) {
+  for (unsigned fixture = 0; fixture < 9; fixture++) {
+    struct btf *btf = btf__new_empty();
+    assert(btf && !libbpf_get_error(btf));
+    int word = btf__add_int(btf, "unsigned int", 4, 0);
+    int sint = btf__add_int(btf, "int", 4, BTF_INT_SIGNED);
+    int value = btf__add_int(btf, "unsigned long", 8, 0);
+    int cap = btf__add_struct(btf, "", 8);
+    assert(cap > 0 && btf__add_field(btf, "val", value, 0, 0) == 0);
+    int alias = btf__add_typedef(btf, "kernel_cap_t", cap);
+    assert(alias > 0);
+    if (fixture == 4) assert(btf__add_typedef(btf, "kernel_cap_t", cap) > 0);
+    int other = btf__add_struct(btf, "other_cap", 8);
+    assert(other > 0 && btf__add_field(btf, "val", value, 0, 0) == 0);
+    int cred = btf__add_struct(btf, "cred", 16);
+    assert(cred > 0 && btf__add_field(btf, "cap_inheritable", alias, 0, 0) == 0);
+    if (fixture != 2)
+      assert(btf__add_field(btf, "cap_permitted", fixture == 1 ? other : alias, 64, 0) == 0);
+    int cred_ptr = btf__add_ptr(btf, cred);
+    int cap_ptr = btf__add_ptr(btf, alias);
+    int other_ptr = btf__add_ptr(btf, other);
+    int proto = btf__add_func_proto(btf, fixture == 6 ? 0 : fixture == 7 ? word : fixture == 8 ? value : sint);
+    assert(proto > 0 && btf__add_func_param(btf, "new", cred_ptr) == 0 &&
+      btf__add_func_param(btf, "old", cred_ptr) == 0 &&
+      btf__add_func_param(btf, "effective", cap_ptr) == 0 &&
+      btf__add_func_param(btf, "inheritable", fixture == 3 ? other_ptr : cap_ptr) == 0 &&
+      btf__add_func_param(btf, "permitted", cap_ptr) == 0);
+    assert(btf__add_func(btf, "hook_capset", BTF_FUNC_GLOBAL, proto) > 0);
+    if (fixture == 5) assert(btf__add_func(btf, "hook_capset", BTF_FUNC_GLOBAL, proto) > 0);
+    int selected_cap = -1, selected_cred = -1;
+    uint32_t layout = capability_layout(btf, &selected_cap);
+    bool fields = layout && capability_cred_fields(btf, selected_cap, &selected_cred);
+    bool signature = fields && capability_hook_signature(btf, "hook_capset", selected_cred, selected_cap);
+    assert(signature == (fixture == 0));
+    btf__free(btf);
+  }
+}
+
+static void check_capability_hook_selection(void) {
+  for (unsigned fixture = 0; fixture < 7; fixture++) {
+    struct btf *btf = btf__new_empty();
+    assert(btf && !libbpf_get_error(btf));
+    int sint = btf__add_int(btf, "int", 4, BTF_INT_SIGNED);
+    int value = btf__add_int(btf, "unsigned long", 8, 0);
+    int cap = btf__add_struct(btf, "", 8);
+    assert(cap > 0 && btf__add_field(btf, fixture == 5 ? "unknown" : "val", value, 0, 0) == 0);
+    int alias = btf__add_typedef(btf, "kernel_cap_t", cap);
+    int cred = btf__add_struct(btf, "cred", 16);
+    assert(alias > 0 && cred > 0 && btf__add_field(btf, "cap_inheritable", alias, 0, 0) == 0 &&
+      btf__add_field(btf, "cap_permitted", alias, 64, 0) == 0);
+    int cred_ptr = btf__add_ptr(btf, cred), cap_ptr = btf__add_ptr(btf, alias);
+    int good = btf__add_func_proto(btf, sint);
+    assert(good > 0 && btf__add_func_param(btf, "new", cred_ptr) == 0 &&
+      btf__add_func_param(btf, "old", cred_ptr) == 0 &&
+      btf__add_func_param(btf, "effective", cap_ptr) == 0 &&
+      btf__add_func_param(btf, "inheritable", cap_ptr) == 0 &&
+      btf__add_func_param(btf, "permitted", cap_ptr) == 0);
+    int bad = btf__add_func_proto(btf, 0);
+    assert(bad > 0);
+    if (fixture != 3 && fixture != 4 && fixture != 6)
+      assert(btf__add_func(btf, "hook_capset", BTF_FUNC_GLOBAL, fixture == 1 || fixture == 2 ? bad : good) > 0);
+    if (fixture != 0 && fixture != 2 && fixture != 6)
+      assert(btf__add_func(btf, "security_capset", BTF_FUNC_GLOBAL, fixture == 4 ? bad : good) > 0);
+    struct hook_state states[HOOK_COUNT] = {};
+    select_hook_capabilities(btf, states);
+    uint32_t layout = select_capability_hooks(btf, states);
+    assert(layout == (fixture == 0 || fixture == 3 ? 1U : 0U));
+    assert(states[28].status == (fixture == 0 ? HOOK_ATTACHED :
+      fixture == 1 || fixture == 2 || fixture == 4 || fixture == 5 ? HOOK_VERIFIER_REJECTED : HOOK_UNSUPPORTED));
+    assert(states[28].fallback == (fixture == 3 ? FALLBACK_ATTACHED : FALLBACK_NONE));
+    btf__free(btf);
+  }
+}
+
+static void check_running_capability_btf(void) {
+  const char *expected = getenv("ASB_TEST_CAP_LAYOUT");
+  if (!expected) return;
+  struct btf *btf = btf__parse("/sys/kernel/btf/vmlinux", NULL);
+  assert(btf && !libbpf_get_error(btf));
+  int cap_type = -1, cred_type = -1;
+  uint32_t layout = capability_layout(btf, &cap_type);
+  assert(layout == strtoul(expected, NULL, 10));
+  assert(capability_cred_fields(btf, cap_type, &cred_type));
+  const char *names[] = {"hook_capset", "security_capset"};
+  bool found = false;
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+    if (!has_function(btf, names[i])) continue;
+    assert(capability_hook_signature(btf, names[i], cred_type, cap_type));
+    found = true;
+  }
+  assert(found);
   btf__free(btf);
 }
 
@@ -597,6 +724,12 @@ static void check_collection(const int *values, size_t length, bool stop_at_end,
   stop_after_polls = false;
 }
 int main(void) {
+  struct bpf_integrity cause_receipt = {};
+  assert(lifecycle_cause_bits(&cause_receipt) == 0);
+  for (unsigned i = 0; i < 9; i++) {
+    cause_receipt.lifecycle_causes[i] = i + 1;
+    assert(lifecycle_cause_bits(&cause_receipt) == ((1ULL << (i + 1)) - 1));
+  }
   check_buffered_transport();
   check_ring_capacity_fallback();
   check_boundary_flush();
@@ -604,6 +737,10 @@ int main(void) {
   check_start_ticks_parser();
   check_kernel_field_capabilities(false);
   check_kernel_field_capabilities(true);
+  check_capability_layout();
+  check_capability_type_contract();
+  check_capability_hook_selection();
+  check_running_capability_btf();
   check_exit_detach_timing();
   check_detach_failure_receipt();
   check_full_detach_order();
