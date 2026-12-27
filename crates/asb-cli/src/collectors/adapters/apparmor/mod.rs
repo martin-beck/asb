@@ -950,6 +950,20 @@ impl CollectorAdapter for AppArmorCollector {
             #[cfg(not(target_os = "linux"))]
             let quota = configured_capture_quota()?;
             state.capture_quota = Some(quota);
+            #[cfg(target_os = "linux")]
+            let required_mib = if context.standalone_options.supervisor_capture {
+                measurements::supervisor_stream::collector_budget(
+                    quota,
+                    measurements::supervisor_stream::stored_quota(
+                        measurements::supervisor_stream::APPARMOR_STORED_ENV,
+                        quota,
+                    )?,
+                )
+                .div_ceil(1024 * 1024)
+            } else {
+                capture_space_mib(quota)
+            };
+            #[cfg(not(target_os = "linux"))]
             let required_mib = capture_space_mib(quota);
             let available_mib = crate::disk_space::available_mib(context.measurement_dir)
                 .ok_or("cannot check free space for AppArmor capture; verify the measurement filesystem and retry")?;
@@ -1670,6 +1684,15 @@ impl measurements::Session {
         #[cfg(target_os = "linux")]
         let supervisor_compressed = self.state::<State>().borrow().supervisor_capture;
         #[cfg(target_os = "linux")]
+        let stored_quota = if supervisor_compressed {
+            Some(measurements::supervisor_stream::stored_quota(
+                measurements::supervisor_stream::APPARMOR_STORED_ENV,
+                quota,
+            )?)
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
         if supervisor_compressed {
             captures[0].set_supervisor_compressed(protocol::SUPERVISOR_READINESS_BYTES as u64);
         }
@@ -1679,7 +1702,7 @@ impl measurements::Session {
         };
         #[cfg(target_os = "linux")]
         let mut collector = measurements::with_supervisor_compression(
-            supervisor_compressed.then_some(protocol::SUPERVISOR_READINESS_BYTES as u64),
+            stored_quota.map(|stored| (protocol::SUPERVISOR_READINESS_BYTES as u64, stored)),
             || {
                 if channel {
                     measurements::Collector::spawn_with_boundary_channel_reserved(
