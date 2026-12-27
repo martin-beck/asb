@@ -225,6 +225,8 @@ pub(crate) fn failed_capture_diagnostic(
     Ok(serde_json::json!({
         "schema_version":1,
         "status":"recorded-unverified",
+        "attempt_association":"unverified",
+        "capture_association":"unverified",
         "integrity":stream.integrity,
         "lifecycle_causes":stream.integrity.lifecycle_causes(),
         "capture_sha256":format!("{:x}", sha2::digest::Output::<sha2::Sha256>::from(stream.sha256)),

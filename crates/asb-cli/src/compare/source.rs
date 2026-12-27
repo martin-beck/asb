@@ -31,6 +31,14 @@ pub(crate) fn open_landlock_capture(directory: &Path) -> Result<Option<fs::File>
 }
 
 fn failed_landlock_diagnostic(directory: &Path, documents: &BTreeMap<String, Value>) -> Value {
+    failed_landlock_diagnostic_with_hook(directory, documents, |_| {})
+}
+
+fn failed_landlock_diagnostic_with_hook(
+    directory: &Path,
+    documents: &BTreeMap<String, Value>,
+    between_reads: impl FnOnce(&fs::File),
+) -> Value {
     let unavailable = || serde_json::json!({"schema_version":1,"status":"unavailable"});
     let Some(receipt) = documents.get("landlock") else {
         return unavailable();
@@ -90,6 +98,7 @@ fn failed_landlock_diagnostic(directory: &Path, documents: &BTreeMap<String, Val
     let Ok(first) = decode(&mut raw) else {
         return unavailable();
     };
+    between_reads(&raw);
     use std::io::Seek;
     if raw.rewind().is_err() {
         return unavailable();
@@ -3828,6 +3837,8 @@ mod landlock_qualification_tests {
             load_collectors(Path::new(&directory), true, &mut metrics).unwrap();
         let diagnostic = &documents["landlock-failure-diagnostic"];
         assert_eq!(diagnostic["status"], "recorded-unverified");
+        assert_eq!(diagnostic["attempt_association"], "unverified");
+        assert_eq!(diagnostic["capture_association"], "unverified");
         assert_eq!(diagnostic["integrity"]["lifecycle_gaps"], 1);
         assert_eq!(
             diagnostic["lifecycle_causes"],
@@ -3838,6 +3849,71 @@ mod landlock_qualification_tests {
             "failed"
         );
         assert!(metrics.is_empty());
+    }
+
+    #[test]
+    fn failed_landlock_stale_receipt_and_capture_races_are_unverified_when_supplied() {
+        let Some(directory) = std::env::var_os("ASB_TEST_LANDLOCK_FAILURE_CAPTURE") else {
+            return;
+        };
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "landlock-failure-races-")
+                .unwrap();
+        for name in ["landlock.stdout", "landlock.json", "execution-target.json"] {
+            fs::copy(Path::new(&directory).join(name), root.join(name)).unwrap();
+        }
+        let mut metrics = BTreeMap::new();
+        let (_, _, _, documents) = load_collectors_for_run(
+            &root,
+            true,
+            &mut metrics,
+            &serde_json::json!({"task":{"attempt_id":"different-attempt"}}),
+        )
+        .unwrap();
+        let diagnostic = &documents["landlock-failure-diagnostic"];
+        assert_eq!(diagnostic["status"], "recorded-unverified");
+        assert_eq!(diagnostic["attempt_association"], "unverified");
+        assert_eq!(diagnostic["capture_association"], "unverified");
+
+        let receipt = documents["landlock"].clone();
+        let target = documents["execution-target"].clone();
+        let evidence = BTreeMap::from([
+            ("landlock".to_owned(), receipt),
+            ("execution-target".to_owned(), target),
+        ]);
+        let changed = failed_landlock_diagnostic_with_hook(&root, &evidence, |_| {
+            use std::io::Write;
+            fs::OpenOptions::new()
+                .append(true)
+                .open(root.join("landlock.stdout"))
+                .unwrap()
+                .write_all(b"changed")
+                .unwrap();
+        });
+        assert_eq!(changed["status"], "unavailable");
+
+        fs::copy(
+            Path::new(&directory).join("landlock.stdout"),
+            root.join("landlock.stdout"),
+        )
+        .unwrap();
+        let replaced = failed_landlock_diagnostic_with_hook(&root, &evidence, |_| {
+            fs::rename(root.join("landlock.stdout"), root.join("old.stdout")).unwrap();
+            fs::write(root.join("landlock.stdout"), b"replacement").unwrap();
+        });
+        assert_eq!(replaced["status"], "recorded-unverified");
+        assert_eq!(replaced["capture_association"], "unverified");
+        assert_eq!(replaced["attempt_association"], "unverified");
+        fs::copy(
+            Path::new(&directory).join("landlock.stdout"),
+            root.join("landlock.stdout"),
+        )
+        .unwrap();
+        let changed_after = failed_landlock_diagnostic(&root, &evidence);
+        fs::write(root.join("landlock.stdout"), b"changed after reading").unwrap();
+        assert_eq!(changed_after["status"], "recorded-unverified");
+        assert_eq!(changed_after["capture_association"], "unverified");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

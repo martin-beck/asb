@@ -1720,7 +1720,11 @@ fn render_landlock_failure_diagnostic(value: &Value) -> String {
     let invalid = || {
         "<p><strong>Landlock failure diagnostic:</strong> unavailable; preserve the raw capture.</p>".to_owned()
     };
-    if value["schema_version"] != 1 || value["status"] != "recorded-unverified" {
+    if value["schema_version"] != 1
+        || value["status"] != "recorded-unverified"
+        || value["attempt_association"] != "unverified"
+        || value["capture_association"] != "unverified"
+    {
         return invalid();
     }
     let integrity = &value["integrity"];
@@ -1772,7 +1776,7 @@ fn render_landlock_failure_diagnostic(value: &Value) -> String {
         _ => return invalid(),
     };
     format!(
-        "<details><summary>Landlock failure diagnostic (recorded, unverified)</summary><p>These counters and diagnostic flags come from the retained capture; they do not establish the underlying cause or complete observation. The collector result remains unavailable.</p><ul><li>Ring buffer drops: {}. Correlation overflows: {}. Unmatched entries: {}. Lifecycle gaps: {}. Reader truncations: {}.</li><li>Recorded lifecycle diagnostic flags: {}.</li></ul></details>",
+        "<details><summary>Landlock failure diagnostic (recorded, unverified)</summary><p>These counters and diagnostic flags were read from a retained capture. Its association with this run and the failed collector receipt is unverified; the capture may be stale or may have changed during or after reading. They do not establish the underlying cause or complete observation. The collector result remains unavailable.</p><ul><li>Ring buffer drops: {}. Correlation overflows: {}. Unmatched entries: {}. Lifecycle gaps: {}. Reader truncations: {}.</li><li>Recorded lifecycle diagnostic flags: {}.</li></ul></details>",
         counts[0],
         counts[1],
         counts[2],
@@ -4394,12 +4398,22 @@ mod tests {
     #[test]
     fn failed_landlock_diagnostic_is_typed_and_never_qualifies_observations() {
         let value = json!({"schema_version":1,"status":"recorded-unverified",
+            "attempt_association":"unverified","capture_association":"unverified",
             "integrity":{"ring_buffer_drops":0,"correlation_overflows":0,"unmatched_entries":0,
                 "lifecycle_gaps":1,"reader_truncations":0},"lifecycle_causes":["residual_admitted"]});
         let html = render_landlock_failure_diagnostic(&value);
         assert!(html.contains("Lifecycle gaps: 1"));
         assert!(html.contains("residual_admitted"));
         assert!(html.contains("collector result remains unavailable"));
+        assert!(
+            html.contains(
+                "association with this run and the failed collector receipt is unverified"
+            )
+        );
+        assert!(html.contains("may be stale or may have changed during or after reading"));
+        let mut bad_association = value.clone();
+        bad_association["attempt_association"] = json!("verified");
+        assert!(render_landlock_failure_diagnostic(&bad_association).contains("unavailable"));
         let mut bad = value;
         bad["lifecycle_causes"] = json!(["<script>private</script>"]);
         let html = render_landlock_failure_diagnostic(&bad);
@@ -4440,6 +4454,11 @@ mod tests {
         assert!(html.contains("Lifecycle gaps: 1"));
         assert!(html.contains("residual_admitted"));
         assert!(html.contains("collector result remains unavailable"));
+        assert!(
+            html.contains(
+                "association with this run and the failed collector receipt is unverified"
+            )
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
