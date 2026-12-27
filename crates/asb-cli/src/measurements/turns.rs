@@ -272,6 +272,10 @@ struct ObservedSession {
 }
 
 impl SessionTimeline {
+    pub(super) fn observed_session_ids(&self) -> std::collections::BTreeSet<u64> {
+        self.sessions.iter().map(|session| session.id).collect()
+    }
+
     pub(crate) fn temporal_windows(
         &self,
         boundaries: &Boundaries,
@@ -1271,36 +1275,36 @@ pub(crate) struct DelegatedCallbacks {
     kernel_monotonic_boot_domain: String,
     timestamp_origin: String,
     causal_ownership: String,
-    quality: String,
+    pub(super) quality: String,
     observed_sequences: u64,
-    overflow: bool,
-    events: Vec<DelegatedEvent>,
-    bindings: Vec<DelegatedBinding>,
+    pub(super) overflow: bool,
+    pub(super) events: Vec<DelegatedEvent>,
+    pub(super) bindings: Vec<DelegatedBinding>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct DelegatedEvent {
+pub(super) struct DelegatedEvent {
     sequence: u64,
-    session: u64,
-    turn: u64,
-    kind: String,
+    pub(super) session: u64,
+    pub(super) turn: u64,
+    pub(super) kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    operation: Option<String>,
-    timestamp_ns: Option<u64>,
+    pub(super) operation: Option<String>,
+    pub(super) timestamp_ns: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct DelegatedBinding {
-    session: u64,
-    turn: u64,
-    operation: String,
-    semantic_operation: String,
+pub(super) struct DelegatedBinding {
+    pub(super) session: u64,
+    pub(super) turn: u64,
+    pub(super) operation: String,
+    pub(super) semantic_operation: String,
 }
 
 impl DelegatedCallbacks {
-    fn valid(&self, boundaries: &Boundaries, sessions: &SessionTimeline) -> bool {
+    pub(super) fn valid(&self, boundaries: &Boundaries, sessions: &SessionTimeline) -> bool {
         if self.schema_version != 1
             || self.source != "opencode-plugin-child-callback-v1"
             || self.clock != boundaries.clock
@@ -1931,12 +1935,12 @@ pub(crate) fn validate_native_replay_identity_pages(
 pub(crate) struct SemanticMarkers {
     schema_version: u8,
     source: String,
-    completed: bool,
+    pub(super) completed: bool,
     observed_sequences: u64,
-    overflow: bool,
+    pub(super) overflow: bool,
     anomaly_count: u64,
     active_tools: u64,
-    markers: Vec<SemanticMarker>,
+    pub(super) markers: Vec<SemanticMarker>,
 }
 
 /// Optional callback-observation times paired by sequence with semantic markers.
@@ -1954,18 +1958,18 @@ pub(crate) struct SemanticMarkerTiming {
     session_scope: String,
     timestamp_origin: String,
     causal_ownership: String,
-    quality: String,
-    timestamps: Vec<Option<u64>>,
-    bindings: Vec<SemanticMarkerBinding>,
-    binding_quality: String,
+    pub(super) quality: String,
+    pub(super) timestamps: Vec<Option<u64>>,
+    pub(super) bindings: Vec<SemanticMarkerBinding>,
+    pub(super) binding_quality: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct SemanticMarkerBinding {
-    marker_operation: String,
-    semantic_operation: String,
-    turn: u64,
+pub(super) struct SemanticMarkerBinding {
+    pub(super) marker_operation: String,
+    pub(super) semantic_operation: String,
+    pub(super) turn: u64,
 }
 
 impl SemanticMarkerTiming {
@@ -2046,18 +2050,22 @@ impl SemanticMarkerTiming {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct SemanticMarker {
+pub(super) struct SemanticMarker {
     sequence: u64,
-    kind: String,
+    pub(super) kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    turn: Option<u64>,
+    pub(super) turn: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    operation: Option<String>,
+    pub(super) operation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
 }
 
 impl SemanticMarkers {
+    pub(super) fn source_name(&self) -> &str {
+        &self.source
+    }
+
     /// Validate the adapter callback sequence independently of clock evidence.
     /// A count alone is not a kernel synchronization or causal witness.
     pub(crate) fn completed_turn_count(&self) -> Option<usize> {
@@ -2203,7 +2211,7 @@ impl SemanticMarkers {
         current.is_none() && active.is_empty()
     }
 
-    fn reconciles(&self, boundaries: &Boundaries) -> bool {
+    pub(super) fn reconciles(&self, boundaries: &Boundaries) -> bool {
         if !self.completed {
             return true;
         }
