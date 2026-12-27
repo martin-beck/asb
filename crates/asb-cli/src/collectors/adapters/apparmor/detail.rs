@@ -1711,11 +1711,25 @@ mod tests {
             let sessions = turns::SessionTimeline::pi_root(&boundaries);
             use crate::collectors::CollectorAdapter;
             let job = super::super::AppArmorCollector
-                .session_temporal_job(&mut session, &boundaries, Some(&sessions), "first")
+                .session_temporal_job(
+                    &mut session,
+                    &boundaries,
+                    Some(&sessions),
+                    "first",
+                    Some(&crate::measurements::callback_windows::fixture_projection(
+                        1, 30,
+                    )),
+                )
                 .unwrap()
                 .unwrap();
             let summary = job().unwrap();
             assert_eq!(summary["observed"], 5);
+            assert_eq!(summary["callback_candidates"]["observed"], 5);
+            assert_eq!(summary["callback_candidates"]["primary_quality"], "partial");
+            assert_eq!(
+                summary["callback_candidates"]["delegation_coverage"],
+                "unknown"
+            );
             assert_eq!(
                 summary["by_session_turn"],
                 json!([
@@ -1729,7 +1743,13 @@ mod tests {
                 .root_clock = None;
             assert!(
                 super::super::AppArmorCollector
-                    .session_temporal_job(&mut session, &boundaries, Some(&sessions), "second")
+                    .session_temporal_job(
+                        &mut session,
+                        &boundaries,
+                        Some(&sessions),
+                        "second",
+                        None,
+                    )
                     .is_err()
             );
             assert!(!root.join("apparmor-session-temporal.json").exists());
