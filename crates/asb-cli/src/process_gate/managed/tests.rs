@@ -1693,6 +1693,57 @@ fn legacy_stopped_launcher_is_never_resumed_on_admission_failure() {
 }
 
 #[test]
+fn probe_rejects_a_legacy_measured_launcher_without_running_target() {
+    let root = root();
+    let launcher = root.join("legacy-measured-launcher");
+    let marker = root.join("must-not-run");
+    let started = root.join("launcher-started");
+    crate::write_test_file(
+        &root,
+        &launcher,
+        format!(
+            "#!/bin/sh\nprintf started > '{}'\nkill -STOP $$\nprintf unsafe > '{}'\n",
+            started.display(),
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("clog");
+    let scope = test_support::Scope::new();
+    let (mut command, route) = command(&binary, "/bin/true", &[]);
+    command.env("ASB_RUNTIME_EXECUTABLE", &launcher);
+    let mut gate = Admission::with_probe_principal(route.validate_gate(&mut command).unwrap())
+        .unwrap()
+        .spawn()
+        .unwrap();
+    assert!(gate.start_measured_principal().is_err());
+    let _ = gate.stop();
+    assert!(gate.quiescence_confirmed());
+    assert!(gate.guardian_failed());
+    let mut diagnostics = String::new();
+    gate.take_stderr()
+        .unwrap()
+        .read_to_string(&mut diagnostics)
+        .unwrap();
+    assert!(
+        diagnostics.contains("probe principal readiness deadline exceeded"),
+        "{diagnostics}"
+    );
+    drop(gate);
+    scope.wait_finished();
+    assert!(started.exists());
+    assert!(!marker.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn actual_gate_confirms_nonzero_status_and_hides_its_proof_descriptor() {
     let scope = test_support::Scope::new();
     let binary = std::env::current_exe()
