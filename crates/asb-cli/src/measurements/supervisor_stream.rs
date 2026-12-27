@@ -1352,7 +1352,10 @@ mod tests {
                 .contains("2058 MiB")
         );
         assert_eq!(parse_spool(None).unwrap(), MAX_DISK_BYTES);
-        assert_eq!(parse_spool(Some("8192")).unwrap() as u64, 8192 * mib);
+        match usize::try_from(8192 * mib) {
+            Ok(expected) => assert_eq!(parse_spool(Some("8192")).unwrap(), expected),
+            Err(_) => assert!(parse_spool(Some("8192")).is_err()),
+        }
         for value in ["0", "16385", "bad"] {
             assert!(parse_spool(Some(value)).is_err());
         }
