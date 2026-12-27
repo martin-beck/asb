@@ -816,13 +816,21 @@ pub(crate) struct Collector {
     pub(crate) captures: [crate::evidence::Capture; 2],
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn reserve_collector_captures(
     captures: &mut [crate::evidence::Capture; 2],
     quota: u64,
 ) -> Result<(), String> {
+    reserve_capture_limits(captures, [quota; 2])
+}
+
+#[cfg(target_os = "linux")]
+fn reserve_capture_limits(
+    captures: &mut [crate::evidence::Capture; 2],
+    limits: [u64; 2],
+) -> Result<(), String> {
     for index in 0..captures.len() {
-        if let Err(error) = captures[index].reserve_empty(quota) {
+        if let Err(error) = captures[index].reserve_empty(limits[index]) {
             let rollback = captures[..index]
                 .iter_mut()
                 .filter_map(|capture| capture.release_reservation().err())
@@ -979,7 +987,10 @@ impl Collector {
             .map_err(|error| error.to_string())?;
         Producer::validate_policy(policy)?;
         let channel = Producer::prepare_owned_channel()?;
-        reserve_collector_captures(&mut captures, policy.stream_bytes)?;
+        reserve_capture_limits(
+            &mut captures,
+            producer::supervisor_capture_reservations(policy),
+        )?;
         let mut custody = producer::SpawnCustody::default();
         let producer = match Producer::spawn_with_prepared_owned_channel(
             &mut command,
@@ -1150,7 +1161,10 @@ impl Collector {
                 .validate_gate(&mut command)
                 .map_err(|error| error.to_string())?;
             Producer::validate_policy(policy)?;
-            reserve_collector_captures(&mut captures, policy.stream_bytes)?;
+            reserve_capture_limits(
+                &mut captures,
+                producer::supervisor_capture_reservations(policy),
+            )?;
             if crate::interruption::requested() {
                 let rollback = captures
                     .iter_mut()
