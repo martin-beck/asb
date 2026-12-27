@@ -62,9 +62,10 @@ ASB checks the combined four-stream budget before optional attachment and
 reserves each stream. Exhaustion retains partial capture and makes the
 observer unavailable; it does not silently drop events. Replay disk estimates
 include this budget per attempt when the snapshot and marker opt-ins are set.
-The immutable supervisor handoff remains capped at 16 MiB, so a larger raw
-capture can still have an unavailable temporal summary. Increasing capture
-limits alone does not establish high-volume attribution or completeness.
+The separate disk handoff is capped at 2 GiB and reserves half its remaining
+payload for the second collector. A raw capture can still have an unavailable
+temporal summary if its section exceeds that limit or processing times out.
+Increasing capture limits alone does not establish attribution or completeness.
 
 Snapshot replay accepts an optional controller-supplied synchronous kernel
 marker observer at the actual apply boundary. The marker carries a nonzero
