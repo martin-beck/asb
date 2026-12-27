@@ -3521,7 +3521,7 @@ mod tests {
             stale.to_string(),
         )
         .unwrap();
-        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        let session = Session::start_with_collectors(&root, &[], None).unwrap();
         session
             .finish(publication_tests::fixture_measurement())
             .unwrap();
