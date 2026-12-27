@@ -3996,6 +3996,14 @@ os._exit(1)
     #[cfg(target_os = "linux")]
     #[test]
     fn supervisor_settlement_receives_sealed_observation_from_real_child() {
+        if std::env::var_os("ASB_TEST_SUPERVISOR_RECEIPT_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "workloads::remote::tests::supervisor_settlement_receives_sealed_observation_from_real_child"])
+                .env("ASB_TEST_SUPERVISOR_RECEIPT_CHILD", "1")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
         use std::os::fd::OwnedFd;
         use std::process::Stdio;
         use std::time::{Duration, Instant};
@@ -4071,6 +4079,14 @@ s.sendmsg([b'M'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[ro2]))])
     #[cfg(target_os = "linux")]
     #[test]
     fn supervisor_settlement_retains_receipt_when_service_stalls() {
+        if std::env::var_os("ASB_TEST_SUPERVISOR_STALL_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "workloads::remote::tests::supervisor_settlement_retains_receipt_when_service_stalls"])
+                .env("ASB_TEST_SUPERVISOR_STALL_CHILD", "1")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
         use std::os::fd::OwnedFd;
         use std::process::Stdio;
         use std::time::{Duration, Instant};

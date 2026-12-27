@@ -143,9 +143,11 @@ temporal summary. The descriptor has a 16 MiB per-stream cap and one stream
 reservation per ASB process; contention makes optional summaries unavailable
 instead of delaying the run. This is not a global budget across ASB processes.
 Exceeding a section's descriptor budget makes that collector unavailable; the
-other section remains independently usable when it fits. The producer's
-input-size-aware deadline covers admission, both capture decodes, stream sealing
-and transfer, and can make both summaries unavailable even below the byte cap.
+other section remains independently usable when it fits. A single 300-second
+producer deadline starts before collector shutdown and covers receipt parsing,
+admission, stream construction, sealing and transfer. Projection workers retain
+capture custody on timeout and cannot publish late results. The deadline can
+make both summaries unavailable even below the byte cap.
 No throughput or high-concurrency coverage is implied without qualification.
 Optional aggregation has a separate two-second wait limit; a worker that
 outlives that limit retains its reservation and cannot publish a late result.

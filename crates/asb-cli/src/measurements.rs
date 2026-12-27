@@ -1096,6 +1096,146 @@ struct StoppedCollector {
     elapsed_ms: u128,
 }
 
+/// Independent, path-free input to optional supervisor projection workers.
+#[cfg(target_os = "linux")]
+pub(crate) struct SupervisorProjection {
+    captures: [Option<crate::evidence::Capture>; 2],
+    _directory_owner: std::sync::Arc<crate::output_lock::OutputLock>,
+}
+
+#[cfg(target_os = "linux")]
+impl SupervisorProjection {
+    fn marker_observations(&mut self, target: ProcessIdentity) -> serde_json::Value {
+        let mut results = serde_json::Map::new();
+        let mut detailed = serde_json::Map::new();
+        for (index, name) in ["apparmor", "landlock"].iter().enumerate() {
+            let result = (|| -> Result<_, String> {
+                let capture = self.captures[index]
+                    .as_mut()
+                    .ok_or("collector settlement unavailable")?;
+                capture.freeze()?;
+                let detail = match *name {
+                    "apparmor" => collectors::adapters::apparmor::supervisor_marker_observations(
+                        capture.reader()?, target,
+                    ),
+                    "landlock" => collectors::adapters::landlock::implementation::supervisor_marker_observations(
+                        capture.reader()?, target,
+                    ),
+                    _ => unreachable!(),
+                };
+                let totals = match *name {
+                    "apparmor" => collectors::adapters::apparmor::supervisor_hook_totals(
+                        capture.reader()?,
+                        target,
+                    )?,
+                    "landlock" => {
+                        collectors::adapters::landlock::implementation::supervisor_hook_totals(
+                            capture.reader()?,
+                            target,
+                        )?
+                    }
+                    _ => unreachable!(),
+                };
+                capture.verify_stopped()?;
+                Ok((detail, totals))
+            })();
+            match result {
+                Ok((detail, totals)) => {
+                    detailed.insert((*name).into(), detail.ok().map_or_else(
+                        || serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"}),
+                        |(markers, events, quality, hook_quality)| serde_json::json!({
+                            "status":"observed", "quality":quality, "hook_quality":hook_quality,
+                            "markers":markers, "events":events
+                        }),
+                    ));
+                    results.insert((*name).into(), totals);
+                }
+                Err(error) => {
+                    if error == "supervisor hook observation limit exceeded"
+                        || error == "supervisor marker observation limit exceeded"
+                    {
+                        results.insert((*name).into(), serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"}));
+                    } else {
+                        results.insert((*name).into(), serde_json::json!({"status":"unavailable"}));
+                    }
+                    detailed.insert((*name).into(), serde_json::json!({"status":"unavailable"}));
+                }
+            }
+        }
+        let full = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified","target":target,"collectors":detailed});
+        if ["apparmor", "landlock"]
+            .iter()
+            .all(|name| full["collectors"][name]["reason"] != "observation-size-limit")
+            && serde_json::to_vec(&full).is_ok_and(|bytes| bytes.len() <= 256 * 1024)
+        {
+            return full;
+        }
+        serde_json::json!({"schema_version":3,"scope":"live-attach-unqualified","target":target,"collectors":results})
+    }
+
+    fn timed_stream(
+        &mut self,
+        target: ProcessIdentity,
+        output: &mut marker_descriptor::SectionWriter<'_>,
+    ) -> Result<(), String> {
+        supervisor_stream::header(output, target)?;
+        let capacity = output.capacity();
+        for (index, name) in ["apparmor", "landlock"].iter().enumerate() {
+            supervisor_stream::section(output, index as u8, |output| {
+                let capture = self.captures[index]
+                    .as_mut()
+                    .ok_or("supervisor collector settlement unavailable")?;
+                capture.freeze()?;
+                let mut emit = |event: &SupervisorHookObservation| {
+                    supervisor_stream::event(output, index as u8, event)
+                };
+                let totals = match *name {
+                    "apparmor" => collectors::adapters::apparmor::supervisor_hook_stream(
+                        capture.reader()?,
+                        target,
+                        &mut emit,
+                    )?,
+                    "landlock" => {
+                        collectors::adapters::landlock::implementation::supervisor_hook_stream(
+                            capture.reader()?,
+                            target,
+                            &mut emit,
+                        )?
+                    }
+                    _ => unreachable!(),
+                };
+                capture.verify_stopped()?;
+                supervisor_stream::collector_end(output, index as u8, &totals)?;
+                Ok(())
+            })?;
+        }
+        output.set_limit(capacity)?;
+        supervisor_stream::end(output)
+    }
+
+    pub(crate) fn marker_bounded(
+        mut self,
+        target: ProcessIdentity,
+        deadline: Instant,
+    ) -> Result<serde_json::Value, String> {
+        supervisor_stream::project_bounded(deadline, move || self.marker_observations(target))
+    }
+
+    pub(crate) fn stream_bounded(
+        mut self,
+        target: ProcessIdentity,
+        deadline: Instant,
+    ) -> Result<std::fs::File, String> {
+        supervisor_stream::project_bounded(deadline, move || {
+            marker_descriptor::sealed_section_stream_until(
+                supervisor_stream::MAX_BYTES,
+                deadline,
+                |output| self.timed_stream(target, output),
+            )
+        })?
+    }
+}
+
 /// A measurement session owns all optional collector processes for one run.
 // Keep directory ownership while a timed-out worker still owns its captures.
 fn retain_owner_until_worker_exit<T: Send + 'static>(
@@ -2224,158 +2364,36 @@ impl Session {
         }
     }
 
-    /// Project only validated markers from the exact stopped capture handles.
-    /// This does not establish complete capture or semantic turn ownership.
+    /// Copy quiesced handles without filesystem reads; workers freeze and verify them.
     #[cfg(target_os = "linux")]
-    pub(crate) fn supervisor_marker_observations(
-        &mut self,
-        target: ProcessIdentity,
-    ) -> serde_json::Value {
-        let mut results = serde_json::Map::new();
-        let mut detailed = serde_json::Map::new();
-        for name in ["apparmor", "landlock"] {
-            let result = (|| -> Result<_, String> {
-                let mut matching = self
-                    .stopped_collectors
-                    .iter_mut()
-                    .filter(|item| item.collector.name == name);
-                let item = matching.next().ok_or("collector did not settle")?;
-                if matching.next().is_some() {
-                    return Err("duplicate collector settlement".into());
-                }
-                if !item.completion.capture_complete
-                    || item.completion.guardian_cleanup_confirmed != Some(true)
-                    || item.completion.error.is_some()
-                {
-                    return Err("collector settlement unavailable".into());
-                }
-                let capture = &mut item.collector.captures[0];
-                capture.freeze()?;
-                let detail = match name {
-                    "apparmor" => collectors::adapters::apparmor::supervisor_marker_observations(
-                        capture.reader()?,
-                        target,
-                    ),
-                    "landlock" => collectors::adapters::landlock::implementation::supervisor_marker_observations(
-                        capture.reader()?,
-                        target,
-                    ),
-                    _ => unreachable!(),
-                };
-                let totals = match name {
-                    "apparmor" => collectors::adapters::apparmor::supervisor_hook_totals(
-                        capture.reader()?,
-                        target,
-                    )?,
-                    "landlock" => {
-                        collectors::adapters::landlock::implementation::supervisor_hook_totals(
-                            capture.reader()?,
-                            target,
-                        )?
-                    }
-                    _ => unreachable!(),
-                };
-                capture.verify_stopped()?;
-                Ok((detail, totals))
-            })();
-            match result {
-                Ok((detail, totals)) => {
-                    detailed.insert(name.into(), detail.ok().map_or_else(
-                        || serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"}),
-                        |(markers, events, quality, hook_quality)| serde_json::json!({
-                            "status":"observed", "quality":quality, "hook_quality":hook_quality,
-                            "markers":markers, "events":events
-                        }),
-                    ));
-                    results.insert(name.into(), totals);
-                }
-                Err(error) => {
-                    if error == "supervisor hook observation limit exceeded"
-                        || error == "supervisor marker observation limit exceeded"
-                    {
-                        results.insert(name.into(), serde_json::json!({"status":"unavailable", "reason":"observation-size-limit"}));
-                    } else {
-                        results.insert(name.into(), serde_json::json!({"status":"unavailable"}));
-                    }
-                    detailed.insert(name.into(), serde_json::json!({"status":"unavailable"}));
-                }
+    pub(crate) fn supervisor_projection(&self) -> SupervisorProjection {
+        let captures = std::array::from_fn(|index| {
+            let name = ["apparmor", "landlock"][index];
+            let mut matching = self
+                .stopped_collectors
+                .iter()
+                .filter(|item| item.collector.name == name);
+            let item = matching.next()?;
+            if matching.next().is_some()
+                || !item.completion.capture_complete
+                || item.completion.guardian_cleanup_confirmed != Some(true)
+                || item.completion.error.is_some()
+            {
+                return None;
             }
+            item.collector.captures[0].duplicate_quiesced().ok()
+        });
+        SupervisorProjection {
+            captures,
+            _directory_owner: self._directory_owner.clone(),
         }
-        let full = serde_json::json!({"schema_version":2,"scope":"live-attach-unqualified","target":target,"collectors":detailed});
-        // Leave headroom for the rest of run.json, whose durable limit is 1 MiB.
-        if ["apparmor", "landlock"]
-            .iter()
-            .all(|name| full["collectors"][name]["reason"] != "observation-size-limit")
-            && serde_json::to_vec(&full).is_ok_and(|bytes| bytes.len() <= 256 * 1024)
-        {
-            return full;
-        }
-        serde_json::json!({"schema_version":3,"scope":"live-attach-unqualified","target":target,"collectors":results})
-    }
-
-    /// Stream path-free hook intervals only from stopped, guarded capture objects.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn supervisor_timed_stream(
-        &mut self,
-        target: ProcessIdentity,
-        output: &mut marker_descriptor::SectionWriter<'_>,
-    ) -> Result<(), String> {
-        supervisor_stream::header(output, target)?;
-        let capacity = output.capacity();
-        for (index, name) in ["apparmor", "landlock"].iter().enumerate() {
-            supervisor_stream::section(output, index as u8, |output| {
-                let mut matching = self
-                    .stopped_collectors
-                    .iter_mut()
-                    .filter(|item| item.collector.name == *name);
-                let item = matching
-                    .next()
-                    .ok_or("supervisor collector did not settle")?;
-                if matching.next().is_some()
-                    || !item.completion.capture_complete
-                    || item.completion.guardian_cleanup_confirmed != Some(true)
-                    || item.completion.error.is_some()
-                {
-                    return Err("supervisor collector settlement unavailable".into());
-                }
-                let capture = &mut item.collector.captures[0];
-                capture.freeze()?;
-                let mut emit = |event: &SupervisorHookObservation| {
-                    supervisor_stream::event(output, index as u8, event)
-                };
-                let totals = match *name {
-                    "apparmor" => collectors::adapters::apparmor::supervisor_hook_stream(
-                        capture.reader()?,
-                        target,
-                        &mut emit,
-                    )?,
-                    "landlock" => {
-                        collectors::adapters::landlock::implementation::supervisor_hook_stream(
-                            capture.reader()?,
-                            target,
-                            &mut emit,
-                        )?
-                    }
-                    _ => unreachable!(),
-                };
-                capture.verify_stopped()?;
-                supervisor_stream::collector_end(output, index as u8, &totals)?;
-                Ok(())
-            })?;
-        }
-        output.set_limit(capacity)?;
-        supervisor_stream::end(output)
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) fn supervisor_stream_budget(&self) -> Duration {
-        let bytes = self
-            .stopped_collectors
-            .iter()
-            .filter(|item| matches!(item.collector.name.as_str(), "apparmor" | "landlock"))
-            .filter_map(|item| item.collector.captures[0].stopped_len())
-            .fold(0u64, u64::saturating_add);
-        supervisor_stream::agent_summary_budget(bytes)
+        // Captures are frozen in a bounded worker, so their size is not yet
+        // known without potentially blocking filesystem I/O here.
+        Duration::from_secs(300)
     }
 
     /// Settle collectors without creating benchmark or agent-turn records.
@@ -3600,9 +3618,12 @@ mod tests {
             "asb-supervisor-observation-",
         )
         .unwrap();
-        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        let session = Session::start_with_collectors(&root, &[], None).unwrap();
         let target = ProcessIdentity::read(std::process::id()).unwrap();
-        let value = session.supervisor_marker_observations(target);
+        let value = session
+            .supervisor_projection()
+            .marker_bounded(target, Instant::now() + Duration::from_secs(2))
+            .unwrap();
         assert_eq!(value["scope"], "live-attach-unqualified");
         assert_eq!(value["collectors"]["apparmor"]["status"], "unavailable");
         assert_eq!(value["collectors"]["landlock"]["status"], "unavailable");

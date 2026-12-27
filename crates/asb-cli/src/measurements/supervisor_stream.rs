@@ -54,7 +54,45 @@ pub(crate) struct StreamPermit;
 static ACTIVE_AGENT_SUMMARY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+static ACTIVE_PROJECTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 struct AgentSummaryPermit;
+
+struct ProjectionPermit;
+
+impl ProjectionPermit {
+    fn try_acquire() -> Option<Self> {
+        ACTIVE_PROJECTION
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for ProjectionPermit {
+    fn drop(&mut self) {
+        ACTIVE_PROJECTION.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(crate) fn project_bounded<T: Send + 'static>(
+    deadline: std::time::Instant,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    if crate::interruption::requested() || std::time::Instant::now() >= deadline {
+        return Err("supervisor projection unavailable after deadline or interruption".into());
+    }
+    let permit = ProjectionPermit::try_acquire().ok_or("optional supervisor projection busy")?;
+    wait_bounded(deadline, move || {
+        let _permit = permit;
+        work()
+    })
+}
 
 impl AgentSummaryPermit {
     fn try_acquire() -> Option<Self> {
@@ -397,7 +435,7 @@ pub(crate) fn summarize_bounded(
     })?
 }
 
-fn wait_bounded<T: Send + 'static>(
+pub(crate) fn wait_bounded<T: Send + 'static>(
     deadline: std::time::Instant,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
@@ -442,6 +480,58 @@ mod tests {
         assert!(result.is_err());
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
         release.send(()).unwrap();
+    }
+
+    #[test]
+    fn stalled_projection_keeps_capture_custody_and_rejects_late_result() {
+        if std::env::var_os("ASB_TEST_STALLED_PROJECTION").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "measurements::supervisor_stream::tests::stalled_projection_keeps_capture_custody_and_rejects_late_result"])
+                .env("ASB_TEST_STALLED_PROJECTION", "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-projection-custody-")
+                .unwrap();
+        let lock = root.join("lock");
+        let owner =
+            std::sync::Arc::new(crate::output_lock::OutputLock::acquire(&lock, "busy").unwrap());
+        let capture = crate::evidence::Capture::create(&root.join("capture")).unwrap();
+        let copied = capture.duplicate_quiesced().unwrap();
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker_owner = owner.clone();
+        let start = std::time::Instant::now();
+        let result = project_bounded(start + std::time::Duration::from_millis(100), move || {
+            let _capture = copied;
+            let _owner = worker_owner;
+            entered.send(()).unwrap();
+            release_rx.recv().unwrap();
+            "private late result"
+        });
+        assert!(result.is_err());
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        drop(owner);
+        assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_err());
+        assert!(ProjectionPermit::try_acquire().is_none());
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(permit) = ProjectionPermit::try_acquire() {
+                drop(permit);
+                if let Ok(owner) = crate::output_lock::OutputLock::acquire(&lock, "busy") {
+                    drop(owner);
+                    break;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(capture);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

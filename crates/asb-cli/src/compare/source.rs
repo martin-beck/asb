@@ -3368,6 +3368,29 @@ mod landlock_qualification_tests {
     }
 
     #[test]
+    fn supervisor_stop_signal_failure_reaches_report_without_accepting_arbitrary_reason() {
+        for (reason, expected) in [
+            ("unavailable-stop-signal", "unavailable-stop-signal"),
+            (
+                "private-user-controlled-value",
+                "invalid observation schema",
+            ),
+        ] {
+            let run = serde_json::json!({"supervisor_observation":{
+                "status":"unavailable", "reason":reason
+            }});
+            let mut documents = BTreeMap::new();
+            attach_supervisor_run_observation(&run, &mut documents);
+            let report = &documents["supervisor-observation-report"];
+            assert_eq!(report["status"], "unavailable");
+            assert_eq!(report["reason"], expected);
+            let html = super::super::rendering::render_supervisor_observations(Some(report));
+            assert!(html.contains(expected));
+            assert!(!html.contains("private-user-controlled-value"));
+        }
+    }
+
+    #[test]
     fn embedded_supervisor_observation_is_rendered_without_unverified_attribution() {
         let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-supervisor-run-")
             .unwrap();

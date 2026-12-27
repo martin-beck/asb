@@ -1849,6 +1849,10 @@ fn attach(
     }
     let mut errors = Vec::new();
     for (index, (directory, measurements, mut session)) in sessions.into_iter().enumerate() {
+        // The controller bounds the whole service, including collector stop.
+        // Start this earlier budget before stop so projection cannot consume a
+        // fresh full allowance after a slow producer shutdown.
+        let projection_deadline = std::time::Instant::now() + session.supervisor_stream_budget();
         let stop_reason = if interrupted {
             "interrupted"
         } else if failure.is_some() {
@@ -1877,9 +1881,20 @@ fn attach(
             .is_some()
         {
             use std::os::fd::AsFd;
-            let observation = crate::measurements::bound_supervisor_transport(
-                session.supervisor_marker_observations(identities[index]),
-            );
+            let stream_deadline = projection_deadline;
+            let observation = session
+                .supervisor_projection()
+                .marker_bounded(identities[index], stream_deadline)
+                .unwrap_or_else(|_| {
+                    serde_json::json!({
+                        "schema_version": 3, "scope": "live-attach-unqualified",
+                        "target": identities[index], "collectors": {
+                            "apparmor": {"status":"unavailable"},
+                            "landlock": {"status":"unavailable"}
+                        }
+                    })
+                });
+            let observation = crate::measurements::bound_supervisor_transport(observation);
             let sent = serde_json::to_vec(&observation).ok().is_some_and(|bytes| {
                 crate::measurements::marker_descriptor::sealed_snapshot(
                     &bytes,
@@ -1898,18 +1913,14 @@ fn attach(
             if !sent {
                 eprintln!("clog: optional supervisor observations could not be handed off");
             } else {
-                let stream_deadline =
-                    std::time::Instant::now() + session.supervisor_stream_budget();
                 let stream = crate::measurements::supervisor_stream::await_stream_admission(
                     std::io::stdin().as_fd(),
                     stream_deadline,
                 )
                 .and_then(|()| {
-                    crate::measurements::marker_descriptor::sealed_section_stream_until(
-                        crate::measurements::supervisor_stream::MAX_BYTES,
-                        stream_deadline,
-                        |output| session.supervisor_timed_stream(identities[index], output),
-                    )
+                    session
+                        .supervisor_projection()
+                        .stream_bounded(identities[index], stream_deadline)
                 });
                 if stream
                     .and_then(|stream| {

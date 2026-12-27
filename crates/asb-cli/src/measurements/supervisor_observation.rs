@@ -124,6 +124,7 @@ pub(crate) fn summarize_with_attempt(
                     | "unavailable-malformed-event"
                     | "unavailable-startup-or-disabled"
                     | "unavailable-ack-backpressure"
+                    | "unavailable-stop-signal"
             )
         })
     {
