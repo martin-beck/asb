@@ -100,6 +100,126 @@ fn preview_reports_the_selected_working_directory_for_structured_commands() {
 }
 
 #[test]
+fn check_displays_project_qualified_helper_commands_without_installing() {
+    let parent = project();
+    let selected = parent.join("project's $(touch SHOULD_NOT_RUN)");
+    fs::create_dir(&selected).unwrap();
+    fs::rename(parent.join(".asb"), selected.join(".asb")).unwrap();
+    let other = project();
+    for (collector, helper, excluded) in [
+        ("landlock", "landlock-core", "apparmor-core"),
+        ("apparmor", "apparmor-core", "landlock-core"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_clog"))
+            .current_dir(&other)
+            .env("PATH", other.join("empty-path"))
+            .args([
+                "check",
+                "--project-dir",
+                selected.to_str().unwrap(),
+                "--collector",
+                collector,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8_lossy(&output.stdout);
+        let command = text
+            .lines()
+            .map(str::trim)
+            .find(|line| {
+                line.starts_with("asb --project-dir ")
+                    && line.ends_with(&format!(" tool install {helper}"))
+            })
+            .expect("check must show a project-qualified helper installation command");
+        assert!(!text.contains(&format!("tool install {excluded}")));
+        let decoded = Command::new("/bin/sh")
+            .current_dir(&other)
+            .args(["-c", &format!("set -- {command}; printf '%s\\n' \"$@\"")])
+            .output()
+            .unwrap();
+        assert!(decoded.status.success());
+        assert_eq!(
+            String::from_utf8(decoded.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "asb",
+                "--project-dir",
+                selected.to_str().unwrap(),
+                "tool",
+                "install",
+                helper
+            ]
+        );
+    }
+    assert!(!selected.join("tools").exists());
+    assert!(!other.join("tools").exists());
+    assert!(!other.join("SHOULD_NOT_RUN").exists());
+    fs::remove_dir_all(parent).unwrap();
+    fs::remove_dir_all(other).unwrap();
+}
+
+#[test]
+fn check_with_uninitialized_selected_project_does_not_suggest_unqualified_install() {
+    let other = project();
+    let selected = other.join("missing-project");
+    fs::create_dir(&selected).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_clog"))
+        .current_dir(&other)
+        .env("PATH", other.join("empty-path"))
+        .args([
+            "check",
+            "--project-dir",
+            selected.to_str().unwrap(),
+            "--collector",
+            "landlock",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("Initialize the selected project first"));
+    assert!(text.contains("same project and collector selections"));
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.trim_start().starts_with("asb tool install"))
+    );
+    assert!(!selected.join("tools").exists());
+    assert!(!other.join("tools").exists());
+    fs::remove_dir_all(other).unwrap();
+}
+
+#[test]
+fn non_utf8_check_guidance_uses_setup_without_check_only_options() {
+    use std::os::unix::ffi::OsStringExt;
+    let parent = project();
+    let selected = parent.join(std::ffi::OsString::from_vec(b"project-\xff".to_vec()));
+    fs::create_dir(&selected).unwrap();
+    fs::rename(parent.join(".asb"), selected.join(".asb")).unwrap();
+    let other = project();
+    let output = Command::new(env!("CARGO_BIN_EXE_clog"))
+        .current_dir(&other)
+        .env("PATH", other.join("empty-path"))
+        .arg("check")
+        .arg("--project-dir")
+        .arg(&selected)
+        .args(["--collector", "landlock"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("Project path is not UTF-8; use `clog setup`"));
+    assert!(text.contains("Do not pass check-only options such as `--probe-output`"));
+    assert!(!selected.join("tools").exists());
+    assert!(!other.join("tools").exists());
+    fs::remove_dir_all(parent).unwrap();
+    fs::remove_dir_all(other).unwrap();
+}
+
+#[test]
 fn non_utf8_preview_guidance_requires_the_selected_project() {
     use std::os::unix::ffi::OsStringExt;
     let selected_parent = project();

@@ -863,29 +863,30 @@ fn check(options: &CheckOptions, setup: bool) -> Result<(), String> {
                 if let Some(observation) = action.observation_text() {
                     println!("  {observation}");
                 }
-                if setup && let Some(command) = &action.command {
+                if let Some(command) = &action.command {
                     if let Some(root) = &action.working_directory {
                         if let Some(root) = root.to_str() {
                             if let Some(command) = setup_command_for_project(command, root) {
                                 println!("  {command}");
                             } else {
                                 println!(
-                                    "  Rerun the same `clog setup` command with `--apply --yes`, preserving all original options including any `--project-dir` and `--collector` arguments."
+                                    "  Use `clog setup` with the same project and collector options, then add `--apply --yes` after reviewing the plan."
                                 );
                             }
                         } else {
-                            println!(
-                                "  Project path is not UTF-8; rerun the same `clog setup` command with `--apply --yes`, preserving all original options including any `--project-dir` and `--collector` arguments."
-                            );
+                            if setup {
+                                println!(
+                                    "  Project path is not UTF-8; rerun the same `clog setup` command with `--apply --yes`, preserving all original options including any `--project-dir` and `--collector` arguments."
+                                );
+                            } else {
+                                println!(
+                                    "  Project path is not UTF-8; use `clog setup` with the same `--project-dir` and `--collector` selections, then add `--apply --yes` after reviewing the plan. Do not pass check-only options such as `--probe-output`."
+                                );
+                            }
                         }
                     } else {
                         println!(
-                            "  After initializing the selected project: {}",
-                            command
-                                .iter()
-                                .map(|arg| shell_quote(arg))
-                                .collect::<Vec<_>>()
-                                .join(" ")
+                            "  Initialize the selected project first; then use `clog setup` with the same project and collector selections, and add `--apply --yes` after reviewing the plan."
                         );
                     }
                 }

@@ -33,7 +33,9 @@ may remain and collection does not start.
 `clog check` and `clog setup` accept repeated `--collector` options to inspect
 only selected standalone collectors and `--json` for a versioned structured
 result. The check returns successfully when diagnostics were produced, even
-when a collector is unavailable; inspect its `ready` field. `clog setup` alone
+when a collector is unavailable; inspect its `ready` field. Human-readable
+checks show the collector-supplied helper installation command for the selected
+project when needed; displaying it does not install anything. `clog setup` alone
 is a preview: it does not install tools, change host settings, or execute its
 suggested commands. It shows collector-owned actions for unavailable features,
 including whether each may require privilege or persistent changes in JSON.
