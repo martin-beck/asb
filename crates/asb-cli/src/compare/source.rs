@@ -418,7 +418,7 @@ mod tests {
             ),
             (
                 "apparmor-session-temporal".into(),
-                serde_json::json!({"publication":token,
+                serde_json::json!({"publication":token,"incomplete_sessions":true,
                 "status":"temporal-observation","by_session_turn":[],"callback_candidates":candidates}),
             ),
         ]);
@@ -486,7 +486,7 @@ mod tests {
         let token = "current";
         let (boundaries, timeline, evidence, candidates) =
             crate::measurements::callback_windows::tests::report_fixture(token);
-        let summary = serde_json::json!({"publication":token,
+        let summary = serde_json::json!({"publication":token,"incomplete_sessions":true,
             "status":"temporal-observation","by_session_turn":[],"callback_candidates":candidates});
         let run = serde_json::json!({"agent_temporal_schema":1,
             "session_temporal_publication":token,"agent_temporal_timeline":timeline,
@@ -505,6 +505,19 @@ mod tests {
             valid["apparmor-session-temporal"]["callback_candidates"]["status"],
             "candidate-temporal-observation"
         );
+        for flag in [
+            serde_json::json!(false),
+            serde_json::Value::Null,
+            serde_json::json!("true"),
+        ] {
+            let mut actual = documents.clone();
+            let mut current = run.clone();
+            current["agent_temporal_observations"]["apparmor"]["incomplete_sessions"] = flag;
+            current["agent_temporal_observations"]["apparmor"]["by_session_turn"] =
+                serde_json::json!([{"session":1,"turn":1,"events":1}]);
+            validate_session_temporal_publication(&mut actual, Some(&current));
+            assert_eq!(actual["apparmor-session-temporal"]["status"], "unavailable");
+        }
         for case in ["stale-operation", "stale-evidence", "stale-timeline"] {
             let mut actual = documents.clone();
             let mut current = run.clone();
@@ -548,7 +561,7 @@ mod tests {
         write("agent-turns.json", &boundaries);
         write("agent-sessions.json", &timeline);
         write("callback-window-evidence.json", &evidence);
-        let mut summary = json!({"schema_version":1,"collector":"apparmor","status":"temporal-observation",
+        let mut summary = json!({"schema_version":1,"collector":"apparmor","status":"temporal-observation","incomplete_sessions":true,"incomplete_session_uncertain":0,
             "publication":"current","observed":0,"outside_observed_windows":0,"boundary":0,
             "overlapping_windows":0,"invalid_clock_or_interval":0,"by_session_turn":[],"callback_candidates":candidates});
         write("apparmor-session-temporal.json", &summary);
@@ -2630,6 +2643,12 @@ fn validate_session_temporal_publication(
                 || publication.as_deref() != run_publication
                 || timeline.as_ref().and_then(|value| value.publication())
                     != publication.as_deref()
+                || !timeline.as_ref().is_some_and(|timeline| {
+                    match value.get("incomplete_sessions") {
+                        Some(flag) => flag.as_bool() == Some(timeline.incomplete_sessions()),
+                        None => !timeline.incomplete_sessions(),
+                    }
+                })
                 || !value["by_session_turn"].as_array().is_some_and(|rows| {
                     rows.len() <= 4096
                         && rows.iter().all(|row| {

@@ -9,7 +9,7 @@ use std::io;
 #[cfg(target_os = "linux")]
 use std::io::Read;
 #[cfg(target_os = "linux")]
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::process::Command;
@@ -28,6 +28,10 @@ const TRACE_READY_FD: &str = "ASB_NATIVE_TRACE_READY_FD";
 const TRACE_STARTED_FD: &str = "ASB_NATIVE_TRACE_STARTED_FD";
 #[cfg(target_os = "linux")]
 const MEASURE_PRINCIPAL: &str = "ASB_GATE_MEASURE_PRINCIPAL";
+#[cfg(target_os = "linux")]
+const PROBE_PRINCIPAL: &str = "ASB_GATE_PROBE_PRINCIPAL";
+#[cfg(target_os = "linux")]
+const PROBE_WITNESS_FD: &str = "ASB_GATE_PROBE_WITNESS_FD";
 #[cfg(target_os = "linux")]
 const NATURAL_DESCENDANTS: &str = "ASB_GATE_NATURAL_DESCENDANTS";
 #[cfg(target_os = "linux")]
@@ -250,6 +254,55 @@ pub(crate) fn wait_stopped(child: &mut std::process::Child) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn wait_probe_witness(
+    child: &mut std::process::Child,
+    mut witness: std::os::unix::net::UnixStream,
+    cancelled: impl Fn() -> io::Result<bool>,
+) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    witness.set_nonblocking(true)?;
+    let mut bytes = [0; 8];
+    let mut received = 0;
+    let mut stopped = false;
+    loop {
+        if cancelled()? {
+            return Err(io::Error::other("probe principal startup cancelled"));
+        }
+        if child.try_wait()?.is_some() {
+            return Err(io::Error::other("probe principal exited before readiness"));
+        }
+        if !stopped {
+            let status = std::fs::read_to_string(format!("/proc/{}/status", child.id()))?;
+            stopped = status.lines().any(|line| {
+                line.starts_with("State:") && line.split_whitespace().nth(1) == Some("T")
+            });
+        }
+        if received < bytes.len() {
+            match witness.read(&mut bytes[received..]) {
+                Ok(0) => return Err(io::Error::other("probe principal witness closed")),
+                Ok(count) => received += count,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        if stopped && received == bytes.len() {
+            return if &bytes == b"ASBPRB01" {
+                Ok(())
+            } else {
+                Err(io::Error::other("invalid probe principal witness"))
+            };
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::other(
+                "probe principal readiness deadline exceeded",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn pause_current() -> io::Result<()> {
     if unsafe { libc::raise(libc::SIGSTOP) } == 0 {
@@ -405,6 +458,16 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
         std::env::remove_var(MEASURE_PRINCIPAL)
     };
     #[cfg(target_os = "linux")]
+    let probe_principal = match std::env::var(PROBE_PRINCIPAL) {
+        Ok(value) if value == "1" && measured_principal => true,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => return std::process::ExitCode::from(2),
+    };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        std::env::remove_var(PROBE_PRINCIPAL)
+    };
+    #[cfg(target_os = "linux")]
     let natural_descendants = match std::env::var(NATURAL_DESCENDANTS) {
         Ok(value) if value == "1" && measured_principal => true,
         Err(std::env::VarError::NotPresent) => false,
@@ -539,6 +602,15 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
         } else {
             target_command(program, target_args, arg0, trace.is_some())?
         };
+        let (probe_parent, probe_child) = if probe_principal {
+            let (parent, child) = std::os::unix::net::UnixStream::pair()?;
+            command.env(PROBE_PRINCIPAL, "1");
+            command.env(PROBE_WITNESS_FD, child.as_raw_fd().to_string());
+            install_receipt(&mut command, child.as_raw_fd());
+            (Some(parent), Some(child))
+        } else {
+            (None, None)
+        };
         if original_term_blocked {
             use std::os::unix::process::CommandExt;
             unsafe {
@@ -590,6 +662,7 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
         } else {
             command.spawn()?
         };
+        drop(probe_child);
         if workload_cleanup {
             if let Some(fd) = marker_channel {
                 unsafe { libc::close(fd) };
@@ -602,11 +675,19 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
             unsafe { libc::close(libc::STDIN_FILENO) };
         }
         if measured_principal {
-            wait_stopped(&mut child)?;
-            control
+            if let Some(probe_parent) = probe_parent {
+                wait_probe_witness(&mut child, probe_parent, || owner.cancelled())?;
+            } else {
+                wait_stopped(&mut child)?;
+            }
+            let principal_control = control
                 .as_mut()
-                .ok_or_else(|| io::Error::other("agent-only measurement control is missing"))?
-                .principal(child.id())?;
+                .ok_or_else(|| io::Error::other("agent-only measurement control is missing"))?;
+            if probe_principal {
+                principal_control.probe_principal(child.id())?;
+            } else {
+                principal_control.principal(child.id())?;
+            }
             if trace.is_some() && !owner.wait_for_principal_resume(&mut child, control.as_mut())? {
                 return owner.interrupt_before_trace(&mut child, control.as_mut());
             }
@@ -885,6 +966,37 @@ pub(crate) fn measure_launch(args: &[OsString]) -> std::process::ExitCode {
         std::env::remove_var(RETRY_BUSY_EXEC)
     };
     #[cfg(target_os = "linux")]
+    let probe_principal = match std::env::var(PROBE_PRINCIPAL) {
+        Ok(value) if value == "1" => true,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => return std::process::ExitCode::from(2),
+    };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        std::env::remove_var(PROBE_PRINCIPAL)
+    };
+    #[cfg(target_os = "linux")]
+    if probe_principal {
+        use std::io::Write;
+        use std::os::unix::fs::FileTypeExt;
+        let fd = std::env::var(PROBE_WITNESS_FD)
+            .ok()
+            .and_then(|value| value.parse::<i32>().ok())
+            .filter(|fd| *fd >= 3);
+        unsafe { std::env::remove_var(PROBE_WITNESS_FD) };
+        let Some(fd) = fd else {
+            return std::process::ExitCode::from(2);
+        };
+        let mut witness = unsafe { File::from_raw_fd(fd) };
+        if !witness
+            .metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_socket())
+            || witness.write_all(b"ASBPRB01").is_err()
+        {
+            return std::process::ExitCode::from(2);
+        }
+    }
+    #[cfg(target_os = "linux")]
     if let Err(error) = prepare_apparmor_transition() {
         eprintln!(
             "asb AppArmor complain-mode transition failed: {error}; check the container's existing AppArmor policy"
@@ -893,6 +1005,10 @@ pub(crate) fn measure_launch(args: &[OsString]) -> std::process::ExitCode {
     }
     if pause_current().is_err() {
         return std::process::ExitCode::from(2);
+    }
+    #[cfg(target_os = "linux")]
+    if probe_principal {
+        return std::process::ExitCode::SUCCESS;
     }
     #[cfg(target_os = "linux")]
     if (std::env::var_os(TRACE_READY_FD).is_some() || std::env::var_os(TRACE_STARTED_FD).is_some())
@@ -1106,3 +1222,53 @@ fn become_child_subreaper() -> io::Result<()> {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "process_gate/coverage_tests.rs"]
 mod coverage_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod probe_witness_tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn probe_witness_cancellation_handles_running_and_stopped_launchers() {
+        for script in ["sleep 30", "kill -STOP $$; sleep 30"] {
+            let mut child = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .spawn()
+                .unwrap();
+            let (parent, _peer) = UnixStream::pair().unwrap();
+            if script.starts_with("kill") {
+                wait_stopped(&mut child).unwrap();
+            }
+            let started = Instant::now();
+            let result = wait_probe_witness(&mut child, parent, || {
+                Ok(started.elapsed() >= Duration::from_millis(30))
+            });
+            assert!(result.unwrap_err().to_string().contains("cancelled"));
+            assert!(started.elapsed() < Duration::from_secs(2));
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+    }
+
+    #[test]
+    fn probe_witness_rejects_malformed_and_missing_launcher_evidence() {
+        for bytes in [Some(b"BADPROBE".as_slice()), None] {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "kill -STOP $$; exit 0"])
+                .spawn()
+                .unwrap();
+            wait_stopped(&mut child).unwrap();
+            let (parent, mut peer) = UnixStream::pair().unwrap();
+            if let Some(bytes) = bytes {
+                peer.write_all(bytes).unwrap();
+            }
+            drop(peer);
+            assert!(wait_probe_witness(&mut child, parent, || Ok(false)).is_err());
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+    }
+}

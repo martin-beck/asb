@@ -3332,7 +3332,16 @@ impl Session {
     }
 
     /// Settle collectors without creating benchmark or agent-turn records.
-    pub(crate) fn finish_standalone(mut self) -> Result<(), String> {
+    pub(crate) fn finish_standalone(self) -> Result<(), String> {
+        self.finish_standalone_inner(false)
+    }
+
+    /// Publish probe failures discovered while settling collectors as lifecycle failures.
+    pub(crate) fn finish_attachment_probe(self) -> Result<(), String> {
+        self.finish_standalone_inner(true)
+    }
+
+    fn finish_standalone_inner(mut self, probe: bool) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         let _failure_stops = self.startup_failure_stop_scope();
         let mut errors = Vec::new();
@@ -3353,10 +3362,37 @@ impl Session {
         if let Some(error) = self.startup_custody_error() {
             errors.push(error);
         }
-        if self.run_started
-            && let Err(error) = write_json(&self.dir.join("lifecycle.json"), &self.lifecycle)
+        if probe && crate::interruption::requested() {
+            errors.push("attachment probe interrupted during finalization".into());
+        }
+        if probe
+            && !errors.is_empty()
+            && !self.run_failed
+            && let Err(error) = self.event(collectors::LifecycleEvent::RunFailed)
         {
             errors.push(error);
+        }
+        let lifecycle_written = if self.run_started {
+            match write_json(&self.dir.join("lifecycle.json"), &self.lifecycle) {
+                Ok(()) => true,
+                Err(error) => {
+                    errors.push(error);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if probe && lifecycle_written && crate::interruption::requested() && !self.run_failed {
+            errors.push("attachment probe interrupted during lifecycle publication".into());
+            if let Err(error) = self.event(collectors::LifecycleEvent::RunFailed) {
+                errors.push(error);
+            }
+            if self.run_started
+                && let Err(error) = write_json(&self.dir.join("lifecycle.json"), &self.lifecycle)
+            {
+                errors.push(error);
+            }
         }
         self.run_finishing = true;
         if errors.is_empty() {
@@ -4355,6 +4391,51 @@ fn clock_ticks_per_second() -> Option<u64> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_finalization_publishes_late_failures_and_interruptions() {
+        struct FailingFinish(bool);
+        impl collectors::CollectorAdapter for FailingFinish {
+            fn id(&self) -> &'static str {
+                "probe-finish-fixture"
+            }
+            fn finish(&self, _: &mut Session) -> Result<(), String> {
+                if self.0 {
+                    crate::interruption::request_for_test();
+                    Ok(())
+                } else {
+                    Err("fixture finalization failure".into())
+                }
+            }
+        }
+        static FAILURE: FailingFinish = FailingFinish(false);
+        static INTERRUPTION: FailingFinish = FailingFinish(true);
+        for adapter in [&FAILURE, &INTERRUPTION] {
+            let root = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "asb-probe-finalization-",
+            )
+            .unwrap();
+            let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+            session.add_test_adapter(adapter);
+            session
+                .event(collectors::LifecycleEvent::RunStarted)
+                .unwrap();
+            session
+                .event(collectors::LifecycleEvent::RunFinishing)
+                .unwrap();
+            assert!(session.finish_attachment_probe().is_err());
+            crate::interruption::clear_for_test();
+            let lifecycle: serde_json::Value =
+                serde_json::from_slice(&fs::read(root.join("lifecycle.json")).unwrap()).unwrap();
+            assert_eq!(
+                lifecycle.as_array().unwrap().last().unwrap()["event"]["kind"],
+                "run_failed"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     fn streamed_supervisor_hook_totals_are_bounded_and_exact() {
         let event = SupervisorHookObservation {
@@ -4474,6 +4555,36 @@ mod tests {
             );
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_finalization_reports_lifecycle_publication_failures() {
+        use crate::evidence::{FaultPoint, tests::Scope};
+        for point in [FaultPoint::FileSync, FaultPoint::DirectorySync] {
+            let root =
+                crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-probe-publication-")
+                    .unwrap();
+            let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+            session
+                .event(collectors::LifecycleEvent::RunStarted)
+                .unwrap();
+            session
+                .event(collectors::LifecycleEvent::RunFinishing)
+                .unwrap();
+            let fault = Scope::new(root.join("lifecycle.json"), Some(point), vec![]);
+            let error = session.finish_attachment_probe().unwrap_err();
+            assert_eq!(fault.hits(), 1);
+            if point == FaultPoint::FileSync {
+                assert!(error.contains("not published"), "{error}");
+                assert!(!root.join("lifecycle.json").exists());
+            } else {
+                assert!(error.contains("durability is unconfirmed"), "{error}");
+                assert!(root.join("lifecycle.json").exists());
+            }
+            drop(fault);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[cfg(target_os = "linux")]
