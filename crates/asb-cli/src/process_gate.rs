@@ -29,6 +29,8 @@ const TRACE_STARTED_FD: &str = "ASB_NATIVE_TRACE_STARTED_FD";
 #[cfg(target_os = "linux")]
 const MEASURE_PRINCIPAL: &str = "ASB_GATE_MEASURE_PRINCIPAL";
 #[cfg(target_os = "linux")]
+const PROBE_PRINCIPAL: &str = "ASB_GATE_PROBE_PRINCIPAL";
+#[cfg(target_os = "linux")]
 const NATURAL_DESCENDANTS: &str = "ASB_GATE_NATURAL_DESCENDANTS";
 #[cfg(target_os = "linux")]
 const RETRY_BUSY_EXEC: &str = "ASB_GATE_RETRY_BUSY_EXEC";
@@ -405,6 +407,16 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
         std::env::remove_var(MEASURE_PRINCIPAL)
     };
     #[cfg(target_os = "linux")]
+    let probe_principal = match std::env::var(PROBE_PRINCIPAL) {
+        Ok(value) if value == "1" && measured_principal => true,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => return std::process::ExitCode::from(2),
+    };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        std::env::remove_var(PROBE_PRINCIPAL)
+    };
+    #[cfg(target_os = "linux")]
     let natural_descendants = match std::env::var(NATURAL_DESCENDANTS) {
         Ok(value) if value == "1" && measured_principal => true,
         Err(std::env::VarError::NotPresent) => false,
@@ -539,6 +551,9 @@ pub(crate) fn run_gate(args: &[OsString]) -> std::process::ExitCode {
         } else {
             target_command(program, target_args, arg0, trace.is_some())?
         };
+        if probe_principal {
+            command.env(PROBE_PRINCIPAL, "1");
+        }
         if original_term_blocked {
             use std::os::unix::process::CommandExt;
             unsafe {
@@ -885,6 +900,16 @@ pub(crate) fn measure_launch(args: &[OsString]) -> std::process::ExitCode {
         std::env::remove_var(RETRY_BUSY_EXEC)
     };
     #[cfg(target_os = "linux")]
+    let probe_principal = match std::env::var(PROBE_PRINCIPAL) {
+        Ok(value) if value == "1" => true,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => return std::process::ExitCode::from(2),
+    };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        std::env::remove_var(PROBE_PRINCIPAL)
+    };
+    #[cfg(target_os = "linux")]
     if let Err(error) = prepare_apparmor_transition() {
         eprintln!(
             "asb AppArmor complain-mode transition failed: {error}; check the container's existing AppArmor policy"
@@ -893,6 +918,10 @@ pub(crate) fn measure_launch(args: &[OsString]) -> std::process::ExitCode {
     }
     if pause_current().is_err() {
         return std::process::ExitCode::from(2);
+    }
+    #[cfg(target_os = "linux")]
+    if probe_principal {
+        return std::process::ExitCode::SUCCESS;
     }
     #[cfg(target_os = "linux")]
     if (std::env::var_os(TRACE_READY_FD).is_some() || std::env::var_os(TRACE_STARTED_FD).is_some())

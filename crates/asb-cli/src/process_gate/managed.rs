@@ -104,6 +104,15 @@ impl<'a> Admission<'a> {
         Ok(admission)
     }
 
+    /// Keep a diagnostic principal in the measured launcher after resume.
+    pub(crate) fn with_probe_principal(
+        validated: crate::launch::ValidatedGate<'a>,
+    ) -> io::Result<Self> {
+        let admission = Self::with_natural_descendants(validated)?;
+        admission.command.env(super::PROBE_PRINCIPAL, "1");
+        Ok(admission)
+    }
+
     pub(crate) fn with_principal_observation(
         validated: crate::launch::ValidatedGate<'a>,
     ) -> io::Result<Self> {
@@ -129,6 +138,7 @@ impl<'a> Admission<'a> {
     ) -> io::Result<Self> {
         let (command, diagnostic_program) = validated.into_parts();
         command.env_remove(super::MEASURE_PRINCIPAL);
+        command.env_remove(super::PROBE_PRINCIPAL);
         command.env_remove(super::WORKLOAD_CLEANUP);
         command.env_remove(super::NATURAL_DESCENDANTS);
         command.env_remove(super::RETRY_BUSY_EXEC);

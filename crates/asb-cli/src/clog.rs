@@ -309,10 +309,6 @@ fn parse(args: Vec<OsString>) -> Result<Request, String> {
 }
 
 pub(super) fn entry(args: Vec<OsString>) -> ExitCode {
-    #[cfg(target_os = "linux")]
-    if args.len() == 1 && args[0] == "__clog-probe-target" {
-        return ExitCode::SUCCESS;
-    }
     match parse(args) {
         Ok(Request::Help) => {
             print!("{HELP}");
@@ -1134,10 +1130,7 @@ fn probe_one(
         crate::interruption::check().map_err(|error| error.to_string())?;
         session.event(LifecycleEvent::RunStarted)?;
         let executable = crate::process_gate::executable().map_err(|error| error.to_string())?;
-        // Use an internal no-op as the target after controlled interruption.
-        let target_executable = std::env::current_exe().map_err(|error| error.to_string())?;
-        let mut launch = crate::launch::ProcessLaunch::new(target_executable);
-        launch.arg("__clog-probe-target");
+        let launch = crate::launch::ProcessLaunch::new(&executable);
         let (mut command, route) = launch.native(Some(&executable));
         command.env_remove(crate::process_gate::APPARMOR_PROFILE_REQUEST);
         adapter.standalone_prepare_launch(&mut command, options)?;
@@ -1146,7 +1139,7 @@ fn probe_one(
         let validated = route
             .validate_gate(&mut command)
             .map_err(|error| error.to_string())?;
-        let admission = crate::process_gate::Admission::with_natural_descendants(validated)
+        let admission = crate::process_gate::Admission::with_probe_principal(validated)
             .map_err(|error| error.to_string())?;
         session.event(LifecycleEvent::MeasurementsReady)?;
         session.event(LifecycleEvent::AgentSpawn)?;
@@ -1188,6 +1181,13 @@ fn probe_one(
         }
     }
     session.request_standalone_stop();
+    if crate::interruption::requested()
+        && !errors
+            .iter()
+            .any(|error| error == "attachment probe interrupted")
+    {
+        errors.push("attachment probe interrupted".into());
+    }
     let terminal = if errors.is_empty() {
         vec![
             LifecycleEvent::AgentExecuteEnd,
@@ -1198,6 +1198,13 @@ fn probe_one(
         vec![LifecycleEvent::RunFailed]
     };
     for event in terminal {
+        if crate::interruption::requested() && errors.is_empty() {
+            errors.push("attachment probe interrupted".into());
+            if let Err(error) = session.event(LifecycleEvent::RunFailed) {
+                errors.push(error);
+            }
+            break;
+        }
         if let Err(error) = session.event(event) {
             errors.push(error);
         }
@@ -1227,11 +1234,25 @@ fn settle_probe_target(
     crate::interruption::check().map_err(|error| error.to_string())?;
     gate.interrupt_principal(deadline)
         .map_err(|error| format!("cannot interrupt probe principal: {error}"))?;
+    let health_error = std::cell::RefCell::new(None);
     if !gate
-        .resume_measured_principal_when(pid, || !crate::interruption::requested())
+        .resume_measured_principal_when(pid, || {
+            if crate::interruption::requested() {
+                return false;
+            }
+            let result = session.check_collector_health_deferred(&mut || {});
+            if let Err(error) = result {
+                *health_error.borrow_mut() = Some(error);
+                false
+            } else {
+                true
+            }
+        })
         .map_err(|error| format!("cannot resume probe principal: {error}"))?
     {
-        return Err("attachment probe interrupted before principal resume".into());
+        return Err(health_error
+            .into_inner()
+            .unwrap_or_else(|| "attachment probe interrupted before principal resume".into()));
     }
     let status = loop {
         crate::interruption::check().map_err(|error| error.to_string())?;
@@ -4046,10 +4067,9 @@ mod tests {
             .parent()
             .unwrap()
             .join("clog");
-        let mut launch = crate::launch::ProcessLaunch::new(&binary);
-        launch.arg("__clog-probe-target");
+        let launch = crate::launch::ProcessLaunch::new(&binary);
         let (mut command, route) = launch.native(Some(&binary));
-        let mut gate = crate::process_gate::Admission::with_natural_descendants(
+        let mut gate = crate::process_gate::Admission::with_probe_principal(
             route.validate_gate(&mut command).unwrap(),
         )
         .unwrap()
@@ -4086,10 +4106,9 @@ mod tests {
             .parent()
             .unwrap()
             .join("clog");
-        let mut launch = crate::launch::ProcessLaunch::new(&binary);
-        launch.arg("__clog-probe-target");
+        let launch = crate::launch::ProcessLaunch::new(&binary);
         let (mut command, route) = launch.native(Some(&binary));
-        let mut gate = crate::process_gate::Admission::with_natural_descendants(
+        let mut gate = crate::process_gate::Admission::with_probe_principal(
             route.validate_gate(&mut command).unwrap(),
         )
         .unwrap()
