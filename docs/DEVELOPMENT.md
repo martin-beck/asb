@@ -172,6 +172,13 @@ and paged records; reports reconcile links against turn events and, where
 available, the independently retained collector capture. Historical records
 without source fields retain unknown provenance. AppArmor turn operations use
 only its bounded retained audit sample, not the full hook-detail stream.
+The comparison report's per-turn audit-attempt counts instead use all retained
+audit records in the checksum-checked, raw-reconciled detail pages when the
+clock witnesses and turn partition are valid. They are accumulated while the
+pages are rendered, without another capture scan. The separate sampled-event
+and candidate-rule columns remain limited to the bounded audit sample. These
+counts describe captured records in raw completed turn windows, not causal
+ownership or complete capture; unavailable clock or page evidence is not zero.
 Its optional spawn-turn hint uses an observed full root generation matched to
 the measured root PID and start ticks, but is not independently verified and
 cannot exclude same-tick PID reuse. Root worker-thread launches and ambiguous
