@@ -949,6 +949,12 @@ pub(super) fn verify_report_with_snapshots(
     }
     if let Some(analysis) = analysis {
         verify_analysis_receipts(analysis, manifest, inventory, &stream)?;
+        if let Some(shutdown) = analysis["coverage"].get("shutdown_evidence") {
+            crate::collectors::CollectorShutdownEvidence::verify_receipt(
+                shutdown,
+                stream.terminal_ring_poll_zero,
+            )?;
+        }
         if allow_losses && analysis["coverage"]["transport_losses"] != json!(stream.losses) {
             return Err("AppArmor live-attach loss counters differ from the raw capture".into());
         }

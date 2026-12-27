@@ -852,6 +852,12 @@ impl CollectorAdapter for LandlockCoreCollector {
         );
         document["coverage"]["terminal_ring_poll_zero"] =
             serde_json::json!(stream.integrity.terminal_ring_poll_zero);
+        document["coverage"]["shutdown_evidence"] =
+            serde_json::to_value(crate::collectors::CollectorShutdownEvidence::from_receipt(
+                context,
+                stream.integrity.terminal_ring_poll_zero,
+            ))
+            .map_err(|error| error.to_string())?;
         if let Some(counts) = stream.lifecycle {
             document["coverage"]["lifecycle_records"] = serde_json::json!({
                 "forks": counts.forks, "exits": counts.exits,
