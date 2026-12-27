@@ -245,6 +245,49 @@ class FlowLayoutTests(unittest.TestCase):
                           re.search(r'data-probe="[^"]*"', result.stdout).group(0)
                           if 'data-probe="' in result.stdout else result.stderr)
 
+    def test_interactive_unlabeled_uml_edge_in_chromium_when_requested(self):
+        browser = os.environ.get("ASB_TEST_CHROMIUM")
+        if not browser:
+            self.skipTest("set ASB_TEST_CHROMIUM to qualify interactive graph in a browser")
+        import tempfile
+        svg = subprocess.run(["dot", "-Tsvg"],
+                             input='digraph G { A [label="Caller"]; B [label="Callee"]; A -> B; }',
+                             text=True, capture_output=True, check=True).stdout
+        script_dir = Path(__file__).parent
+        page = (script_dir / "interactive_graph_template.html").read_text(encoding="utf-8")
+        for token, value in (("__TITLE__", "UML Fixture"), ("__SVG__", svg),
+                             ("__CSS__", (script_dir / "interactive_graph.css").read_text()),
+                             ("__JS__", (script_dir / "interactive_graph.js").read_text())):
+            page = page.replace(token, value)
+        probe = """<script>
+        function probe(attempt = 0) {
+          const edge = document.querySelector('.edge[role]');
+          if (!edge && attempt < 100) { setTimeout(() => probe(attempt + 1), 20); return; }
+          try {
+            edge.focus();
+            const expected = 'Caller → Callee';
+            const selection = document.getElementById('selection');
+            if (edge.getAttribute('aria-label') !== expected || selection.textContent !== expected)
+              throw Error('unlabeled edge focus duplicates endpoints');
+            edge.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}));
+            if (selection.textContent !== expected) throw Error('unlabeled edge selection duplicates endpoints');
+            document.body.dataset.probe = 'passed';
+          } catch (error) { document.body.dataset.probe = 'failed:' + error.message; }
+        }
+        setTimeout(probe, 20);
+        </script>"""
+        page = page.replace("</body>", probe + "</body>")
+        with tempfile.TemporaryDirectory(prefix="asb-uml-browser-") as temporary:
+            fixture = Path(temporary) / "fixture.html"
+            fixture.write_text(page, encoding="utf-8")
+            result = subprocess.run([browser, "--headless", "--no-sandbox", "--disable-gpu",
+                                     "--virtual-time-budget=3000", "--dump-dom", fixture.as_uri()],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('data-probe="passed"', result.stdout,
+                          re.search(r'data-probe="[^"]*"', result.stdout).group(0)
+                          if 'data-probe="' in result.stdout else result.stderr)
+
     def test_control_endpoints_annotate_real_functions_without_fake_calls(self):
         functions = [Function("A", "start", "first", "fixture.rs", 1, "{}", True),
                      Function("B", "finish", "last", "fixture.rs", 2, "{}", True)]
