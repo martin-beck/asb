@@ -60,7 +60,7 @@
       if (!element) return 'graph element';
       if (!element.classList.contains('edge')) return visibleName(element);
       const ends = rawTitle(element).split('->').map((part) => titles.get(part.trim())).filter(Boolean);
-      const relation = element.getAttribute('aria-label');
+      const relation = element.dataset.relation || element.getAttribute('aria-label');
       const endpoints = ends.length === 2 ? `${visibleName(ends[0])} → ${visibleName(ends[1])}` : rawTitle(element);
       return relation ? `${relation}: ${endpoints}` : endpoints;
     };
@@ -94,19 +94,23 @@
       const title = rawTitle(element);
       titles.set(title, element);
       element.dataset.graphTitle = title;
-      element.setAttribute('tabindex', '0');
+      element.setAttribute('tabindex', '-1');
       element.setAttribute('role', element.classList.contains('node') ? 'button' : 'img');
-      if (element.classList.contains('edge')) element.querySelectorAll(':scope > path, :scope > g > a > path').forEach((path) => {
-        const hit = path.cloneNode(false);
-        hit.classList.add('edge-hitbox');
-        hit.removeAttribute('marker-start'); hit.removeAttribute('marker-mid'); hit.removeAttribute('marker-end');
-        hit.setAttribute('stroke', 'transparent'); hit.setAttribute('stroke-width', '14'); hit.setAttribute('fill', 'none'); hit.setAttribute('pointer-events', 'stroke');
-        element.appendChild(hit);
-        edgeHitPaths.push({ edge: element, path: hit });
-      });
+      if (element.classList.contains('edge')) {
+        element.dataset.relation = element.querySelector(':scope > text')?.textContent || '';
+        element.querySelectorAll(':scope > path, :scope > g > a > path').forEach((path) => {
+          const hit = path.cloneNode(false);
+          hit.classList.add('edge-hitbox');
+          hit.removeAttribute('marker-start'); hit.removeAttribute('marker-mid'); hit.removeAttribute('marker-end');
+          hit.setAttribute('stroke', 'transparent'); hit.setAttribute('stroke-width', '14'); hit.setAttribute('fill', 'none'); hit.setAttribute('pointer-events', 'stroke');
+          element.appendChild(hit);
+          edgeHitPaths.push({ edge: element, path: hit });
+        });
+      }
       // The enclosing edge is the one focusable relation, not Graphviz's link.
       if (element.classList.contains('edge')) element.querySelectorAll(':scope > g > a').forEach((link) => link.setAttribute('tabindex', '-1'));
     });
+    edges.forEach((edge) => edge.setAttribute('aria-label', titleOf(edge)));
     edges.forEach((edge, index) => edge.setAttribute('tabindex', index === 0 ? '0' : '-1'));
     svg.querySelectorAll('title').forEach((title) => title.remove());
     document.getElementById('counts').textContent = `${nodes.length} nodes · ${edges.length} edges · ${clusters.length} modules`;
@@ -160,7 +164,7 @@
       const scale = Math.max(.02, Math.min(4, Math.min((viewport.clientWidth - 34) / viewBox.width, (viewport.clientHeight - 34) / viewBox.height)));
       moveTo(scale, (viewport.clientWidth - viewBox.width * scale) / 2, (viewport.clientHeight - viewBox.height * scale) / 2, animated);
     }
-    function centerElements(items) {
+    function centerElements(items, animated = true) {
       const vr = viewport.getBoundingClientRect();
       const rects = items.map((item) => item.getBoundingClientRect()).filter((rect) => rect.width && rect.height);
       if (!rects.length) return;
@@ -169,7 +173,7 @@
       const width = Math.max(1, right - left), height = Math.max(1, bottom - top);
       const scale = Math.max(.05, Math.min(2.5, state.scale * Math.min(1.5, (viewport.clientWidth - 72) / width, (viewport.clientHeight - 72) / height)));
       const graphX = ((left + right) / 2 - state.tx) / state.scale, graphY = ((top + bottom) / 2 - state.ty) / state.scale;
-      moveTo(scale, viewport.clientWidth / 2 - graphX * scale, viewport.clientHeight / 2 - graphY * scale, true);
+      moveTo(scale, viewport.clientWidth / 2 - graphX * scale, viewport.clientHeight / 2 - graphY * scale, animated);
     }
     function pointTarget(x, y) {
       const candidates = document.elementsFromPoint(x, y).map(graphAncestor).filter(Boolean);
@@ -304,14 +308,32 @@
         const next = event.key === 'Home' ? choices[0] : event.key === 'End' ? choices[choices.length - 1] :
           choices[(index < 0 ? 0 : (index + (['ArrowLeft', 'ArrowUp'].includes(event.key) ? -1 : 1) + choices.length) % choices.length)];
         event.preventDefault();
-        target.setAttribute('tabindex', '-1'); next.setAttribute('tabindex', '0'); next.focus(); centerElements([next]);
+        target.setAttribute('tabindex', '-1'); next.setAttribute('tabindex', '0'); next.focus(); centerElements([next], false);
       } else if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(target); }
     });
     document.getElementById('fit').addEventListener('click', () => { clearAll(); fit(); });
     document.getElementById('reset').addEventListener('click', () => { clearAll(); fit(false); });
     document.getElementById('zoom-in').addEventListener('click', () => { state.scale = Math.min(4, state.scale * 1.25); applyTransform(); });
     document.getElementById('zoom-out').addEventListener('click', () => { state.scale = Math.max(.02, state.scale / 1.25); applyTransform(); });
-    search.addEventListener('input', () => { const query = search.value.trim().toLowerCase(); elements.forEach((item) => item.classList.toggle('is-dimmed', Boolean(query) && !titleOf(item).toLowerCase().includes(query))); });
+    let relationIndex = -1;
+    function navigateRelation(direction) {
+      const query = search.value.trim().toLowerCase();
+      const choices = edges.filter((edge) => !query || titleOf(edge).toLowerCase().includes(query));
+      if (!choices.length) { selection.textContent = 'No matching relations.'; return; }
+      const currentIndex = choices.indexOf(document.activeElement);
+      if (currentIndex >= 0) relationIndex = currentIndex;
+      relationIndex = relationIndex < 0 ? (direction > 0 ? 0 : choices.length - 1) :
+        (relationIndex + direction + choices.length) % choices.length;
+      const edge = choices[relationIndex];
+      edges.forEach((item) => item.setAttribute('tabindex', item === edge ? '0' : '-1'));
+      edge.focus(); centerElements([edge], false);
+    }
+    document.getElementById('next-relation').addEventListener('click', () => navigateRelation(1));
+    document.getElementById('previous-relation').addEventListener('click', () => navigateRelation(-1));
+    search.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') { event.preventDefault(); navigateRelation(event.shiftKey ? -1 : 1); }
+    });
+    search.addEventListener('input', () => { relationIndex = -1; const query = search.value.trim().toLowerCase(); elements.forEach((item) => item.classList.toggle('is-dimmed', Boolean(query) && !titleOf(item).toLowerCase().includes(query))); });
     window.addEventListener('resize', () => { if (!state.pinned) fit(false); });
     fit(false);
     refreshRaster();

@@ -87,8 +87,8 @@ class FlowLayoutTests(unittest.TestCase):
                 leader = group.find(ns + "line")
                 if text.get("class") == "edge-label":
                     self.assertIsNone(leader)
-                    self.assertEqual(group.get("aria-label"), text.text)
-                    self.assertEqual(group.get("tabindex"), "0")
+                    self.assertTrue(group.get("aria-label").startswith(text.text + ": "))
+                    self.assertEqual(group.get("tabindex"), "-1")
                     continue
                 if (x, y) != (anchor_x, anchor_y):
                     self.assertIsNotNone(leader)
@@ -114,10 +114,14 @@ class FlowLayoutTests(unittest.TestCase):
         groups = [group for group in root.iter(ns + "g") if group.get("class") == "edge"]
         self.assertEqual(len(groups), len(relations))
         hidden = 0
+        index = root.find(ns + "desc").text
+        self.assertEqual(len(index.splitlines()) - 1, len(relations))
         for group in groups:
             text = group.find(ns + "text")
-            self.assertEqual(group.get("aria-label"), text.text)
-            self.assertEqual(group.get("tabindex"), "0")
+            self.assertTrue(group.get("aria-label").startswith(text.text + ": "))
+            self.assertIn(" -> ", group.get("aria-label"))
+            self.assertIn(group.get("aria-label"), index)
+            self.assertEqual(group.get("tabindex"), "-1")
             link = group.find(".//" + ns + "a")
             self.assertEqual(link.get("{http://www.w3.org/1999/xlink}title"), text.text)
             leader = group.find(ns + "line")
@@ -135,13 +139,29 @@ class FlowLayoutTests(unittest.TestCase):
         script = Path(__file__).with_name("interactive_graph.js").read_text(encoding="utf-8")
         css = Path(__file__).with_name("interactive_graph.css").read_text(encoding="utf-8")
         self.assertIn(":scope > path, :scope > g > a > path", script)
-        self.assertIn("element.getAttribute('aria-label')", script)
+        self.assertIn("element.dataset.relation", script)
         self.assertIn("edge:is(.is-hovered, .is-pinned, :focus) path:not(.edge-hitbox)", css)
         self.assertIn("edge:is(.is-hovered, .is-pinned, :focus) polygon", css)
         self.assertIn("edges.forEach((edge, index) => edge.setAttribute('tabindex', index === 0 ? '0' : '-1'))", script)
         self.assertIn("titleOf(edge).toLowerCase().includes(query)", script)
-        self.assertIn("next.focus(); centerElements([next])", script)
+        self.assertIn("next.focus(); centerElements([next], false)", script)
         self.assertIn("link.setAttribute('tabindex', '-1')", script)
+
+    def test_standalone_svg_has_complete_companion_relation_index(self):
+        import tempfile
+        functions = [Function("A", "caller", "fixture", "fixture.rs", 1, "{}", True),
+                     Function("B", "callee", "fixture", "fixture.rs", 2, "{}", True)]
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "flow.dot"
+            output = Path(temporary) / "flow.svg"
+            source.write_text(render(functions, {("A", "B", "call")}, "control"))
+            subprocess.run(["python3", str(Path(__file__).with_name("render_function_flow.py")),
+                            str(source), str(output)], check=True, timeout=15)
+            root = ET.fromstring(output.read_text())
+            description = root.find("{http://www.w3.org/2000/svg}desc").text
+            self.assertEqual(output.with_suffix(".relations.txt").read_text(), description + "\n")
+            self.assertIn("caller", description)
+            self.assertIn("callee", description)
 
     def test_interactive_edges_in_chromium_when_requested(self):
         browser = os.environ.get("ASB_TEST_CHROMIUM")
@@ -168,6 +188,8 @@ class FlowLayoutTests(unittest.TestCase):
             const edge = edges[0], path = edge.querySelector('g > a > path');
             const arrow = edge.querySelector('g > a > polygon');
             if (!path || !arrow || edges.filter(e => e.tabIndex === 0).length !== 1) throw Error('edge setup');
+            if (!edge.getAttribute('aria-label').includes(' → ')) throw Error('missing accessible endpoints');
+            if ([...document.querySelectorAll('.node,.cluster')].some(e => e.tabIndex === 0)) throw Error('unbounded tab stops');
             edge.classList.add('is-hovered');
             if (getComputedStyle(path).stroke !== 'rgb(37, 99, 235)' ||
                 getComputedStyle(arrow).fill !== 'rgb(37, 99, 235)') throw Error('hover highlight');
@@ -180,6 +202,10 @@ class FlowLayoutTests(unittest.TestCase):
             search.value = document.getElementById('selection').textContent.split(' → ')[1];
             search.dispatchEvent(new Event('input', {bubbles:true}));
             if (edges[1].classList.contains('is-dimmed')) throw Error('search mismatch:' + search.value);
+            search.focus(); search.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true}));
+            if (!document.activeElement.classList.contains('edge') || document.activeElement.classList.contains('is-dimmed')) throw Error('search jump');
+            document.getElementById('next-relation').click();
+            if (!document.activeElement.classList.contains('edge') || document.activeElement.classList.contains('is-dimmed')) throw Error('next relation');
             edges[1].dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowRight', bubbles:true}));
             if (document.activeElement.classList.contains('is-dimmed')) throw Error('filtered keyboard');
             document.body.dataset.probe = 'passed';

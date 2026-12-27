@@ -113,8 +113,17 @@ def render_svg(diagram: str) -> str:
                   "stroke:white; stroke-width:2px; stroke-linejoin:round; } "
                   ".edge:hover .edge-label, .edge:focus .edge-label, "
                   ".edge:focus-within .edge-label, .edge.is-hovered .edge-label, "
-                  ".edge.is-pinned .edge-label { display:inline; }")
+                  ".edge.is-pinned .edge-label { display:inline; } "
+                  ".edge:focus path { stroke:#2563eb; stroke-width:2px; }")
     root.insert(0, style)
+    node_names = {}
+    for group in root.iter(f"{{{SVG}}}g"):
+        if group.get("class") == "node":
+            title = group.find(f"{{{SVG}}}title")
+            if title is not None and title.text:
+                node_names[title.text] = " ".join(
+                    text.text or "" for text in group.iter(f"{{{SVG}}}text")).strip() or title.text
+    relations = []
     for group in root.iter(f"{{{SVG}}}g"):
         if group.get("class") != "edge":
             continue
@@ -140,9 +149,21 @@ def render_svg(diagram: str) -> str:
             "text-anchor": "middle", "x": str(x), "y": str(y),
             "font-family": "Helvetica", "font-size": "7.00",
         })
-        group.set("tabindex", "0")
-        group.set("aria-label", label)
+        title = group.find(f"{{{SVG}}}title")
+        endpoints = title.text.split("->") if title is not None and title.text else []
+        endpoints = [node_names.get(name.strip(), name.strip()) for name in endpoints]
+        relation = f"{label}: {' -> '.join(endpoints)}" if len(endpoints) == 2 else label
+        relations.append(relation)
+        group.set("tabindex", "-1")
+        group.set("aria-label", relation)
+        if link is not None:
+            link.set("tabindex", "-1")
         text.text = label
+    # Keep every relation in accessible SVG metadata without per-edge tab stops.
+    description = ET.Element(f"{{{SVG}}}desc", {"id": "relation-index"})
+    description.text = "Relations (source -> destination):\n" + "\n".join(relations)
+    root.insert(1, description)
+    root.set("aria-describedby", "relation-index")
     if [left, top, right - left, bottom - top] != original_viewbox:
         root.set("viewBox", f"{left} {top} {right - left} {bottom - top}")
         root.set("width", f"{right - left}pt")
@@ -154,7 +175,12 @@ def main() -> None:
     if len(sys.argv) != 3:
         raise SystemExit("usage: render_function_flow.py INPUT.dot OUTPUT.svg")
     source, destination = map(Path, sys.argv[1:])
-    destination.write_text(render_svg(source.read_text(encoding="utf-8")), encoding="utf-8")
+    rendered = render_svg(source.read_text(encoding="utf-8"))
+    destination.write_text(rendered, encoding="utf-8")
+    if destination.suffix == ".svg":
+        root = ET.fromstring(rendered)
+        description = root.find(f"{{{SVG}}}desc[@id='relation-index']")
+        destination.with_suffix(".relations.txt").write_text(description.text + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
