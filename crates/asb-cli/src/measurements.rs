@@ -906,9 +906,11 @@ impl Collector {
             .clone()
             .validate_gate(&mut command)
             .map_err(|error| error.to_string())?;
+        Producer::validate_policy(policy)?;
+        let channel = Producer::prepare_owned_channel()?;
         reserve_collector_captures(&mut captures, policy.stream_bytes)?;
-        let producer = Producer::spawn_with_owned_channel(
-            &mut command, route, policy, files, None, Some(startup_timeout), Path::new(""),
+        let producer = Producer::spawn_with_prepared_owned_channel(
+            &mut command, route, policy, files, startup_timeout, channel,
         ).map_err(|error| format!(
             "{error}; raw captures and reservations retained at {} and {}; producer startup did not establish quiescence",
             captures[0].path().display(), captures[1].path().display()
@@ -3098,7 +3100,9 @@ impl Session {
         {
             self.startup_interrupted = true;
         }
-        if completion.guardian_cleanup_confirmed == Some(true) {
+        if completion.guardian_cleanup_confirmed == Some(true)
+            || completion.eventual_custody_receipt().is_some()
+        {
             let previous = std::mem::take(&mut self.stopped_collectors);
             self.stopped_collectors.push(StoppedCollector {
                 collector,
@@ -3474,16 +3478,48 @@ impl Session {
     #[cfg(target_os = "linux")]
     fn release_unprocessed_reservations(&mut self) {
         let stopped = std::mem::take(&mut self.stopped_collectors);
-        if !stopped
-            .iter()
-            .any(|item| item.completion.guardian_cleanup_confirmed == Some(true))
-        {
+        let (ready, pending): (Vec<_>, Vec<_>) = stopped
+            .into_iter()
+            .partition(|item| item.completion.guardian_cleanup_confirmed == Some(true));
+        for item in pending {
+            let Some(receipt) = item.completion.eventual_custody_receipt() else {
+                continue;
+            };
+            let owner = self._directory_owner.clone();
+            let custody = std::sync::Arc::new(std::sync::Mutex::new(Some((item, owner))));
+            let worker = custody.clone();
+            if let Err(error) = std::thread::Builder::new()
+                .name("asb-reservation-custody".into())
+                .spawn(move || {
+                    while !receipt.load(std::sync::atomic::Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if let Some((mut item, _owner)) = worker
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                    {
+                        for capture in &mut item.collector.captures {
+                            if let Err(error) = capture.release_reservation() {
+                                eprintln!("asb: {error}");
+                            }
+                        }
+                    }
+                })
+            {
+                eprintln!(
+                    "asb: cannot start late supervisor reservation cleanup: {error}; reservations and directory owner retained"
+                );
+                std::mem::forget(custody);
+            }
+        }
+        if ready.is_empty() {
             return;
         }
         let owner = self._directory_owner.clone();
         let deadline = Instant::now() + Duration::from_secs(1);
         if let Err((error, returned)) =
-            supervisor_stream::cleanup_bounded(deadline, stopped, move |mut stopped| {
+            supervisor_stream::cleanup_bounded(deadline, ready, move |mut stopped| {
                 let _owner = owner;
                 for item in &mut stopped {
                     for error in release_confirmed_capture_reservations(
@@ -5633,6 +5669,225 @@ mod tests {
         assert!(error.contains("gated launch route"), "{error}");
         for name in ["stdout", "stderr"] {
             assert_eq!(fs::metadata(root.join(name)).unwrap().blocks(), 0);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_channel_failure_does_not_reserve_or_launch() {
+        use std::os::unix::fs::MetadataExt;
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "landlock"
+            }
+        }
+        static ADAPTER: Fixture = Fixture;
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-supervisor-channel-failure-",
+        )
+        .unwrap();
+        let launch = crate::launch::ProcessLaunch::new("/bin/true");
+        let (command, route) = launch.native(Some(Path::new("/bin/true")));
+        let captures = [
+            crate::evidence::Capture::create(&root.join("stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("stderr")).unwrap(),
+        ];
+        producer::TEST_CHANNEL_PAIR_FAILURE.with(|fault| fault.set(true));
+        let result = Collector::spawn_with_boundary_channel_reserved(
+            "landlock",
+            &ADAPTER,
+            command,
+            route,
+            captures,
+            Duration::from_secs(1),
+            ProducerPolicy {
+                stream_bytes: 1024 * 1024,
+                graceful: None,
+            },
+        );
+        assert!(matches!(result, Err(error) if error.contains("injected owned channel failure")));
+        for name in ["stdout", "stderr"] {
+            assert_eq!(fs::metadata(root.join(name)).unwrap().blocks(), 0);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_invalid_policy_does_not_reserve_or_launch() {
+        use std::os::unix::fs::MetadataExt;
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "landlock"
+            }
+        }
+        static ADAPTER: Fixture = Fixture;
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-supervisor-invalid-policy-",
+        )
+        .unwrap();
+        let launch = crate::launch::ProcessLaunch::new("/bin/true");
+        let (command, route) = launch.native(Some(Path::new("/bin/true")));
+        let captures = [
+            crate::evidence::Capture::create(&root.join("stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("stderr")).unwrap(),
+        ];
+        let result = Collector::spawn_with_boundary_channel_reserved(
+            "landlock",
+            &ADAPTER,
+            command,
+            route,
+            captures,
+            Duration::from_secs(1),
+            ProducerPolicy {
+                stream_bytes: 1024 * 1024,
+                graceful: Some(Duration::ZERO),
+            },
+        );
+        assert!(matches!(result, Err(error) if error.contains("invalid collector capture policy")));
+        for name in ["stdout", "stderr"] {
+            assert_eq!(fs::metadata(root.join(name)).unwrap().blocks(), 0);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_late_custody_releases_reservations_after_settlement() {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "landlock"
+            }
+        }
+        static ADAPTER: Fixture = Fixture;
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-supervisor-late-reservation-",
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        let mut captures = [
+            crate::evidence::Capture::create(&root.join("stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("stderr")).unwrap(),
+        ];
+        reserve_collector_captures(&mut captures, 1024 * 1024).unwrap();
+        captures[0]
+            .writer()
+            .unwrap()
+            .write_all(b"evidence")
+            .unwrap();
+        let receipt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completion =
+            ProducerCompletion::test_failed("delayed").with_custody_receipt(receipt.clone());
+        session.stopped_collectors.push(StoppedCollector {
+            collector: Collector {
+                name: "landlock".into(),
+                adapter: &ADAPTER,
+                producer: Producer::observed(completion.clone()),
+                started: Instant::now(),
+                captures,
+            },
+            completion,
+            elapsed_ms: 0,
+        });
+        session.retain_unprocessed_supervisor();
+        assert!(fs::metadata(root.join("stderr")).unwrap().blocks() * 512 >= 1024 * 1024);
+        let lock = root.join(".asb-measurement-session.lock");
+        assert!(crate::output_lock::OutputLock::acquire(&lock, "busy").is_err());
+        receipt.store(true, std::sync::atomic::Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while fs::metadata(root.join("stderr")).unwrap().blocks() != 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(fs::read(root.join("stdout")).unwrap(), b"evidence");
+        while crate::output_lock::OutputLock::acquire(&lock, "busy").is_err() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_real_producer_delayed_custody_releases_reservations() {
+        use std::os::unix::fs::MetadataExt;
+        struct Fixture;
+        impl collectors::CollectorAdapter for Fixture {
+            fn id(&self) -> &'static str {
+                "landlock"
+            }
+        }
+        static ADAPTER: Fixture = Fixture;
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-supervisor-real-late-")
+                .unwrap();
+        let mut session = Session::start_with_collectors(&root, &[], None).unwrap();
+        let mut launch = crate::launch::ProcessLaunch::new("/bin/sh");
+        launch.arg("-c").arg("printf ready; sleep 0.3");
+        let (command, route) = producer::command(&mut launch).unwrap();
+        let captures = [
+            crate::evidence::Capture::create(&root.join("stdout")).unwrap(),
+            crate::evidence::Capture::create(&root.join("stderr")).unwrap(),
+        ];
+        let mut collector = Collector::spawn_with_boundary_channel_reserved(
+            "landlock",
+            &ADAPTER,
+            command,
+            route,
+            captures,
+            Duration::from_secs(5),
+            ProducerPolicy {
+                stream_bytes: 1024 * 1024,
+                graceful: Some(Duration::from_secs(2)),
+            },
+        )
+        .unwrap();
+        let reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        producer::pause_test_principal_exit(&collector.producer, reached.clone(), release.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !fs::read(root.join("stdout")).unwrap().starts_with(b"ready") {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        while !reached.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let completion = collector.stop_before_with_owner_mode(
+            Instant::now(),
+            session._directory_owner.clone(),
+            true,
+        );
+        assert_eq!(completion.guardian_cleanup_confirmed, Some(false));
+        assert!(completion.eventual_custody_receipt().is_some());
+        session.stopped_collectors.push(StoppedCollector {
+            collector,
+            completion,
+            elapsed_ms: 0,
+        });
+        session.retain_unprocessed_supervisor();
+        assert!(fs::metadata(root.join("stderr")).unwrap().blocks() * 512 >= 1024 * 1024);
+        release.store(true, std::sync::atomic::Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fs::metadata(root.join("stderr")).unwrap().blocks() != 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(fs::read(root.join("stdout")).unwrap().starts_with(b"ready"));
+        let lock = root.join(".asb-measurement-session.lock");
+        while crate::output_lock::OutputLock::acquire(&lock, "busy").is_err() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
         }
         fs::remove_dir_all(root).unwrap();
     }
