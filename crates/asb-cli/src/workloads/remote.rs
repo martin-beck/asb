@@ -40,7 +40,10 @@ const PROGRESS_POLL: Duration = Duration::from_millis(250);
 const PROGRESS_TRANSCRIPT_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_PRIVATE_REPLAY_INPUT: u64 = 64 * 1024 * 1024;
 #[cfg(target_os = "linux")]
-const SUPERVISOR_SETTLEMENT_BUDGET: Duration = Duration::from_secs(360);
+fn supervisor_settlement_budget() -> Duration {
+    crate::measurements::supervisor_stream::processing_budget()
+        .saturating_add(Duration::from_secs(60))
+}
 
 #[cfg(target_os = "linux")]
 struct SupervisorCollector {
@@ -50,8 +53,18 @@ struct SupervisorCollector {
     _pidfd: std::os::fd::OwnedFd,
     owner: Option<std::sync::Arc<crate::output_lock::OutputLock>>,
     target: crate::measurements::ProcessIdentity,
+    spool_limit: u64,
     observation: Option<Value>,
     stream: Option<crate::measurements::supervisor_stream::ReservedStream>,
+}
+
+#[cfg(target_os = "linux")]
+fn valid_supervisor_spool(fd: std::os::fd::BorrowedFd<'_>, limit: u64) -> bool {
+    limit > 0
+        && limit <= crate::measurements::supervisor_stream::MAX_SPOOL_BYTES
+        && i64::try_from(limit).is_ok_and(|bound| {
+            crate::measurements::marker_descriptor::validate_disk_stream(fd, bound).is_ok()
+        })
 }
 
 #[cfg(target_os = "linux")]
@@ -323,16 +336,13 @@ impl SupervisorCollector {
                 if let Ok(fd) = crate::measurements::marker_descriptor::receive_until(
                     channel.as_fd(),
                     poll_deadline,
-                ) && crate::measurements::marker_descriptor::validate_disk_stream(
-                    fd.as_fd(),
-                    crate::measurements::supervisor_stream::MAX_DISK_BYTES as i64,
-                )
-                .is_ok()
+                ) && valid_supervisor_spool(fd.as_fd(), self.spool_limit)
                 {
                     stream = Some(
                         crate::measurements::supervisor_stream::ReservedStream::disk(
                             std::fs::File::from(fd),
                             permit.take().expect("stream permit held"),
+                            self.spool_limit,
                         ),
                     );
                     self.marker_input.take();
@@ -363,16 +373,13 @@ impl SupervisorCollector {
                         if let Ok(fd) = crate::measurements::marker_descriptor::receive_until(
                             channel.as_fd(),
                             Instant::now() + Duration::from_millis(1),
-                        ) && crate::measurements::marker_descriptor::validate_disk_stream(
-                            fd.as_fd(),
-                            crate::measurements::supervisor_stream::MAX_DISK_BYTES as i64,
-                        )
-                        .is_ok()
+                        ) && valid_supervisor_spool(fd.as_fd(), self.spool_limit)
                         {
                             stream = Some(
                                 crate::measurements::supervisor_stream::ReservedStream::disk(
                                     std::fs::File::from(fd),
                                     permit.take().expect("stream permit held"),
+                                    self.spool_limit,
                                 ),
                             );
                         }
@@ -429,7 +436,8 @@ impl SupervisorCollector {
         use std::os::unix::fs::OpenOptionsExt;
         use std::process::Stdio;
 
-        crate::measurements::supervisor_stream::validate_capture_space(capture)?;
+        let spool_limit = crate::measurements::supervisor_stream::spool_limit()? as u64;
+        crate::measurements::supervisor_stream::validate_capture_space(capture, spool_limit)?;
 
         let pid = event["pid"]
             .as_u64()
@@ -476,6 +484,10 @@ impl SupervisorCollector {
         let gate_executable =
             crate::process_gate::executable().map_err(|_| "supervisor guardian unavailable")?;
         let (mut command, route) = launch.native(Some(&gate_executable));
+        command.env(
+            crate::measurements::supervisor_stream::SPOOL_QUOTA_ENV,
+            (spool_limit / (1024 * 1024)).to_string(),
+        );
         let (mut marker_input, child_socket) = if marker.is_some() {
             let (parent, child) = std::os::unix::net::UnixStream::pair()
                 .map_err(|_| "cannot create marker service channel")?;
@@ -556,6 +568,7 @@ impl SupervisorCollector {
             _pidfd: pidfd,
             owner: Some(owner),
             target: expected,
+            spool_limit,
             observation: None,
             stream: None,
         })
@@ -2556,7 +2569,9 @@ impl Session {
                         return Err("isolated execution omitted shared launch readiness".into());
                     }
                     #[cfg(target_os = "linux")]
-                    self.settle_supervisor_collector(Instant::now() + SUPERVISOR_SETTLEMENT_BUDGET);
+                    self.settle_supervisor_collector(
+                        Instant::now() + supervisor_settlement_budget(),
+                    );
                     let mut result = self.completed_execution(context, &event)?;
                     result.collector_errors.extend(collector_errors);
                     result.output_error = output_error;
@@ -2869,7 +2884,7 @@ impl Session {
         }
         #[cfg(target_os = "linux")]
         if result.is_ok() {
-            self.settle_supervisor_collector(Instant::now() + SUPERVISOR_SETTLEMENT_BUDGET);
+            self.settle_supervisor_collector(Instant::now() + supervisor_settlement_budget());
         }
         #[cfg(target_os = "linux")]
         if self.supervisor_observation.is_none()
@@ -3629,9 +3644,34 @@ mod tests {
             _pidfd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
             owner: None,
             target: crate::measurements::ProcessIdentity::read(std::process::id()).unwrap(),
+            spool_limit: 1024 * 1024,
             observation: None,
             stream: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_spool_descriptor_must_fit_admitted_bound() {
+        use std::io::Write;
+        use std::os::fd::AsFd;
+        let directory = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = crate::measurements::marker_descriptor::disk_section_stream_until(
+            &directory,
+            8,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            |output| {
+                output
+                    .write_all(b"abcdefgh")
+                    .map_err(|error| error.to_string())
+            },
+        )
+        .unwrap();
+        assert!(super::valid_supervisor_spool(file.as_fd(), 8));
+        assert!(!super::valid_supervisor_spool(file.as_fd(), 7));
+        assert!(!super::valid_supervisor_spool(file.as_fd(), 0));
+        assert!(!super::valid_supervisor_spool(file.as_fd(), u64::MAX));
     }
 
     #[cfg(target_os = "linux")]

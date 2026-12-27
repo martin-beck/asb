@@ -3647,8 +3647,8 @@ mod tests {
             previous_limit + 1
         );
         let maximum_events = protocol::MAX_BYTES / 112;
-        assert!(MAX_PAGES * PAGE_EVENTS >= maximum_events);
-        assert_eq!(MAX_DETAIL_BYTES, MAX_PAGES * MAX_PAGE_BYTES);
+        assert!(MAX_PAGES as u64 * PAGE_EVENTS as u64 >= maximum_events);
+        assert_eq!(MAX_DETAIL_BYTES, MAX_PAGES.saturating_mul(MAX_PAGE_BYTES));
         assert!(check_page_limits(4096, 0, 1).is_ok());
     }
 
