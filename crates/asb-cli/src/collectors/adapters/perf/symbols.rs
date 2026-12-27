@@ -46,6 +46,7 @@ type SymbolReceiptFault = Option<Box<dyn FnOnce(&std::path::Path)>>;
 thread_local! {
     static SYMBOL_READY_FAULT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static SYMBOL_PRE_ENABLE_FAULT: std::cell::RefCell<SymbolCollectorFault> = const { std::cell::RefCell::new(None) };
+    static SYMBOL_PRE_SETTLEMENT_FAULT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static SYMBOL_PEER_FAILURE_OBSERVED: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
     static SYMBOL_SETTLEMENT_BUDGET: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
     static SYMBOL_INVALID_ACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -143,10 +144,23 @@ impl measurements::Session {
             .mode(0o600)
             .open(&script)
             .map_err(|error| format!("cannot create perf symbol helper: {error}"))?;
-        file.write_all(include_bytes!(
-            "../../../../assets/scripts/perf-symbol-custody.py"
-        ))
-        .map_err(|error| format!("cannot write perf symbol helper: {error}"))?;
+        let script_source = include_str!("../../../../assets/scripts/perf-symbol-custody.py");
+        #[cfg(all(test, target_os = "linux"))]
+        let injected_script = SYMBOL_PRE_ENABLE_FAULT.with(|slot| {
+            slot.borrow().as_ref().map(|_| {
+                let anchor = "    signal.signal(signal.SIGINT, stop)\n";
+                assert_eq!(script_source.matches(anchor).count(), 1);
+                script_source.replacen(
+                    anchor,
+                    "    signal.signal(signal.SIGINT, stop)\n    print('ASB_TEST_SYMBOL_READY', file=sys.stderr, flush=True)\n",
+                    1,
+                )
+            })
+        });
+        #[cfg(all(test, target_os = "linux"))]
+        let script_source = injected_script.as_deref().unwrap_or(script_source);
+        file.write_all(script_source.as_bytes())
+            .map_err(|error| format!("cannot write perf symbol helper: {error}"))?;
         drop(file);
         let guest_script = directory.join("perf-guest-mappings.py");
         let mut guest_file = std::fs::OpenOptions::new()
@@ -213,49 +227,18 @@ impl measurements::Session {
         #[cfg(all(test, target_os = "linux"))]
         SYMBOL_PRE_ENABLE_FAULT.with(|slot| {
             if let Some(fault) = slot.borrow_mut().take() {
-                let expected = "perf-symbol-custody.py";
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                let mut ready = false;
-                while std::time::Instant::now() < deadline {
-                    let mut children = vec![collector.producer.id().unwrap()];
-                    for _ in 0..4 {
-                        children = children
-                            .into_iter()
-                            .flat_map(|pid| {
-                                std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
-                                    .unwrap_or_default()
-                                    .split_whitespace()
-                                    .filter_map(|pid| pid.parse::<u32>().ok())
-                                    .collect::<Vec<_>>()
-                            })
-                            .collect();
-                        if let Some(pid) = children.iter().copied().find(|pid| {
-                            std::fs::read(format!("/proc/{pid}/cmdline"))
-                                .ok()
-                                .is_some_and(|bytes| {
-                                    bytes
-                                        .split(|byte| *byte == 0)
-                                        .any(|arg| arg.ends_with(expected.as_bytes()))
-                                })
-                        }) {
-                            ready = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                                .ok()
-                                .and_then(|stat| {
-                                    stat.rsplit_once(')')
-                                        .map(|(_, fields)| fields.trim_start().starts_with('S'))
-                                })
-                                == Some(true);
-                        }
-                        if ready {
-                            break;
-                        }
-                    }
-                    if ready {
-                        break;
-                    }
+                while !collector
+                    .startup_diagnostic(4096)
+                    .unwrap()
+                    .contains("ASB_TEST_SYMBOL_READY\n")
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "symbol fixture did not install its signal handlers"
+                    );
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                assert!(ready, "symbol fixture did not reach pre-ACK wait");
                 fault(&collector);
             }
         });
@@ -313,7 +296,12 @@ impl measurements::Session {
         }
         if let Err(error) = readiness {
             if readiness_interrupted {
-                drop(ready);
+                #[cfg(all(test, target_os = "linux"))]
+                SYMBOL_PRE_SETTLEMENT_FAULT.with(|slot| {
+                    if let Some(fault) = slot.borrow_mut().take() {
+                        fault();
+                    }
+                });
                 let deadline =
                     std::time::Instant::now() + symbol_settlement_budget(self, &collector);
                 let mut peer_failure = None;
@@ -688,6 +676,17 @@ mod tests {
         let error = session.start_perf_symbols(target.id()).unwrap_err();
         assert!(error.contains("interrupted"), "{error}");
         assert!(session.take_startup_interrupted(), "{error}");
+        let report: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join("perf-symbol-custody.stdout")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                report["custody_status"].as_str(),
+                Some("active" | "interrupted-before-custody")
+            ),
+            "{report}"
+        );
         crate::interruption::clear_for_test();
         target.kill().unwrap();
         target.wait().unwrap();
@@ -701,6 +700,13 @@ mod tests {
     fn pre_ack_interruption_observes_peer_failure_while_helper_cleanup_blocks() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
+        struct ReleaseOnDrop(Arc<AtomicBool>, Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+                self.1.store(true, Ordering::Release);
+            }
+        }
         let scope = crate::process_cleanup::test_support::Scope::new();
         let root =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-symbol-pre-ack-peer-")
@@ -717,15 +723,30 @@ mod tests {
         ];
         let recorder = crate::measurements::Collector::fixture("perf", &super::ADAPTER, captures);
         let observation = recorder.producer.startup_observation().unwrap();
-        session.collectors.push(recorder);
         let interrupt = Arc::new(AtomicBool::new(false));
         let reached = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
+        let recorder_reached = Arc::new(AtomicBool::new(false));
+        let recorder_release = Arc::new(AtomicBool::new(false));
+        let _release_on_drop = ReleaseOnDrop(release.clone(), recorder_release.clone());
         let observed = Arc::new(AtomicBool::new(false));
+        crate::measurements::pause_test_principal_exit(
+            &recorder.producer,
+            recorder_reached.clone(),
+            recorder_release.clone(),
+        );
+        session.collectors.push(recorder);
+        let observer = Arc::new(std::sync::Mutex::new(None));
         super::SYMBOL_PEER_FAILURE_OBSERVED
             .with(|slot| *slot.borrow_mut() = Some(observed.clone()));
         crate::interruption::request_from_for_test(interrupt.clone());
         super::SYMBOL_PRE_ENABLE_FAULT.with(|slot| {
+            let observer = observer.clone();
+            let reached = reached.clone();
+            let release = release.clone();
+            let recorder_reached = recorder_reached.clone();
+            let recorder_release = recorder_release.clone();
+            let observed = observed.clone();
             *slot.borrow_mut() = Some(Box::new(move |collector| {
                 crate::measurements::pause_test_principal_exit(
                     &collector.producer,
@@ -733,27 +754,53 @@ mod tests {
                     release.clone(),
                 );
                 interrupt.store(true, Ordering::Release);
-                std::thread::spawn(move || {
+                *observer.lock().unwrap() = Some(std::thread::spawn(move || {
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                    while !reached.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    observation.inject_test_failure();
-                    while !observed.load(Ordering::Acquire) && std::time::Instant::now() < deadline
+                    while !(reached.load(Ordering::Acquire)
+                        && recorder_reached.load(Ordering::Acquire))
+                        && std::time::Instant::now() < deadline
                     {
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
+                    let barriers = (
+                        reached.load(Ordering::Acquire),
+                        recorder_reached.load(Ordering::Acquire),
+                    );
+                    if barriers == (true, true) {
+                        observation.inject_test_failure();
+                        while !observed.load(Ordering::Acquire)
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                    }
+                    let failure_observed = observed.load(Ordering::Acquire);
                     release.store(true, Ordering::Release);
-                });
+                    recorder_release.store(true, Ordering::Release);
+                    (barriers, failure_observed)
+                }));
             }))
         });
         let error = session.start_perf_symbols(target.id()).unwrap_err();
+        let observer = observer.lock().unwrap().take();
+        if observer.is_none() {
+            release.store(true, Ordering::Release);
+            recorder_release.store(true, Ordering::Release);
+        }
+        let (barriers, failure_observed) = observer.expect(&error).join().unwrap();
+        assert_eq!(
+            barriers,
+            (true, true),
+            "helper and recorder barriers: {error}"
+        );
+        assert!(failure_observed, "peer failure was not observed: {error}");
         assert!(
             super::SYMBOL_PEER_FAILURE_OBSERVED.with(|slot| slot
                 .borrow_mut()
                 .take()
                 .unwrap()
-                .load(Ordering::Acquire))
+                .load(Ordering::Acquire)),
+            "{error}"
         );
         assert!(error.contains("injected capture failure"), "{error}");
         assert!(!session.take_startup_interrupted());
@@ -770,6 +817,13 @@ mod tests {
     fn peer_failure_with_unsettled_helper_retains_owner_and_fails_session() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
+        struct ReleaseOnDrop(Arc<AtomicBool>, Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+                self.1.store(true, Ordering::Release);
+            }
+        }
         let scope = crate::process_cleanup::test_support::Scope::new();
         let root =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-symbol-unsettled-")
@@ -786,15 +840,60 @@ mod tests {
         ];
         let recorder = crate::measurements::Collector::fixture("perf", &super::ADAPTER, captures);
         let observation = recorder.producer.startup_observation().unwrap();
-        session.collectors.push(recorder);
         let interrupt = Arc::new(AtomicBool::new(false));
         let reached = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
+        let recorder_reached = Arc::new(AtomicBool::new(false));
+        let recorder_release = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicBool::new(false));
+        let injected = Arc::new(AtomicBool::new(false));
+        let _release_on_drop = ReleaseOnDrop(release.clone(), recorder_release.clone());
+        crate::measurements::pause_test_principal_exit(
+            &recorder.producer,
+            recorder_reached.clone(),
+            recorder_release.clone(),
+        );
+        session.collectors.push(recorder);
+        let observer = Arc::new(std::sync::Mutex::new(None));
+        super::SYMBOL_PEER_FAILURE_OBSERVED
+            .with(|slot| *slot.borrow_mut() = Some(observed.clone()));
         crate::interruption::request_from_for_test(interrupt.clone());
         super::SYMBOL_SETTLEMENT_BUDGET
             .with(|slot| slot.set(Some(std::time::Duration::from_secs(2))));
+        super::SYMBOL_PRE_SETTLEMENT_FAULT.with(|slot| {
+            let reached = reached.clone();
+            let release = release.clone();
+            let recorder_reached = recorder_reached.clone();
+            let recorder_release = recorder_release.clone();
+            let injected = injected.clone();
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !(reached.load(Ordering::Acquire)
+                    && recorder_reached.load(Ordering::Acquire)
+                    && injected.load(Ordering::Acquire))
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if !(reached.load(Ordering::Acquire)
+                    && recorder_reached.load(Ordering::Acquire)
+                    && injected.load(Ordering::Acquire))
+                {
+                    release.store(true, Ordering::Release);
+                    recorder_release.store(true, Ordering::Release);
+                }
+                assert!(reached.load(Ordering::Acquire), "helper exit barrier");
+                assert!(
+                    recorder_reached.load(Ordering::Acquire),
+                    "recorder exit barrier"
+                );
+                assert!(injected.load(Ordering::Acquire), "peer failure injection");
+            }));
+        });
         super::SYMBOL_PRE_ENABLE_FAULT.with(|slot| {
             let release = release.clone();
+            let recorder_release = recorder_release.clone();
+            let observer = observer.clone();
             *slot.borrow_mut() = Some(Box::new(move |collector| {
                 crate::measurements::pause_test_principal_exit(
                     &collector.producer,
@@ -802,16 +901,45 @@ mod tests {
                     release,
                 );
                 interrupt.store(true, Ordering::Release);
-                std::thread::spawn(move || {
+                *observer.lock().unwrap() = Some(std::thread::spawn(move || {
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                    while !reached.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    while !(reached.load(Ordering::Acquire)
+                        && recorder_reached.load(Ordering::Acquire))
+                        && std::time::Instant::now() < deadline
+                    {
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
-                    observation.inject_test_failure();
-                });
+                    let barriers = (
+                        reached.load(Ordering::Acquire),
+                        recorder_reached.load(Ordering::Acquire),
+                    );
+                    if barriers == (true, true) {
+                        observation.inject_test_failure();
+                        injected.store(true, Ordering::Release);
+                        while !observed.load(Ordering::Acquire)
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                    }
+                    recorder_release.store(true, Ordering::Release);
+                    (barriers, observed.load(Ordering::Acquire))
+                }));
             }));
         });
         let error = session.start_perf_symbols(target.id()).unwrap_err();
+        let observer = observer.lock().unwrap().take();
+        if observer.is_none() {
+            release.store(true, Ordering::Release);
+            recorder_release.store(true, Ordering::Release);
+        }
+        assert_eq!(
+            observer.expect(&error).join().unwrap(),
+            ((true, true), true)
+        );
+        super::SYMBOL_PEER_FAILURE_OBSERVED.with(|slot| {
+            slot.borrow_mut().take();
+        });
         super::SYMBOL_SETTLEMENT_BUDGET.with(|slot| slot.set(None));
         crate::interruption::clear_for_test();
         assert!(

@@ -2333,11 +2333,9 @@ pub(super) mod tests {
         });
         let request = Arc::new(AtomicBool::new(false));
         let _scope = crate::interruption::ScopedRequest::install(request.clone());
-        let stop = producer.stop_request_handle().unwrap();
         let observer = std::thread::spawn(move || {
             until(|| reached.load(Ordering::Acquire));
             request.store(true, Ordering::Release);
-            stop.store(true, Ordering::Release);
             release.store(true, Ordering::Release);
         });
         let marker = File::open("/dev/null").unwrap();

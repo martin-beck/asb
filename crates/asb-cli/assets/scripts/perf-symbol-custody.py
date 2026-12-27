@@ -760,7 +760,9 @@ def main():
             'guest_no_build_id_images': 0,
             'guest_ambiguous_paths': 0,
             'guest_capture_failures': 0,
-            'limitation': 'the measured process exited before symbol custody could begin',
+            'limitation': ('symbol custody was interrupted before activation completed'
+                           if status == 'interrupted-before-custody' else
+                           'the measured process exited before symbol custody could begin'),
         }, sort_keys=True), flush=True)
         return 0
 
@@ -777,6 +779,8 @@ def main():
         with open(request, 'rb', buffering=0) as reader, open(ack, 'wb', buffering=0) as writer:
             if reader.read(7) != b'enable\n':
                 return 2
+            if stopping:
+                return report_and_exit('interrupted-before-custody')
             current = identity(root)
             if current is None or current[1] != start:
                 if root_fd is not None:
@@ -799,7 +803,12 @@ def main():
                     guest_pid = namespace_pid(root, start)
                     if guest_script and guest_pid:
                         guest_roots = [(guest_pid, start)]
-            writer.write(b'ack\n')
+            try:
+                writer.write(b'ack\n')
+            except BrokenPipeError:
+                if stopping:
+                    return report_and_exit('interrupted-before-custody')
+                raise
     while not stopping:
         members = tree(members)
         if members is None:

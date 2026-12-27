@@ -21,6 +21,71 @@ spec.loader.exec_module(module)
 
 
 class CustodyTest(unittest.TestCase):
+    def test_interruption_after_enable_reports_incomplete_custody(self):
+        handlers = {}
+        output = io.StringIO()
+        reader = mock.MagicMock()
+        writer = mock.MagicMock()
+
+        def register(signum, handler):
+            handlers[signum] = handler
+
+        def read_enable(_size):
+            handlers[module.signal.SIGINT](module.signal.SIGINT, None)
+            return b'enable\n'
+
+        reader.__enter__.return_value = reader
+        reader.read.side_effect = read_enable
+        writer.__enter__.return_value = writer
+        argv = ['helper', '123', '456', str(os.getuid()), str(os.getgid()),
+                '/tmp', '/bin/false', '/tmp', 'fifo:request,ack']
+        with mock.patch.object(module.sys, 'argv', argv), \
+             mock.patch.object(module.signal, 'signal', side_effect=register), \
+             mock.patch('builtins.open', side_effect=[reader, writer]), \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(module.main(), 0)
+        evidence = json.loads(output.getvalue())
+        self.assertEqual(evidence['custody_status'], 'interrupted-before-custody')
+        self.assertIn('interrupted', evidence['limitation'])
+        writer.write.assert_not_called()
+
+    def test_broken_ack_pipe_requires_observed_interruption(self):
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                handlers = {}
+                output = io.StringIO()
+                reader = mock.MagicMock()
+                writer = mock.MagicMock()
+                reader.__enter__.return_value = reader
+                reader.read.return_value = b'enable\n'
+                writer.__enter__.return_value = writer
+
+                def register(signum, handler):
+                    handlers[signum] = handler
+
+                def fail_ack(_message):
+                    if interrupted:
+                        handlers[module.signal.SIGINT](module.signal.SIGINT, None)
+                    raise BrokenPipeError()
+
+                writer.write.side_effect = fail_ack
+                argv = ['helper', '123', '456', str(os.getuid()), str(os.getgid()),
+                        '/tmp', '/bin/false', '/tmp', 'fifo:request,ack']
+                with mock.patch.object(module.sys, 'argv', argv), \
+                     mock.patch.object(module.signal, 'signal', side_effect=register), \
+                     mock.patch.object(module, 'identity', return_value=(123, 456)), \
+                     mock.patch('builtins.open', side_effect=[reader, writer]), \
+                     contextlib.redirect_stdout(output):
+                    if interrupted:
+                        self.assertEqual(module.main(), 0)
+                    else:
+                        with self.assertRaises(BrokenPipeError):
+                            module.main()
+                if interrupted:
+                    evidence = json.loads(output.getvalue())
+                    self.assertEqual(evidence['custody_status'], 'interrupted-before-custody')
+                    self.assertIn('interrupted', evidence['limitation'])
+
     def test_target_exit_before_activation_ack_is_explicit_nonfatal_custody_evidence(self):
         with tempfile.TemporaryDirectory(prefix='asb-symbol-startup-race-') as directory:
             root = Path(directory)

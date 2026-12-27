@@ -4869,7 +4869,7 @@ mod tests {
             crate::evidence::Capture::create(&root.join("peer.stderr")).unwrap(),
         ];
         let mut launch = crate::launch::ProcessLaunch::new("python3");
-        launch.arg("-I").arg("-S").arg("-u").arg("-c").arg("import signal,sys\nsignal.signal(signal.SIGUSR1,lambda *_:sys.exit(7))\nprint('ready',flush=True)\nsignal.pause()");
+        launch.arg("-I").arg("-S").arg("-u").arg("-c").arg("import os,signal,sys,time\nsignal.signal(signal.SIGUSR1,lambda *_:sys.exit(7))\nprint(f'ready {os.getpid()}',flush=True)\nwhile True: time.sleep(.01)");
         let (command, route) = producer_command(&mut launch).unwrap();
         let mut collector =
             Collector::spawn("cross-root-fixture", &FIXTURE, command, route, captures).unwrap();
@@ -4877,11 +4877,21 @@ mod tests {
         while !collector.captures[0]
             .startup_diagnostic(1024)
             .unwrap()
-            .contains("ready")
+            .contains('\n')
             && Instant::now() < ready
         {
             std::thread::sleep(Duration::from_millis(5));
         }
+        let output = collector.captures[0].startup_diagnostic(1024).unwrap();
+        let ready_line = output
+            .split_once('\n')
+            .expect("fixture did not publish a complete readiness line")
+            .0;
+        let pid = ready_line
+            .strip_prefix("ready ")
+            .expect("invalid fixture readiness line")
+            .parse::<u32>()
+            .unwrap();
         let observation = collector.producer.startup_observation().unwrap();
         let mut session = Session::start_with_collectors(&root.join("other"), &[], None).unwrap();
         session.set_attach_peer_observations(vec![(
@@ -4892,16 +4902,19 @@ mod tests {
         )]);
         assert!(session.startup_settlement_budget() >= Duration::from_secs(35));
         assert!(session.check_startup_collector_health().is_ok());
-        let pid = collector.producer.id().unwrap();
-        std::process::Command::new("kill")
-            .arg("-USR1")
-            .arg(pid.to_string())
-            .status()
-            .unwrap();
+        assert!(
+            std::process::Command::new("kill")
+                .arg("-USR1")
+                .arg(pid.to_string())
+                .status()
+                .unwrap()
+                .success()
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         while observation.stop_preceded_exit().is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(observation.stop_preceded_exit(), Some(false));
         collector.producer.request_stop();
         let error = session
             .check_interrupted_startup_collector_health()
