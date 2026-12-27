@@ -45,7 +45,7 @@ struct ns_common___asb { unsigned int ns_type; } __attribute__((preserve_access_
 #define ASB_AF_INET6 10
 
 struct task_lifetime {
-    __u32 tgid;
+    __u32 tgid, pad;
     __u64 start_ticks;
 };
 /* Versioned separately from hook records; identities use full kernel generations. */
@@ -129,7 +129,7 @@ struct integrity {
     __u64 unmatched_entries;
     __u64 lifecycle_gaps;
     __u64 reader_truncations;
-    __u64 lifecycle_causes;
+    __u64 lifecycle_causes[9];
 };
 
 /* Optional userspace-invoked marker. It shares the event ring but does not
@@ -137,19 +137,21 @@ struct integrity {
 struct boundary_control { __u64 sequence; };
 struct boundary_marker { __u64 kind; __u64 sequence; };
 
-#define LIFECYCLE_IDENTITY_MISMATCH (1ULL << 0)
-#define LIFECYCLE_FORK_MISSING_START (1ULL << 1)
-#define LIFECYCLE_FORK_MAP_UPDATE (1ULL << 2)
-#define LIFECYCLE_FORK_PARENT_MISMATCH (1ULL << 5)
-#define LIFECYCLE_AMBIGUOUS_EXEC (1ULL << 6)
-#define LIFECYCLE_GENERATION_MISMATCH (1ULL << 7)
-#define LIFECYCLE_OWNER_RACE (1ULL << 8)
+#define LIFECYCLE_IDENTITY_MISMATCH 0
+#define LIFECYCLE_FORK_MISSING_START 1
+#define LIFECYCLE_FORK_MAP_UPDATE 2
+#define LIFECYCLE_FORK_PARENT_MISMATCH 5
+#define LIFECYCLE_AMBIGUOUS_EXEC 6
+#define LIFECYCLE_GENERATION_MISMATCH 7
+#define LIFECYCLE_OWNER_RACE 8
 
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 20); } events SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct task_lifetime); } root_task SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct time_base); } time_base SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u64); } live_attach SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, struct mmap_minimum); } mmap_minimum SEC(".maps");
+/* Selected from the running kernel's BTF by the userspace loader. */
+struct { __uint(type, BPF_MAP_TYPE_ARRAY); __uint(max_entries, 1); __type(key, __u32); __type(value, __u32); } capability_layout SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 8192); __type(key, __u32); __type(value, struct task_lifetime); } admitted_tasks SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 32768); __type(key, struct depth_key); __type(value, __u8); } depths SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 65536); __type(key, struct pending_key); __type(value, struct pending); } inflight SEC(".maps");
@@ -174,12 +176,12 @@ static __always_inline struct integrity *receipt(void)
     return bpf_map_lookup_elem(&integrity, &index);
 }
 
-static __always_inline void lifecycle_failure(__u64 cause)
+static __always_inline void lifecycle_failure(__u32 cause)
 {
     struct integrity *stats = receipt();
     if (stats) {
         __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
-        __sync_fetch_and_or(&stats->lifecycle_causes, cause);
+        if (cause < 9) __sync_fetch_and_add(&stats->lifecycle_causes[cause], 1);
     }
 }
 
@@ -560,7 +562,7 @@ static __always_inline void release_task(struct task_struct *task)
         stats = receipt();
         if (stats) {
             __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
-            __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_IDENTITY_MISMATCH);
+            __sync_fetch_and_add(&stats->lifecycle_causes[LIFECYCLE_IDENTITY_MISMATCH], 1);
         }
         return;
     }
@@ -617,12 +619,13 @@ int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct
             struct integrity *stats = receipt();
             if (stats) {
                 __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
-                __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_FORK_PARENT_MISMATCH);
+                __sync_fetch_and_add(&stats->lifecycle_causes[LIFECYCLE_FORK_PARENT_MISMATCH], 1);
             }
             return 0;
         }
         struct task_lifetime child_identity = {
             .tgid = BPF_CORE_READ(child, tgid),
+            .pad = 0,
             .start_ticks = task_start_ticks(child),
         };
         __u64 parent_generation = BPF_CORE_READ(parent, start_boottime);
@@ -633,7 +636,7 @@ int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct
             struct integrity *stats = receipt();
             if (stats) {
                 __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
-                __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_FORK_MISSING_START);
+                __sync_fetch_and_add(&stats->lifecycle_causes[LIFECYCLE_FORK_MISSING_START], 1);
             }
         } else {
             struct lifecycle_event *record = 0;
@@ -668,7 +671,7 @@ int BPF_PROG(landlock_admit_fork, struct task_struct *parent, struct task_struct
                 struct integrity *stats = receipt();
                 if (stats) {
                     __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
-                    __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_FORK_MAP_UPDATE);
+                    __sync_fetch_and_add(&stats->lifecycle_causes[LIFECYCLE_FORK_MAP_UPDATE], 1);
                 }
                 if (record) bpf_ringbuf_discard(record, 0);
                 return 0;
@@ -693,7 +696,7 @@ ambiguous:;
             struct integrity *stats = receipt();
             if (stats) {
                 __sync_fetch_and_add(&stats->lifecycle_gaps, 1);
-                __sync_fetch_and_or(&stats->lifecycle_causes, LIFECYCLE_AMBIGUOUS_EXEC);
+                __sync_fetch_and_add(&stats->lifecycle_causes[LIFECYCLE_AMBIGUOUS_EXEC], 1);
             }
         }
         return 0;
@@ -732,9 +735,33 @@ int BPF_PROG(landlock_hook_capable_exit, const struct cred *cred,
     return exit_hook(28, result);
 }
 
-static __always_inline __u64 capability_set(const kernel_cap_t *set)
+static __always_inline int capability_set(const kernel_cap_t *set, __u64 *result)
 {
-    return set ? BPF_CORE_READ(set, val) : 0;
+    __u32 zero = 0;
+    __u32 *layout = bpf_map_lookup_elem(&capability_layout, &zero);
+    __u32 low = 0, high = 0;
+
+    if (!set || !layout) return 0;
+    if (*layout == 1)
+        return bpf_probe_read_kernel(result, sizeof(*result), set) == 0;
+    if (*layout == 2 &&
+        bpf_probe_read_kernel(&low, sizeof(low), (const char *)set) == 0 &&
+        bpf_probe_read_kernel(&high, sizeof(high), (const char *)set + sizeof(low)) == 0) {
+        *result = (__u64)low | ((__u64)high << 32);
+        return 1;
+    }
+    return 0;
+}
+
+static __always_inline int enter_capset(__u16 hook, const struct cred *old,
+                                         const kernel_cap_t *inheritable)
+{
+    __u64 requested = 0, previous = 0, permitted = 0;
+    int known = old && capability_set(inheritable, &requested) &&
+                capability_set(&old->cap_inheritable, &previous) &&
+                capability_set(&old->cap_permitted, &permitted);
+    /* The helper drops unreadable records and marks the capture incomplete. */
+    return enter_hook(hook, OPERATION_CAPSET, requested, previous, permitted, known ? 0 : 1);
 }
 
 SEC("fentry/hook_capset")
@@ -742,9 +769,7 @@ int BPF_PROG(landlock_hook_capset_enter, struct cred *new, const struct cred *ol
              const kernel_cap_t *effective, const kernel_cap_t *inheritable,
              const kernel_cap_t *permitted)
 {
-    return enter_hook(29, OPERATION_CAPSET, capability_set(inheritable),
-                      old ? BPF_CORE_READ(old, cap_inheritable.val) : 0,
-                      old ? BPF_CORE_READ(old, cap_permitted.val) : 0, 0);
+    return enter_capset(29, old, inheritable);
 }
 SEC("fexit/hook_capset")
 int BPF_PROG(landlock_hook_capset_exit, struct cred *new, const struct cred *old,
@@ -788,9 +813,7 @@ int BPF_PROG(landlock_security_capset_enter, struct cred *new, const struct cred
              const kernel_cap_t *effective, const kernel_cap_t *inheritable,
              const kernel_cap_t *permitted)
 {
-    return enter_hook(35, OPERATION_CAPSET, capability_set(inheritable),
-                      old ? BPF_CORE_READ(old, cap_inheritable.val) : 0,
-                      old ? BPF_CORE_READ(old, cap_permitted.val) : 0, 0);
+    return enter_capset(35, old, inheritable);
 }
 SEC("fexit/security_capset")
 int BPF_PROG(landlock_security_capset_exit, struct cred *new, const struct cred *old,
