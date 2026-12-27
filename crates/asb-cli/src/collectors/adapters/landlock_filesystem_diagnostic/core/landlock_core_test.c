@@ -20,6 +20,7 @@ static long test_syscall(long, ...);
 static enum bpf_map_type test_map_type(const struct bpf_map *);
 static int test_map_reuse(struct bpf_map *, int);
 static struct bpf_program *test_find_program(const struct bpf_object *, const char *);
+static struct bpf_link *test_program_attach(const struct bpf_program *);
 static int test_program_fd(const struct bpf_program *);
 static int test_program_info(int, void *, __u32 *);
 #define ring_buffer__poll test_ring_buffer__poll
@@ -34,6 +35,7 @@ static int test_program_info(int, void *, __u32 *);
 #define bpf_map__type test_map_type
 #define bpf_map__reuse_fd test_map_reuse
 #define bpf_object__find_program_by_name test_find_program
+#define bpf_program__attach test_program_attach
 #define bpf_program__fd test_program_fd
 #define bpf_obj_get_info_by_fd test_program_info
 #include "landlock_core.c"
@@ -51,6 +53,7 @@ static int test_program_info(int, void *, __u32 *);
 #undef bpf_map__type
 #undef bpf_map__reuse_fd
 #undef bpf_object__find_program_by_name
+#undef bpf_program__attach
 #undef bpf_program__fd
 #undef bpf_obj_get_info_by_fd
 #include <assert.h>
@@ -61,8 +64,21 @@ static int test_program_info(int, void *, __u32 *);
 
 static uint64_t fake_program_misses;
 static bool fake_program_info_failure;
+static bool trace_attach;
+static int attach_attempts, attach_failure;
+static const char *attach_names[3];
 static struct bpf_program *test_find_program(const struct bpf_object *obj, const char *name) {
-  (void)obj; (void)name; return (struct bpf_program *)(uintptr_t)1;
+  (void)obj;
+  if (!trace_attach) return (struct bpf_program *)(uintptr_t)1;
+  assert(attach_attempts < 3);
+  attach_names[attach_attempts] = name;
+  return (struct bpf_program *)(uintptr_t)(attach_attempts + 1);
+}
+static struct bpf_link *test_program_attach(const struct bpf_program *program) {
+  assert(trace_attach && (uintptr_t)program == (uintptr_t)(attach_attempts + 1));
+  attach_attempts++;
+  if (attach_attempts == attach_failure) { errno = EIO; return NULL; }
+  return (struct bpf_link *)(uintptr_t)attach_attempts;
 }
 static int test_program_fd(const struct bpf_program *program) { (void)program; return 1; }
 static int test_program_info(int fd, void *output, __u32 *length) {
@@ -636,6 +652,25 @@ static void check_full_detach_order(void) {
   release_links(&instance);
   assert(released_count == 2 && released_links[0] == exec && released_links[1] == fork);
 }
+static void check_lifecycle_attach_order(void) {
+  const char *expected[] = { "landlock_release_exit", "landlock_admit_fork", "landlock_admit_exec" };
+  trace_attach = true;
+  for (int failure_at = 0; failure_at <= 3; failure_at++) {
+    struct instance instance = {};
+    attach_attempts = 0; attach_failure = failure_at; released_count = 0;
+    failure_link = NULL; trace_detach = false; fake_clock_enabled = false;
+    assert((attach_lifecycle(&instance) == 0) == (failure_at == 0));
+    int attempts = failure_at ? failure_at : 3;
+    assert(attach_attempts == attempts && instance.links_count == (size_t)(failure_at ? failure_at - 1 : 3));
+    for (int i = 0; i < attempts; i++) assert(!strcmp(attach_names[i], expected[i]));
+    assert(instance.exit_link == (instance.links_count ? (struct bpf_link *)(uintptr_t)1 : NULL));
+    release_links(&instance);
+    assert(released_count == (size_t)(failure_at ? failure_at - 1 : 3));
+    if (released_count) assert(released_links[released_count - 1] == (struct bpf_link *)(uintptr_t)1);
+    assert(!instance.links_count && !instance.exit_link && !instance.detach_errors);
+  }
+  trace_attach = false;
+}
 static void check_lifecycle_miss_receipt(void) {
   struct instance instance = { .object = (struct bpf_object *)&fake_map,
     .ring = (struct ring_buffer *)&fake_map };
@@ -769,6 +804,7 @@ static void check_collection(const int *values, size_t length, bool stop_at_end,
   stop_after_polls = false;
 }
 int main(void) {
+  check_lifecycle_attach_order();
   struct bpf_integrity cause_receipt = {};
   assert(lifecycle_cause_bits(&cause_receipt) == 0);
   for (unsigned i = 0; i < 9; i++) {

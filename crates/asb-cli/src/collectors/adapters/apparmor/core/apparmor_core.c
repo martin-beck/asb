@@ -396,6 +396,15 @@ static int attach_pre_exec_fallback(struct instance *in)
     in->links[in->count++] = link;
     return 0;
 }
+static int attach_lifecycle(struct instance *in, bool prepare_fallback)
+{
+    /* Exit must be observed before fork can admit a short-lived child. */
+    if (attach_trace(in, "apparmor_task_exit")) return -1;
+    in->exit_link = in->links[in->count - 1];
+    if (attach_trace(in, "apparmor_fork")) return -1;
+    return prepare_fallback ? attach_pre_exec_fallback(in)
+                            : attach_trace(in, "apparmor_prepare_exec");
+}
 static int attach_symbol(struct instance *in, const char *program, const char *symbol, uint64_t cookie, bool retprobe)
 {
     bool ordinary = ordinary_hook_probes && (!strcmp(program, "apparmor_enter") || !strcmp(program, "apparmor_exit"));
@@ -557,13 +566,9 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
         || map_update(in, "admitted_tasks", &root->tgid, root)) {
         mark(status, 1, 3); return -1;
     }
-    if (attach_trace(in, "apparmor_fork") ||
-        (prepare_fallback ? attach_pre_exec_fallback(in)
-                          : attach_trace(in, "apparmor_prepare_exec"))
-        || attach_trace(in, "apparmor_task_exit")) {
+    if (attach_lifecycle(in, prepare_fallback)) {
         mark(status, 1, 3); return -1;
     }
-    in->exit_link = in->links[in->count - 1];
     if (prepare_fallback) fprintf(stderr, "apparmor-core: lifecycle pre-exec probe: begin_new_exec (unreviewed kernel)\n");
     if (live_attach_mode && seed_live_tasks(in->obj, root->tgid, root->start_ticks)) { mark(status, 1, 3); return -1; }
     if (reviewed && (attach_symbol(in, "apparmor_audit_exit", "common_lsm_audit", 0, true)

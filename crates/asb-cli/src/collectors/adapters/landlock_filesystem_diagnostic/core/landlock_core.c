@@ -46,7 +46,7 @@
 
 #if !defined(ASB_BOUNDARY_TEST) && !defined(ASB_FALLBACK_SELECTION_TEST)
 static const char *const lifecycle_programs[] = {
-  "landlock_admit_fork", "landlock_admit_exec", "landlock_release_exit"
+  "landlock_release_exit", "landlock_admit_fork", "landlock_admit_exec"
 };
 #endif
 
@@ -586,6 +586,14 @@ static int attach_program(struct instance *instance, struct bpf_program *program
   instance->links_count++;
   return 0;
 }
+static int attach_lifecycle(struct instance *instance) {
+  /* Exit must be observed before fork can admit a short-lived child. */
+  for (size_t index = 0; index < sizeof(lifecycle_programs) / sizeof(lifecycle_programs[0]); index++) {
+    if (attach_program(instance, bpf_object__find_program_by_name(instance->object, lifecycle_programs[index]))) return -1;
+    if (index == 0) instance->exit_link = instance->links[instance->links_count - 1];
+  }
+  return 0;
+}
 static void mark_loaded_hooks(struct hook_state states[HOOK_COUNT], uint8_t status) {
   for (size_t index = 0; index < HOOK_COUNT; index++)
     if (states[index].status == HOOK_ATTACHED) states[index].status = status;
@@ -723,11 +731,8 @@ static int load(const char *path, const struct task_lifetime *root, const struct
     if (ring_bytes == RING_PREFERRED_BYTES) object_load_was_attempted = false;
   }
   if (seed(instance->object, root, base, minimum, cap_layout)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); mark_unattached_fallbacks(states); return -1; }
-  for (size_t index = 0; index < 3; index++) {
-    if (attach_program(instance, bpf_object__find_program_by_name(instance->object, lifecycle_programs[index]))) {
-      mark_loaded_hooks(states, HOOK_ATTACH_FAILED); mark_unattached_fallbacks(states); return -1;
-    }
-    if (index == 2) instance->exit_link = instance->links[instance->links_count - 1];
+  if (attach_lifecycle(instance)) {
+    mark_loaded_hooks(states, HOOK_ATTACH_FAILED); mark_unattached_fallbacks(states); return -1;
   }
   if (live_attach_mode && seed_live_tasks(instance->object, root->tgid, root->start_ticks)) { mark_loaded_hooks(states, HOOK_ATTACH_FAILED); mark_unattached_fallbacks(states); return -1; }
   if (owner_tracking) {
