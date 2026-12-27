@@ -1265,6 +1265,7 @@ fn has_security_collector_evidence(documents: &BTreeMap<String, Value>) -> bool 
         "landlock-analysis",
         "landlock-filesystem-diagnostic",
         "landlock-filesystem-diagnostic-analysis",
+        "supervisor-observation-report",
     ]
     .iter()
     .any(|name| documents.contains_key(*name))
@@ -3976,6 +3977,10 @@ fn render_turn_collector_summary(stage: &Path, rows: &[BenchmarkData]) -> String
                 row.collector_documents
                     .get("apparmor-complete-event-details"),
             ));
+            html.push_str(&render_session_temporal_summaries(&row.collector_documents));
+            html.push_str(&render_supervisor_observations(
+                row.collector_documents.get("supervisor-observation-report"),
+            ));
             html.push_str("</details>");
         }
     }
@@ -3994,7 +3999,7 @@ fn render_turn_collector_evidence(
     let mut html = if apparmor.is_some() || landlock.is_some() {
         render_context_comparison(apparmor, landlock)
     } else {
-        "<p>AppArmor and Landlock temporal accounting unavailable.</p>".into()
+        "<p>AppArmor and Landlock lifecycle-turn accounting unavailable. Separate recorded session-window and replay-supervisor observations, when available, are shown below.</p>".into()
     };
     html.push_str(&context_capture_losses("AppArmor", apparmor_losses));
     html.push_str(&context_capture_losses("Landlock", landlock_losses));
@@ -4530,7 +4535,7 @@ mod tests {
     #[test]
     fn turn_collector_evidence_keeps_missing_legacy_and_invalid_data_unavailable() {
         let missing = render_turn_collector_evidence(None, None, None, None, None, None);
-        assert!(missing.contains("temporal accounting unavailable"));
+        assert!(missing.contains("lifecycle-turn accounting unavailable"));
         assert!(missing.contains("unavailable or unverified"));
         assert!(missing.contains("capture loss counters: unavailable"));
         let malformed = json!({"events":1,"context_available":true,
@@ -4657,7 +4662,10 @@ mod tests {
                 "{name}"
             );
             if summary {
-                assert!(html.contains("temporal accounting unavailable"), "{name}");
+                assert!(
+                    html.contains("lifecycle-turn accounting unavailable"),
+                    "{name}"
+                );
             }
             write_landlock_report(&stage, &prepared).unwrap();
             assert_eq!(
@@ -4701,6 +4709,77 @@ mod tests {
         let html = fs::read_to_string(root.join("landlock-analysis-report.html")).unwrap();
         assert!(html.contains("Replay supervisor observations"));
         assert!(html.contains("Unavailable: not recorded"));
+        write_turn_report(&root, &prepared).unwrap();
+        let turn_html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+        assert!(turn_html.contains("Security collector observations by agent"));
+        assert!(turn_html.contains("Replay supervisor observations"));
+        assert!(turn_html.contains("Unavailable: not recorded"));
+        assert!(turn_html.contains("not causal attribution"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn turn_report_shows_session_observations_and_rejects_malformed_summaries() {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "security-turn-session-observations-",
+        )
+        .unwrap();
+        let manifest = root.join("sweep.toml");
+        fs::write(&manifest, "configs=['0.toml']\n").unwrap();
+        fs::write(
+            root.join("0.toml"),
+            "agent='pi'\nprovider='fixture'\nmodel='fixture'\nworkload='bug-fix'\n",
+        )
+        .unwrap();
+        let measurements = root.join("sweep-results/000-0/measurements");
+        fs::create_dir_all(&measurements).unwrap();
+        fs::write(
+            measurements.join("run.json"),
+            r#"{"status":"completed","elapsed_ms":10}"#,
+        )
+        .unwrap();
+        let loaded = source::load_at(manifest.to_str().unwrap(), None, None).unwrap();
+        let mut prepared =
+            PreparedReport::prepare(ValidatedReport::validate(loaded).unwrap()).unwrap();
+        let valid = json!({
+            "schema_version":1,"collector":"apparmor","status":"temporal-observation",
+            "observed":5,"by_session_turn":[{"session":1,"turn":2,"events":2}],
+            "outside_observed_windows":1,"boundary":1,"overlapping_windows":1,
+            "invalid_clock_or_interval":0,"untrusted":"<script>private</script>"
+        });
+        let docs = &mut prepared.data.rows[0].collector_documents;
+        docs.insert("apparmor-session-temporal".into(), valid.clone());
+        docs.insert(
+            "landlock-supervisor-session-temporal".into(),
+            json!({"status":"unavailable","reason":"supervisor stream admission or handoff unavailable"}),
+        );
+        write_turn_report(&root, &prepared).unwrap();
+        let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+        assert!(html.contains("AppArmor observed session timing (recorded, unverified)"));
+        assert!(html.contains("<td>1</td><td>2</td><td>2</td>"));
+        assert!(html.contains("Landlock supervisor observed session timing unavailable"));
+        assert!(html.contains("supervisor stream admission or handoff unavailable"));
+        assert!(html.contains("do not establish causal ownership"));
+        assert!(html.contains("lifecycle-turn accounting unavailable"));
+        assert!(!html.contains("<script>private</script>"));
+        assert!(!html.contains("private"));
+
+        let docs = &mut prepared.data.rows[0].collector_documents;
+        let mut malformed = valid;
+        malformed["observed"] = 6.into();
+        docs.insert("apparmor-session-temporal".into(), malformed);
+        docs.insert(
+            "landlock-supervisor-session-temporal".into(),
+            json!({"status":"unavailable","reason":"<script>private</script>"}),
+        );
+        write_turn_report(&root, &prepared).unwrap();
+        let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+        assert!(html.contains("invalid recorded summary"));
+        assert!(html.contains("Reason: reason unavailable"));
+        assert!(!html.contains("<td>1</td><td>2</td><td>2</td>"));
+        assert!(!html.contains("<script>private</script>"));
+        assert!(!html.contains("private"));
         fs::remove_dir_all(root).unwrap();
     }
 
