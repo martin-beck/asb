@@ -98,6 +98,13 @@ impl ReservedStream {
             _permit: permit,
         }
     }
+
+    /// The peer may retain its descriptor even after handing this one off.
+    pub(crate) fn retain_unconfirmed(self) {
+        let Self { file, _permit } = self;
+        drop(file);
+        retain_unconfirmed(_permit);
+    }
 }
 
 impl Drop for StreamPermit {

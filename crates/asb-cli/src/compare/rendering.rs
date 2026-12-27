@@ -2308,6 +2308,17 @@ fn render_session_temporal_summaries(documents: &BTreeMap<String, Value>) -> Str
             html.push_str(&format!(
                 "<p>{label} observed session timing unavailable.</p>"
             ));
+            if let Some(reason) = document.get("reason").and_then(Value::as_str) {
+                let reason = match reason {
+                    "supervisor stream admission or handoff unavailable" => reason,
+                    "supervisor collector unavailable" => reason,
+                    "supervisor stream or common session clock unavailable" => reason,
+                    "turn publication failed" => reason,
+                    "summary size limit exceeded" => reason,
+                    _ => "reason unavailable",
+                };
+                html.push_str(&format!("<p>Reason: {reason}.</p>"));
+            }
             continue;
         }
         let Some(summary) = session_temporal_summary(document, collector) else {
@@ -4069,6 +4080,20 @@ mod tests {
         assert!(!html.contains("private"));
         assert!(html.contains("do not establish causal ownership"));
         assert!(render_session_temporal_summaries(&BTreeMap::new()).is_empty());
+        let unavailable = BTreeMap::from([(
+            "apparmor-supervisor-session-temporal".to_owned(),
+            json!({"status":"unavailable",
+                "reason":"supervisor stream admission or handoff unavailable"}),
+        )]);
+        let html = render_session_temporal_summaries(&unavailable);
+        assert!(html.contains("supervisor stream admission or handoff unavailable"));
+        let untrusted = BTreeMap::from([(
+            "apparmor-supervisor-session-temporal".to_owned(),
+            json!({"status":"unavailable","reason":"<script>private</script>"}),
+        )]);
+        let html = render_session_temporal_summaries(&untrusted);
+        assert!(html.contains("reason unavailable"));
+        assert!(!html.contains("private"));
         let mut malformed = valid.clone();
         malformed["observed"] = 6.into();
         assert!(session_temporal_summary(&malformed, "apparmor").is_none());

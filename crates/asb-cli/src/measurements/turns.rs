@@ -2251,18 +2251,22 @@ pub(crate) fn publish(
     #[cfg(target_os = "linux")]
     let supervisor_target = session.supervisor_stream_target.take();
     #[cfg(target_os = "linux")]
-    if let Some(stream) = supervisor_stream.filter(|_| {
-        super::supervisor_stream::has_valid_turn_evidence(
+    if let Some(stream) = supervisor_stream {
+        let valid_turns = super::supervisor_stream::has_valid_turn_evidence(
             raw_boundaries.as_ref(),
             reported,
             &semantic_operations,
-        )
-    }) {
+        );
         let execution = session.execution_window_document();
         let target = supervisor_target;
-        let result = target
-            .zip(raw_boundaries.as_ref().zip(sessions.as_ref()))
-            .ok_or_else(|| "session timeline unavailable".to_owned())
+        let result = valid_turns
+            .then_some(())
+            .ok_or_else(|| "turn evidence unavailable".to_owned())
+            .and_then(|_| {
+                target
+                    .zip(raw_boundaries.as_ref().zip(sessions.as_ref()))
+                    .ok_or_else(|| "session timeline unavailable".to_owned())
+            })
             .and_then(|(target, (boundaries, sessions))| {
                 super::supervisor_stream::summarize_bounded(
                     stream,
@@ -2274,10 +2278,9 @@ pub(crate) fn publish(
                 )
             });
         session.supervisor_temporal_observations = Some(result.unwrap_or_else(|_| {
-            std::array::from_fn(|index| serde_json::json!({
-                "schema_version":1,"collector":(["apparmor", "landlock"][index]),
-                "status":"unavailable", "reason":"supervisor stream or common session clock unavailable"
-            }))
+            super::unavailable_supervisor_temporal_observations(
+                "supervisor stream or common session clock unavailable",
+            )
         }));
     }
     // Keep the last committed result readable until a replacement run record
@@ -4458,6 +4461,28 @@ mod tests {
         );
         assert!(dir.join("agent-turns.json").is_file());
         assert!(dir.join("operation-events.json").is_file());
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_stream_without_valid_turns_is_explicitly_unavailable() {
+        let dir = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-supervisor-missing-turns-",
+        )
+        .unwrap();
+        let mut session = super::super::Session::start_with_collectors(&dir, &[], None).unwrap();
+        let stream = super::super::marker_descriptor::sealed_snapshot(b"stream", 1024).unwrap();
+        session.supervisor_stream = Some(super::super::supervisor_stream::ReservedStream::new(
+            stream,
+            super::super::supervisor_stream::StreamPermit::acquire_for_test(),
+        ));
+        publish(&mut session, None, &[]).unwrap();
+        for observation in session.supervisor_temporal_observations.as_ref().unwrap() {
+            assert_eq!(observation["status"], "unavailable");
+        }
         drop(session);
         std::fs::remove_dir_all(dir).unwrap();
     }

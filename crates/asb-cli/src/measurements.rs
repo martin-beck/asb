@@ -96,6 +96,41 @@ pub(crate) fn valid_supervisor_hook_counts(value: &serde_json::Value) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn unavailable_supervisor_temporal_observations(reason: &'static str) -> [serde_json::Value; 2] {
+    std::array::from_fn(|index| {
+        serde_json::json!({
+            "schema_version":1,"collector":(["apparmor", "landlock"][index]),
+            "status":"unavailable", "reason":reason
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_supervisor_status_fits(record: &mut serde_json::Value) {
+    if record.get("supervisor_temporal_observations").is_none()
+        || crate::evidence::json_bytes(record).is_ok_and(|bytes| bytes.len() <= 1024 * 1024)
+    {
+        return;
+    }
+    let unavailable = unavailable_supervisor_temporal_observations("summary size limit exceeded");
+    record["supervisor_temporal_observations"] = serde_json::json!({
+        "apparmor": unavailable[0], "landlock": unavailable[1]
+    });
+    if crate::evidence::json_bytes(record).map_or(true, |bytes| bytes.len() > 1024 * 1024) {
+        record["supervisor_temporal_observations"] = serde_json::json!({
+            "apparmor": {"status":"unavailable"},
+            "landlock": {"status":"unavailable"}
+        });
+    }
+    if crate::evidence::json_bytes(record).map_or(true, |bytes| bytes.len() > 1024 * 1024) {
+        record
+            .as_object_mut()
+            .unwrap()
+            .remove("supervisor_temporal_observations");
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn attach_supervisor_temporal_observations(
     record: &mut serde_json::Value,
     observations: Option<&[serde_json::Value; 2]>,
@@ -106,12 +141,7 @@ fn attach_supervisor_temporal_observations(
     record["supervisor_temporal_observations"] = serde_json::json!({
         "apparmor": observations[0], "landlock": observations[1]
     });
-    if crate::evidence::json_bytes(record).map_or(true, |bytes| bytes.len() > 1024 * 1024) {
-        record
-            .as_object_mut()
-            .unwrap()
-            .remove("supervisor_temporal_observations");
-    }
+    ensure_supervisor_status_fits(record);
 }
 
 pub(crate) type SupervisorObservations = (
@@ -1129,7 +1159,7 @@ pub struct Session {
     #[cfg(target_os = "linux")]
     pub(crate) supervisor_stream_target: Option<ProcessIdentity>,
     #[cfg(target_os = "linux")]
-    supervisor_temporal_observations: Option<[serde_json::Value; 2]>,
+    pub(crate) supervisor_temporal_observations: Option<[serde_json::Value; 2]>,
     #[cfg(target_os = "linux")]
     boundary_handshake_incomplete: bool,
     #[cfg(target_os = "linux")]
@@ -2122,8 +2152,10 @@ impl Session {
         observe(self.write_component_measurements());
         let turns_result = turns::publish(&mut self, measurement.steps, measurement.tool_calls);
         #[cfg(target_os = "linux")]
-        if turns_result.is_err() {
-            self.supervisor_temporal_observations = None;
+        if turns_result.is_err() && self.supervisor_temporal_observations.is_some() {
+            self.supervisor_temporal_observations = Some(
+                unavailable_supervisor_temporal_observations("turn publication failed"),
+            );
         }
         observe(turns_result);
         observe(write_json(
@@ -2377,8 +2409,10 @@ impl Session {
         observe(self.write_component_measurements());
         let turns_result = turns::publish(&mut self, measurement.steps, measurement.tool_calls);
         #[cfg(target_os = "linux")]
-        if turns_result.is_err() {
-            self.supervisor_temporal_observations = None;
+        if turns_result.is_err() && self.supervisor_temporal_observations.is_some() {
+            self.supervisor_temporal_observations = Some(
+                unavailable_supervisor_temporal_observations("turn publication failed"),
+            );
         }
         observe(turns_result);
         observe(write_json(
@@ -2537,6 +2571,8 @@ impl Session {
         {
             object.remove("supervisor_observation");
         }
+        #[cfg(target_os = "linux")]
+        ensure_supervisor_status_fits(&mut record);
         if crate::evidence::json_bytes(&record).is_ok_and(|bytes| bytes.len() > 1024 * 1024)
             && let Some(object) = record.as_object_mut()
         {
@@ -3318,6 +3354,17 @@ mod tests {
             small["supervisor_temporal_observations"]["apparmor"],
             summaries[0]
         );
+        let mut bounded = serde_json::json!({});
+        let oversized = [
+            serde_json::json!({"payload":"x".repeat(1024 * 1024)}),
+            serde_json::json!({"status":"unavailable"}),
+        ];
+        attach_supervisor_temporal_observations(&mut bounded, Some(&oversized));
+        for collector in ["apparmor", "landlock"] {
+            let observation = &bounded["supervisor_temporal_observations"][collector];
+            assert_eq!(observation["status"], "unavailable");
+            assert_eq!(observation["reason"], "summary size limit exceeded");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -3344,7 +3391,38 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn failed_turn_publication_does_not_commit_supervisor_observations() {
+    fn missing_supervisor_handoff_remains_unavailable_in_committed_run() {
+        let dir = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "asb-supervisor-missing-handoff-",
+        )
+        .unwrap();
+        let mut session = Session::start_with_collectors(&dir, &[], None).unwrap();
+        session.supervisor_temporal_observations =
+            Some(unavailable_supervisor_temporal_observations(
+                "supervisor stream admission or handoff unavailable",
+            ));
+        session
+            .finish(publication_tests::fixture_measurement())
+            .unwrap();
+        let run: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("run.json")).unwrap()).unwrap();
+        for collector in ["apparmor", "landlock"] {
+            assert_eq!(
+                run["supervisor_temporal_observations"][collector]["status"],
+                "unavailable"
+            );
+            assert_eq!(
+                run["supervisor_temporal_observations"][collector]["reason"],
+                "supervisor stream admission or handoff unavailable"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_turn_publication_marks_supervisor_observations_unavailable() {
         use crate::evidence::{FaultPoint, tests::Scope};
         let root = crate::fixture_namespace::allocate(
             &std::env::temp_dir(),
@@ -3370,7 +3448,11 @@ mod tests {
         drop(fault);
         let run: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("run.json")).unwrap()).unwrap();
-        assert!(run.get("supervisor_temporal_observations").is_none());
+        for collector in ["apparmor", "landlock"] {
+            let observation = &run["supervisor_temporal_observations"][collector];
+            assert_eq!(observation["status"], "unavailable");
+            assert_eq!(observation["reason"], "turn publication failed");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

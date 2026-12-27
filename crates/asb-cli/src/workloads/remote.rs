@@ -377,6 +377,9 @@ impl SupervisorCollector {
                     if let Some(permit) = permit.take() {
                         crate::measurements::supervisor_stream::retain_unconfirmed(permit);
                     }
+                    if let Some(stream) = stream.take() {
+                        stream.retain_unconfirmed();
+                    }
                     self.retain_owner();
                     return "unavailable-cleanup-unconfirmed";
                 }
@@ -387,6 +390,9 @@ impl SupervisorCollector {
                     // deadline. Do not reissue its budget in this process.
                     if let Some(permit) = permit.take() {
                         crate::measurements::supervisor_stream::retain_unconfirmed(permit);
+                    }
+                    if let Some(stream) = stream.take() {
+                        stream.retain_unconfirmed();
                     }
                     self.retain_owner();
                     return "unavailable-settlement-timeout";
@@ -2057,6 +2063,23 @@ impl Session {
     }
 
     #[cfg(target_os = "linux")]
+    fn transfer_supervisor_stream(&mut self, session: &mut crate::measurements::Session) {
+        session.supervisor_stream = self.supervisor_stream.take();
+        session.supervisor_stream_target = self.supervisor_stream_target.take();
+        if session.supervisor_stream.is_none()
+            && let Some(status) = self.supervisor_diagnostic
+        {
+            let reason = if status == "settled-unqualified" {
+                "supervisor stream admission or handoff unavailable"
+            } else {
+                "supervisor collector unavailable"
+            };
+            session.supervisor_temporal_observations =
+                Some(crate::measurements::unavailable_supervisor_temporal_observations(reason));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn settle_supervisor_collector(&mut self, deadline: Instant) {
         if let Some(mut collector) = self.supervisor_collector.take() {
             let status = collector.settle(deadline);
@@ -2847,8 +2870,7 @@ impl Session {
         }
         #[cfg(target_os = "linux")]
         if let Some(session) = context.measurements.as_deref_mut() {
-            session.supervisor_stream = self.supervisor_stream.take();
-            session.supervisor_stream_target = self.supervisor_stream_target.take();
+            self.transfer_supervisor_stream(session);
         }
         if result.is_err() && self.preparation_active {
             self.preparation_active = false;
@@ -3586,6 +3608,120 @@ mod tests {
         (&sender).read_exact(&mut admission).unwrap();
         assert_eq!(admission, [b'S']);
         drop(sender);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_supervisor_retains_permit_after_stream_handoff_stalls() {
+        use std::os::fd::AsFd;
+        if std::env::var_os("ASB_TEST_HANDED_OFF_SUPERVISOR_CHILD").is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "workloads::remote::tests::managed_supervisor_retains_permit_after_stream_handoff_stalls",
+                ])
+                .env("ASB_TEST_HANDED_OFF_SUPERVISOR_CHILD", "1")
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success(), "supervisor fixture failed: {status}");
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("supervisor fixture did not exit");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let mut stalled =
+            supervisor_fixture("import sys,time; sys.stdin.buffer.read(); time.sleep(60)");
+        let (receiver, sender) = std::os::unix::net::UnixStream::pair().unwrap();
+        let target = stalled.target;
+        let receipt = serde_json::json!({"schema_version":1,"scope":"live-attach-unqualified",
+            "target":{"pid":target.pid,"start_time_ticks":target.start_time_ticks},
+            "collectors":{"apparmor":{"status":"unavailable"},"landlock":{"status":"unavailable"}}});
+        let receipt = crate::measurements::marker_descriptor::sealed_snapshot(
+            &serde_json::to_vec(&receipt).unwrap(),
+            8192,
+        )
+        .unwrap();
+        crate::measurements::marker_descriptor::send_snapshot_until(
+            sender.as_fd(),
+            receipt.as_fd(),
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+            8192,
+        )
+        .unwrap();
+        let stream =
+            crate::measurements::marker_descriptor::sealed_snapshot(b"stream", 8192).unwrap();
+        crate::measurements::marker_descriptor::send_snapshot_until(
+            sender.as_fd(),
+            stream.as_fd(),
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+            8192,
+        )
+        .unwrap();
+        stalled.marker_input = Some(receiver);
+        assert_eq!(
+            stalled.settle(std::time::Instant::now() + std::time::Duration::from_millis(200)),
+            "unavailable-settlement-timeout"
+        );
+        assert!(
+            stalled.marker_input.is_none(),
+            "stream descriptor was not received"
+        );
+        assert!(crate::measurements::supervisor_stream::StreamPermit::try_acquire().is_none());
+        assert!(
+            stream.metadata().is_ok(),
+            "peer still retains its descriptor"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn missing_supervisor_stream_is_published_as_unavailable() {
+        for (status, reason) in [
+            (None, None),
+            (
+                Some("settled-unqualified"),
+                Some("supervisor stream admission or handoff unavailable"),
+            ),
+            (
+                Some("unavailable-settlement-timeout"),
+                Some("supervisor collector unavailable"),
+            ),
+        ] {
+            let dir = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "asb-missing-supervisor-stream-",
+            )
+            .unwrap();
+            let mut measurements =
+                crate::measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+            let mut workload = session(&[], false);
+            workload.supervisor_diagnostic = status;
+            workload.transfer_supervisor_stream(&mut measurements);
+            match reason {
+                None => assert!(measurements.supervisor_temporal_observations.is_none()),
+                Some(reason) => {
+                    let observations = measurements
+                        .supervisor_temporal_observations
+                        .as_ref()
+                        .unwrap();
+                    for observation in observations {
+                        assert_eq!(observation["status"], "unavailable");
+                        assert_eq!(observation["reason"], reason);
+                    }
+                }
+            }
+            drop(workload);
+            drop(measurements);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[cfg(target_os = "linux")]
