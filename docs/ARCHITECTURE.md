@@ -1,5 +1,12 @@
 # Architecture
 
+The callback-window projection validates Pi and OpenCode adapter evidence before
+forming bounded, session-specific tool callback intervals. It is not wired into
+collector reports. Partial, missing, overlapping, or clock-mismatched evidence
+remains ambiguous or unavailable; a callback interval is neither a kernel
+execution boundary nor proof of causal ownership. A future consumer must bind
+attempt and process scope independently and must not infer missing intervals.
+
 AppArmor and Landlock may additionally publish bounded `*-session-temporal.json`
 summaries over their captured hook streams and validated adapter session turns.
 They count a turn only when one observed session window strictly contains the

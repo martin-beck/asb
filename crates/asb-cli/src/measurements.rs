@@ -101,6 +101,7 @@ pub(crate) use producer::{
     inject_admission_cleanup_failure, inject_before_principal_pause, inject_early_capture_failure,
     inject_principal_exit_pause, inject_worker_spawn_failure, pause_test_principal_exit,
 };
+pub(crate) mod callback_windows;
 #[allow(dead_code)] // Experimental join; controller-owned provenance is not yet available.
 pub(crate) mod replay_identity_join;
 mod snapshot;
