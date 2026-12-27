@@ -1,5 +1,13 @@
 # Development
 
+For a native ARM64 SWE-bench recording, an existing local source build can be
+selected explicitly with `ASB_SWEBENCH_RETAINED_SOURCE_RECEIPT` set to the
+absolute path of its `source-image.json`. ASB verifies the pinned task source,
+adapted Dockerfile hashes, image ID, architecture and original ownership
+labels; it preserves the build receipt and does not delete the retained image.
+This is a user-selected local build receipt, not authenticated build
+attestation. Replay continues to use its cassette-bound material selection.
+
 The private `__asb-supervisor-collect` service is a controller-owned building
 block, not a user-facing command. An opt-in snapshot replay may request it
 before the replay supervisor starts its handlers. It

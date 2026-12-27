@@ -7,6 +7,7 @@ import os
 import platform
 from pathlib import Path, PurePosixPath
 import re
+import stat
 import subprocess
 import tarfile
 
@@ -233,6 +234,68 @@ def arm64_dockerfile(original):
     if re.search(r"(?i)\b(?:amd64|x86_64|linux-64)\b", text):
         raise CatalogError("official task definition retains unsupported x86 dependencies")
     return text.encode("utf-8")
+
+
+def retained_arm_source(client, receipt_path, row, dataset, archive=None, yaml_loader=None):
+    """Resolve an explicitly selected retained source build, not a prepared baseline."""
+    path = Path(receipt_path)
+    if not path.is_absolute():
+        raise CatalogError("retained source receipt must be an absolute path")
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError("receipt is not a regular file")
+            data = source.read(16385)
+        if len(data) > 16384:
+            raise ValueError("receipt too large")
+        receipt = json.loads(data)
+    except (OSError, ValueError, UnicodeError) as error:
+        raise CatalogError("retained source receipt is unreadable or malformed") from error
+    if not isinstance(receipt, dict):
+        raise CatalogError("retained source receipt must be an object")
+    files = read_sources(archive or Path(__file__).parent / SOURCE_ARCHIVE,
+                         {row["instance_id"]})[row["instance_id"]]
+    original = validate_task(row, files, dataset, yaml_loader)
+    adapted = arm64_dockerfile(original)
+    lock_digest = None
+    lock_name = {ARM_LEGACY_TASK: ARM_LEGACY_LOCK, ARM_MODERN_TASK: ARM_MODERN_LOCK}.get(row["instance_id"])
+    if lock_name:
+        try:
+            lock = (Path(__file__).parent / lock_name).read_bytes()
+        except OSError as error:
+            raise CatalogError("ARM64 source dependency lock is missing") from error
+        adapted, lock_digest = locked_arm_dockerfile(row["instance_id"], adapted, lock)
+    expected = {
+        "status": "built", "source": "https://github.com/SWE-bench/swe-bench-tasks",
+        "revision": SOURCE_REVISION, "archive_sha256": SOURCE_SHA256,
+        "dockerfile_sha256": hashlib.sha256(original).hexdigest(),
+        "build_dockerfile_sha256": hashlib.sha256(adapted).hexdigest(),
+        "architecture": "arm64", "task_id": row["instance_id"],
+        "adaptation": "native-arm64-scikit-transitive-lock-v1" if lock_digest else "native-arm64-version-pinned-v1",
+        "adaptation_lock_sha256": lock_digest,
+    }
+    if any(receipt.get(key) != value for key, value in expected.items()):
+        raise CatalogError("retained source receipt does not match the pinned task and ARM64 build")
+    image_id, tag = receipt.get("image_id"), receipt.get("tag")
+    if (not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id)
+            or not isinstance(tag, str) or not re.fullmatch(r"asb-swebench:asb-[0-9a-f]{32}", tag)):
+        raise CatalogError("retained source receipt has invalid image or attempt identity")
+    import docker.errors
+    try:
+        image = client.images.get(image_id)
+    except docker.errors.DockerException as error:
+        raise CatalogError("retained source image is not available in the selected Docker daemon") from error
+    labels = image.attrs.get("Config", {}).get("Labels", {}) or {}
+    owner = {key: labels.get(key) for key in ("asb.owner", "asb.attempt", "asb.recovery")}
+    if (getattr(image, "id", None) != image_id or image.attrs.get("Os") != "linux"
+            or image.attrs.get("Architecture") != "arm64" or owner["asb.owner"] != "asb"
+            or owner["asb.attempt"] != tag.removeprefix("asb-swebench:")
+            or not isinstance(owner["asb.recovery"], str)
+            or not re.fullmatch(r"[0-9a-f]{32}", owner["asb.recovery"])):
+        raise CatalogError("retained source image identity, architecture or ownership does not match its receipt")
+    return image, dict(expected, image_id=image_id, tag=tag, source_owner_labels=owner,
+                       selection="retained-local-source-receipt")
 
 
 def build_image(client, row, dataset, artifacts, attempt, cancelled=None,
