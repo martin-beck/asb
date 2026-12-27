@@ -70,6 +70,12 @@ ASB checks the combined four-stream budget before optional attachment and
 reserves each stream. Exhaustion retains partial capture and makes the
 observer unavailable; it does not silently drop events. Replay disk estimates
 include this budget per attempt when the snapshot and marker opt-ins are set.
+Supervisor stdout keeps its initial readiness prefix directly readable and
+stores the remaining private stream as gzip. Its quota still applies to the
+original decoded bytes, and the same disk reservation is made before capture;
+compression does not increase admitted event volume or lower disk estimates.
+The decoder requires a complete single gzip stream and rejects trailing data.
+Stderr and ordinary agent-tree captures are not compressed by this path.
 The separate disk handoff is capped at 2 GiB and reserves half its remaining
 payload for the second collector. A raw capture can still have an unavailable
 temporal summary if its section exceeds that limit or processing times out.
@@ -174,6 +180,13 @@ and paged records; reports reconcile links against turn events and, where
 available, the independently retained collector capture. Historical records
 without source fields retain unknown provenance. AppArmor turn operations use
 only its bounded retained audit sample, not the full hook-detail stream.
+The comparison report's per-turn audit-attempt counts instead use all retained
+audit records in the checksum-checked, raw-reconciled detail pages when the
+clock witnesses and turn partition are valid. They are accumulated while the
+pages are rendered, without another capture scan. The separate sampled-event
+and candidate-rule columns remain limited to the bounded audit sample. These
+counts describe captured records in raw completed turn windows, not causal
+ownership or complete capture; unavailable clock or page evidence is not zero.
 Its optional spawn-turn hint uses an observed full root generation matched to
 the measured root PID and start ticks, but is not independently verified and
 cannot exclude same-tick PID reuse. Root worker-thread launches and ambiguous

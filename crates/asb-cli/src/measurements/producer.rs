@@ -305,6 +305,26 @@ pub(crate) struct Policy {
     pub graceful: Option<Duration>,
 }
 
+#[cfg(target_os = "linux")]
+thread_local! {
+    static SUPERVISOR_COMPRESSION: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Scope compression to one producer admission, without changing ordinary
+/// collector policies or any concurrent admission on another thread.
+#[cfg(target_os = "linux")]
+pub(crate) fn with_supervisor_compression<T>(prefix: Option<u64>, action: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SUPERVISOR_COMPRESSION.with(|value| value.set(self.0));
+        }
+    }
+    let previous = SUPERVISOR_COMPRESSION.with(|value| value.replace(prefix));
+    let _restore = Restore(previous);
+    action()
+}
+
 pub(crate) fn command(
     launch: &mut crate::launch::ProcessLaunch,
 ) -> Result<(Command, crate::launch::CommandRoute), String> {
@@ -681,6 +701,7 @@ impl Producer {
             let worker_exit_pause = Arc::clone(&test_exit_pause);
             let measured_principal = request_channel || retry_busy_exec;
             let natural_descendants = retry_busy_exec;
+            let supervisor_compressed = SUPERVISOR_COMPRESSION.with(std::cell::Cell::get);
             let id = gate.id();
             let pending_gate = Arc::new(std::sync::Mutex::new(Some(gate)));
             let worker_gate = Arc::clone(&pending_gate);
@@ -705,6 +726,7 @@ impl Producer {
                         .expect("collector gate is assigned once"),
                     files,
                     policy,
+                    supervisor_compressed,
                     &request,
                     dependency,
                     (
@@ -1557,6 +1579,7 @@ fn capture(
     mut gate: crate::process_gate::ManagedGate,
     mut files: [File; 2],
     policy: Policy,
+    supervisor_compressed: Option<u64>,
     stop: &AtomicBool,
     dependency: Option<Arc<dyn Send + Sync>>,
     principal: (bool, bool, &AtomicU32),
@@ -1580,6 +1603,7 @@ fn capture(
     let mut interruption_in_progress = false;
     let mut stop_preceded_terminal_observation = None;
     let mut cancelled_before_principal = false;
+    let mut compressed = None;
     #[cfg(test)]
     let mut injected = false;
     #[cfg(test)]
@@ -1758,14 +1782,27 @@ fn capture(
                 (0, &mut *out as &mut dyn Read),
                 (1, &mut *err as &mut dyn Read),
             ] {
-                drained[index] = pump(
-                    pipe,
-                    &mut files[index],
-                    &mut lengths[index],
-                    &mut pipe_eof[index],
-                    policy.stream_bytes,
-                    grace,
-                )?;
+                drained[index] = if let (0, Some(prefix_bytes)) = (index, supervisor_compressed) {
+                    pump_compressed(
+                        pipe,
+                        &mut files[index],
+                        &mut compressed,
+                        &mut lengths[index],
+                        &mut pipe_eof[index],
+                        policy.stream_bytes,
+                        grace,
+                        prefix_bytes,
+                    )?
+                } else {
+                    pump(
+                        pipe,
+                        &mut files[index],
+                        &mut lengths[index],
+                        &mut pipe_eof[index],
+                        policy.stream_bytes,
+                        grace,
+                    )?
+                };
             }
             #[cfg(test)]
             if !injected && lengths.iter().any(|length| *length > 0)
@@ -1797,6 +1834,11 @@ fn capture(
             if drain.is_some() && exit.is_some() && drained.iter().all(|drained| *drained) {
                 if natural_descendants && gate.guardian_failed() {
                     return Err("collector descendant observation failed; raw capture retained".into());
+                }
+                if supervisor_compressed.is_some() {
+                    let encoder = compressed.as_mut().ok_or("supervisor capture ended before its readiness prefix")?;
+                    encoder.try_finish().map_err(|error| format!("cannot finish compressed supervisor capture: {error}"))?;
+                    drop(compressed.take());
                 }
                 for file in &mut files {
                     file.flush()
@@ -1838,6 +1880,9 @@ fn capture(
                 reason: error.clone(),
                 cancelled_before_principal,
             });
+            // The gzip encoder owns a duplicate capture writer. Drop it before
+            // releasing either capture reservation or reporting quiescence.
+            drop(compressed.take());
             principal_state.store(1, Ordering::Release);
             // Do not hand only the child to the generic reaper: capture files
             // and producer dependencies have the same proof-aware lifetime.
@@ -2034,6 +2079,99 @@ fn guardian_cancellation_due(stopped: bool, principal_exit_observed: Option<Inst
 }
 
 #[cfg(target_os = "linux")]
+type CompressedCapture = flate2::write::GzEncoder<LimitedCapture>;
+
+#[cfg(target_os = "linux")]
+struct LimitedCapture {
+    file: File,
+    stored: u64,
+    limit: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Write for LimitedCapture {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.limit.saturating_sub(self.stored) {
+            return Err(io::Error::other(
+                "compressed supervisor capture exceeds its reserved storage",
+            ));
+        }
+        let written = self.file.write(bytes)?;
+        self.stored += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)] // Mirrors the bounded producer pump with a format prefix.
+fn pump_compressed(
+    reader: &mut dyn Read,
+    file: &mut File,
+    encoder: &mut Option<CompressedCapture>,
+    length: &mut u64,
+    eof: &mut bool,
+    limit: u64,
+    deadline: Option<Instant>,
+    prefix_bytes: u64,
+) -> Result<bool, String> {
+    use super::supervisor_stream::write_capture_magic;
+    for _ in 0..16 {
+        if *eof || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            break;
+        }
+        let mut buffer = [0; 4096];
+        match reader.read(&mut buffer) {
+            Ok(0) => {
+                *eof = true;
+                return Ok(true);
+            }
+            Ok(count) => {
+                let previous = *length;
+                *length = length
+                    .checked_add(count as u64)
+                    .ok_or("supervisor capture byte count overflow")?;
+                if *length > limit {
+                    return Err(format!(
+                        "collector capture exceeded its {limit}-byte quota; raw capture retained; increase the collector quota or reduce event volume and retry"
+                    ));
+                }
+                let plain = prefix_bytes.saturating_sub(previous).min(count as u64) as usize;
+                file.write_all(&buffer[..plain])
+                    .map_err(|error| error.to_string())?;
+                if *length >= prefix_bytes && encoder.is_none() {
+                    write_capture_magic(file).map_err(|error| error.to_string())?;
+                    *encoder = Some(flate2::write::GzEncoder::new(
+                        LimitedCapture {
+                            file: file.try_clone().map_err(|error| error.to_string())?,
+                            stored: prefix_bytes + 8,
+                            limit,
+                        },
+                        flate2::Compression::fast(),
+                    ));
+                }
+                if plain < count {
+                    encoder
+                        .as_mut()
+                        .ok_or("supervisor compressor unavailable")?
+                        .write_all(&buffer[plain..count])
+                        .map_err(|error| {
+                            format!("cannot write compressed supervisor capture: {error}")
+                        })?;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(true),
+            Err(error) => return Err(format!("cannot read collector capture: {error}")),
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
 fn pump(
     reader: &mut dyn Read,
     writer: &mut dyn Write,
@@ -2081,6 +2219,226 @@ pub(super) mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn compressed_supervisor_capture_round_trips_and_preserves_startup() {
+        let fixture = Fixture::new();
+        let path = fixture.path.join("compressed");
+        let mut file = File::create(&path).unwrap();
+        let input = vec![b'x'; 200_000];
+        let mut reader = &input[..];
+        let mut encoder = None;
+        let mut length = 0;
+        let mut eof = false;
+        while !eof {
+            pump_compressed(
+                &mut reader,
+                &mut file,
+                &mut encoder,
+                &mut length,
+                &mut eof,
+                250_000,
+                None,
+                4096,
+            )
+            .unwrap();
+        }
+        assert_eq!(&std::fs::read(&path).unwrap()[..4096], &input[..4096]);
+        encoder.as_mut().unwrap().try_finish().unwrap();
+        drop(encoder);
+        let stored = std::fs::read(&path).unwrap();
+        assert!(stored.len() < input.len());
+        let mut decoded = Vec::new();
+        crate::measurements::supervisor_stream::capture_reader(&stored[..], 4096)
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, input);
+        assert!(
+            crate::measurements::supervisor_stream::capture_reader(&stored[..4096], 4096).is_err()
+        );
+        let mut corrupted = stored.clone();
+        *corrupted.last_mut().unwrap() ^= 1;
+        assert!(
+            crate::measurements::supervisor_stream::capture_reader(&corrupted[..], 4096)
+                .unwrap()
+                .read_to_end(&mut Vec::new())
+                .is_err()
+        );
+        let mut trailing = stored;
+        trailing.extend_from_slice(b"bad");
+        assert!(
+            crate::measurements::supervisor_stream::capture_reader(&trailing[..], 4096)
+                .unwrap()
+                .read_to_end(&mut Vec::new())
+                .is_err()
+        );
+        let empty_member =
+            crate::measurements::supervisor_stream::compressed_fixture(&input[..4096], 4096);
+        trailing.truncate(trailing.len() - 3);
+        trailing.extend_from_slice(&empty_member[4104..]);
+        assert!(
+            crate::measurements::supervisor_stream::capture_reader(&trailing[..], 4096)
+                .unwrap()
+                .read_to_end(&mut Vec::new())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn compressed_supervisor_capture_preserves_raw_and_storage_quotas() {
+        let fixture = Fixture::new();
+        let mut file = File::create(fixture.path.join("quota")).unwrap();
+        let input = vec![b'x'; 8192];
+        let mut reader = &input[..];
+        let mut encoder = None;
+        let mut length = 0;
+        let mut eof = false;
+        let error = loop {
+            match pump_compressed(
+                &mut reader,
+                &mut file,
+                &mut encoder,
+                &mut length,
+                &mut eof,
+                5000,
+                None,
+                4096,
+            ) {
+                Ok(_) if !eof => continue,
+                Err(error) => break error,
+                _ => panic!("expected raw quota failure"),
+            }
+        };
+        assert!(error.contains("5000-byte quota"));
+        let mut bounded = LimitedCapture {
+            file: File::create(fixture.path.join("stored")).unwrap(),
+            stored: 0,
+            limit: 3,
+        };
+        assert!(bounded.write_all(b"four").is_err());
+    }
+
+    #[test]
+    fn compressed_supervisor_capture_real_producer_keeps_stderr_and_settles() {
+        let fixture = Fixture::new();
+        let mut producer = with_supervisor_compression(Some(4096), || {
+            fixture.spawn(
+                "import sys,time\nsys.stdout.write('r'*4096+'x'*100000)\nsys.stdout.flush()\nsys.stderr.write('diagnostic\\n')\nsys.stderr.flush()\ntime.sleep(30)",
+                None,
+                false,
+            )
+        });
+        until(|| std::fs::metadata(fixture.path.join("stdout")).is_ok_and(|m| m.len() >= 4096));
+        assert_eq!(
+            &std::fs::read(fixture.path.join("stdout")).unwrap()[..4096],
+            &[b'r'; 4096]
+        );
+        until(|| {
+            std::fs::read(fixture.path.join("stderr")).is_ok_and(|bytes| bytes == b"diagnostic\n")
+        });
+        let completion = producer.stop();
+        assert!(completion.capture_complete, "{:?}", completion.error);
+        let stored = std::fs::read(fixture.path.join("stdout")).unwrap();
+        let mut decoded = Vec::new();
+        crate::measurements::supervisor_stream::capture_reader(&stored[..], 4096)
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, [vec![b'r'; 4096], vec![b'x'; 100000]].concat());
+    }
+
+    #[test]
+    fn compressed_supervisor_capture_landlock_short_stream_settles() {
+        let fixture = Fixture::new();
+        let mut producer = with_supervisor_compression(Some(1376), || {
+            fixture.spawn(
+                "import sys,time\nsys.stdout.write('r'*1376+'short-final')\nsys.stdout.flush()\ntime.sleep(30)",
+                None,
+                false,
+            )
+        });
+        until(|| std::fs::metadata(fixture.path.join("stdout")).is_ok_and(|m| m.len() >= 1376));
+        assert_eq!(
+            &std::fs::read(fixture.path.join("stdout")).unwrap()[..1376],
+            &[b'r'; 1376]
+        );
+        let completion = producer.stop();
+        assert!(completion.capture_complete, "{:?}", completion.error);
+        let stored = std::fs::read(fixture.path.join("stdout")).unwrap();
+        let mut decoded = Vec::new();
+        crate::measurements::supervisor_stream::capture_reader(&stored[..], 1376)
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(
+            decoded,
+            [vec![b'r'; 1376], b"short-final".to_vec()].concat()
+        );
+        assert!(
+            crate::measurements::supervisor_stream::capture_reader(
+                &stored[..stored.len() - 1],
+                1376
+            )
+            .unwrap()
+            .read_to_end(&mut Vec::new())
+            .is_err()
+        );
+        let mut corrupt = stored;
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(
+            crate::measurements::supervisor_stream::capture_reader(&corrupt[..], 1376)
+                .unwrap()
+                .read_to_end(&mut Vec::new())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn compressed_supervisor_capture_apparmor_short_stream_settles() {
+        let fixture = Fixture::new();
+        let mut producer = with_supervisor_compression(Some(3336), || {
+            fixture.spawn(
+                "import sys,time\nsys.stdout.write('r'*3336+'short-final')\nsys.stdout.flush()\ntime.sleep(30)",
+                None,
+                false,
+            )
+        });
+        until(|| std::fs::metadata(fixture.path.join("stdout")).is_ok_and(|m| m.len() >= 3336));
+        assert_eq!(
+            &std::fs::read(fixture.path.join("stdout")).unwrap()[..3336],
+            &[b'r'; 3336]
+        );
+        let completion = producer.stop();
+        assert!(completion.capture_complete, "{:?}", completion.error);
+        let stored = std::fs::read(fixture.path.join("stdout")).unwrap();
+        let mut decoded = Vec::new();
+        crate::measurements::supervisor_stream::capture_reader(&stored[..], 3336)
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(
+            decoded,
+            [vec![b'r'; 3336], b"short-final".to_vec()].concat()
+        );
+        assert!(
+            crate::measurements::supervisor_stream::capture_reader(
+                &stored[..stored.len() - 1],
+                3336
+            )
+            .unwrap()
+            .read_to_end(&mut Vec::new())
+            .is_err()
+        );
+        let mut corrupt = stored;
+        *corrupt.last_mut().unwrap() ^= 1;
+        assert!(
+            crate::measurements::supervisor_stream::capture_reader(&corrupt[..], 3336)
+                .unwrap()
+                .read_to_end(&mut Vec::new())
+                .is_err()
+        );
+    }
 
     #[test]
     fn quota_failure_identifies_the_actual_limit_and_retains_prefix() {
