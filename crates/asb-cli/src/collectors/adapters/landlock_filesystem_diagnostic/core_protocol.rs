@@ -2431,6 +2431,11 @@ mod tests {
             .unwrap();
         let output = job().unwrap();
         assert_eq!(output["observed"], 1);
+        assert_eq!(output["turn_observation_partition"]["observed"], 1);
+        assert_eq!(
+            output["turn_observation_partition"]["unknown"]["missing-task-generation"],
+            1
+        );
         assert_eq!(output["phase_task_accounting"]["observed"], 1);
         assert_eq!(
             output["phase_task_accounting"]["causal_ownership"],
@@ -2539,6 +2544,14 @@ mod tests {
         assert_eq!(generation["process_start_boottime_ns"], 100);
         assert_eq!(generation["role"], "unknown");
         assert_eq!(generation["by_session_turn"][0]["events"], 1);
+        assert_eq!(
+            output["turn_observation_partition"]["capture_loss"],
+            "no-reported-loss"
+        );
+        assert_eq!(
+            output["turn_observation_partition"]["by_session_turn"][0]["events"],
+            1
+        );
         drop(session);
         std::fs::remove_dir_all(root).unwrap();
     }
