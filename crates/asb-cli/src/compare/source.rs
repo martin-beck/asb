@@ -3819,12 +3819,19 @@ fn load_collectors_inner(
                 )));
             }
         }
+        let mut lifecycle_capture = open_landlock_capture(measurement_dir).map_err(Error::Input)?;
+        let verification_capture = lifecycle_capture
+            .as_ref()
+            .map(fs::File::try_clone)
+            .transpose()
+            .map_err(|error| Error::Input(error.to_string()))?;
         let verification =
-            crate::collectors::adapters::landlock::verify_report_details_and_qualification(
+            crate::collectors::adapters::landlock::implementation::verify_report_details_with_capture(
                 measurement_dir,
                 &analysis,
                 documents.get("turn-measurements"),
                 &documents,
+                verification_capture,
             )
             .map_err(|error| Error::Input(format!("Landlock report validation failed: {error}")))?;
         let status = verification.status;
@@ -3839,11 +3846,10 @@ fn load_collectors_inner(
             landlock_lifecycle.as_ref(),
             verification.raw_capture_bound,
             |sample| {
+                lifecycle_capture.as_mut().is_some_and(|capture|
                 crate::collectors::adapters::landlock::implementation::lifecycle_capture_matches(
-                    measurement_dir,
-                    &analysis,
-                    sample,
-                )
+                    measurement_dir, capture, &analysis, sample,
+                ))
             },
         );
         if verification.raw_capture_bound {

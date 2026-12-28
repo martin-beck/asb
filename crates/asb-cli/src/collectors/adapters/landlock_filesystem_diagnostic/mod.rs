@@ -99,21 +99,33 @@ fn lifecycle_diagnostic(
 /// attempt identity, boot identity, namespace identity, or event completeness.
 pub(crate) fn lifecycle_capture_matches(
     directory: &Path,
+    raw: &mut std::fs::File,
     analysis: &serde_json::Value,
     sample: &serde_json::Value,
 ) -> bool {
+    lifecycle_capture_matches_with_hook(directory, raw, analysis, sample, || {})
+}
+
+fn lifecycle_capture_matches_with_hook(
+    directory: &Path,
+    raw: &mut std::fs::File,
+    analysis: &serde_json::Value,
+    sample: &serde_json::Value,
+    between_reads: impl FnOnce(),
+) -> bool {
     use std::io::{BufReader, Seek};
     let check = || -> Result<bool, String> {
-        let Some(mut raw) = crate::compare::open_landlock_capture(directory)? else {
+        if !capture_path_matches(directory, raw) {
             return Ok(false);
-        };
+        }
         let before = raw.metadata().map_err(|error| error.to_string())?;
+        raw.rewind().map_err(|error| error.to_string())?;
         let mut observations = measurements::turn_attribution::LifecycleEvidence::default();
         let attach = sample["capture_receipt"]["target"]["attach"]
             .as_bool()
             .ok_or("lifecycle capture mode unavailable")?;
         let summary = core_protocol::visit_lifecycle_with_losses(
-            BufReader::new(&mut raw),
+            BufReader::new(&mut *raw),
             attach,
             |_| Ok(()),
             |event| {
@@ -135,15 +147,42 @@ pub(crate) fn lifecycle_capture_matches(
         if *sample != expected {
             return Ok(false);
         }
+        between_reads();
         raw.rewind().map_err(|error| error.to_string())?;
         let replayed =
-            core_protocol::visit_with_losses(BufReader::new(&mut raw), attach, |_| Ok(()))?;
+            core_protocol::visit_with_losses(BufReader::new(&mut *raw), attach, |_| Ok(()))?;
         let after = raw.metadata().map_err(|error| error.to_string())?;
         Ok(summary == replayed
             && before.len() == after.len()
-            && before.modified().ok() == after.modified().ok())
+            && before.modified().ok() == after.modified().ok()
+            && capture_path_matches(directory, raw))
     };
     check().unwrap_or(false)
+}
+
+fn capture_path_matches(directory: &Path, raw: &std::fs::File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(opened) = raw.metadata() else {
+            return false;
+        };
+        let Ok(Some(current)) = crate::compare::open_landlock_capture(directory) else {
+            return false;
+        };
+        let Ok(current) = current.metadata() else {
+            return false;
+        };
+        opened.dev() == current.dev()
+            && opened.ino() == current.ino()
+            && opened.len() == current.len()
+            && opened.modified().ok() == current.modified().ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (directory, raw);
+        false
+    }
 }
 
 pub(crate) fn supervisor_hook_totals(
@@ -337,7 +376,7 @@ fn boundary_fixture_rejects_reused_process_ids() {
 }
 
 pub(crate) use report::normalize_legacy_setter_display;
-pub(crate) use report::verify_report_details_and_qualification;
+pub(crate) use report::verify_report_details_with_capture;
 
 /// Decode a failed capture as a diagnostic only, never as qualified observations.
 pub(crate) fn failed_capture_diagnostic(

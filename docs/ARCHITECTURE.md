@@ -18,6 +18,10 @@ sample with the retained stream and reports only a consistency status. This
 does not identify the capture owner, boot, namespace or attempt, authenticate
 the receipt, prove completeness, or permit attribution and joins. Missing or
 inconsistent receipts remain unavailable; AppArmor is unchanged.
+Report verification and this check use one opened capture, with pathname
+identity checks and matching bounded reads. These checks detect replacement or
+mutation during the observed reads, but do not make a mutable file immutable
+or authenticate it against a concurrent writer.
 
 Agent-tree AppArmor and Landlock session summaries group captured hook intervals
 by the observed PID and process-start boottime generation, with per-session-turn,
