@@ -79,6 +79,7 @@ pub(super) static ADAPTER: StaticAdapter = StaticAdapter::new(
 )
 .with_estimated_disk_mib(1024)
 .with_observation_key()
+.with_forwarded_invocation_environment_vars(&["ASB_OPENCODE_TOOL_HOOK_DIAGNOSTIC"])
 .with_replay_semantic_operations(replay_semantic_operations)
 .with_tape_wire_extension(TAPE_WIRE_EXTENSION)
 .with_tool_replay(prepare_tool_replay)
@@ -822,6 +823,9 @@ fn verify_native_snapshot(
 fn collect(context: &CollectionContext<'_>) -> AgentArtifacts {
     let mut artifacts = AgentArtifacts::default();
     if let Some(document) = context.frozen.document("opencode-turns.json") {
+        artifacts.tool_hook_diagnostic = document
+            .get("tool_hook_diagnostic")
+            .and_then(validate_tool_hook_diagnostic);
         artifacts.semantic_markers = semantic_markers(document);
         artifacts.delegated_callbacks =
             document
@@ -886,6 +890,93 @@ fn collect(context: &CollectionContext<'_>) -> AgentArtifacts {
         }
     }
     artifacts
+}
+
+fn validate_tool_hook_diagnostic(value: &serde_json::Value) -> Option<serde_json::Value> {
+    let fields = [
+        "schema_version",
+        "source",
+        "clock",
+        "clock_domain",
+        "timestamp_origin",
+        "causal_ownership",
+        "process_generation",
+        "completeness",
+        "observed",
+        "dropped",
+        "invalid",
+        "ambiguous",
+        "active",
+        "records",
+        "write_failed",
+    ];
+    let object = value.as_object()?;
+    if object.len() != fields.len()
+        || fields.iter().any(|field| !object.contains_key(*field))
+        || value["schema_version"] != 1
+        || value["source"] != "opencode-tool-hook-callback-v1"
+        || value["clock"] != "CLOCK_MONOTONIC"
+        || value["timestamp_origin"] != "adapter-callback-observed"
+        || value["causal_ownership"] != "unknown"
+        || value["process_generation"] != "unknown"
+        || value["completeness"] != "unknown"
+        || !value["write_failed"].is_boolean()
+    {
+        return None;
+    }
+    let domain = value["clock_domain"].as_str()?;
+    if domain.len() != 64 || !domain.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    for field in ["observed", "dropped", "invalid", "ambiguous", "active"] {
+        if value[field]
+            .as_u64()
+            .is_none_or(|number| number > 9_007_199_254_740_991)
+        {
+            return None;
+        }
+    }
+    let records = value["records"].as_array()?;
+    if records.len() > 1024 || value["active"].as_u64()? > 1024 {
+        return None;
+    }
+    let mut active = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for record in records {
+        let fields = record.as_object()?;
+        if fields.len() != 3
+            || !fields.contains_key("timestamp_ns")
+            || !matches!(record["kind"].as_str(), Some("before" | "after"))
+            || record["operation"]
+                .as_u64()
+                .is_none_or(|number| !(1..=1024).contains(&number))
+            || !(record["timestamp_ns"].is_null()
+                || record["timestamp_ns"]
+                    .as_u64()
+                    .is_some_and(|number| number > 0 && number <= 9_007_199_254_740_991))
+        {
+            return None;
+        }
+        let operation = record["operation"].as_u64()?;
+        match record["kind"].as_str()? {
+            "before" if seen.insert(operation) => {
+                active.insert(operation);
+            }
+            "after" if active.remove(&operation) => (),
+            _ => return None,
+        }
+    }
+    if active.len() as u64 != value["active"].as_u64()? {
+        return None;
+    }
+    let accounted = (records.len() as u64)
+        .checked_add(value["dropped"].as_u64()?)?
+        .checked_add(value["invalid"].as_u64()?)?
+        .checked_add(value["ambiguous"].as_u64()?)?;
+    if accounted != value["observed"].as_u64()? {
+        return None;
+    }
+    Some(value.clone())
 }
 
 fn semantic_markers(
@@ -998,6 +1089,59 @@ fn config(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tool_hook_diagnostic_rejects_untrusted_or_unbounded_documents() {
+        use crate::agents::AgentAdapter;
+        let valid = serde_json::json!({"schema_version":1,"source":"opencode-tool-hook-callback-v1",
+            "clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "timestamp_origin":"adapter-callback-observed","causal_ownership":"unknown",
+            "process_generation":"unknown","completeness":"unknown","observed":2,
+            "dropped":0,"invalid":0,"ambiguous":0,"active":0,"write_failed":false,"records":[
+                {"kind":"before","operation":1,"timestamp_ns":1},
+                {"kind":"after","operation":1,"timestamp_ns":2}]});
+        assert_eq!(
+            super::validate_tool_hook_diagnostic(&valid),
+            Some(valid.clone())
+        );
+        let mut bad = valid.clone();
+        bad["secret"] = "private".into();
+        assert!(super::validate_tool_hook_diagnostic(&bad).is_none());
+        let mut bad = valid.clone();
+        bad["records"][0]["arguments"] = "private".into();
+        assert!(super::validate_tool_hook_diagnostic(&bad).is_none());
+        let mut bad = valid.clone();
+        let record = bad["records"][0].as_object_mut().unwrap();
+        record.remove("timestamp_ns");
+        record.insert("private".into(), "secret".into());
+        assert!(super::validate_tool_hook_diagnostic(&bad).is_none());
+        let mut bad = valid.clone();
+        bad["causal_ownership"] = "verified".into();
+        assert!(super::validate_tool_hook_diagnostic(&bad).is_none());
+        let mut bad = valid.clone();
+        bad["records"] = serde_json::json!(vec![valid["records"][0].clone(); 1025]);
+        assert!(super::validate_tool_hook_diagnostic(&bad).is_none());
+        let mut bad = valid.clone();
+        bad["records"][0]["operation"] = 0.into();
+        assert!(super::validate_tool_hook_diagnostic(&bad).is_none());
+        let mut bad = valid.clone();
+        bad["observed"] = 0.into();
+        assert!(super::validate_tool_hook_diagnostic(&bad).is_none());
+        let mut bad = valid.clone();
+        bad["write_failed"] = "no".into();
+        assert!(super::validate_tool_hook_diagnostic(&bad).is_none());
+        let mut bad = valid.clone();
+        bad["active"] = 1.into();
+        assert!(super::validate_tool_hook_diagnostic(&bad).is_none());
+        let mut bad = valid.clone();
+        bad["records"][1]["kind"] = "before".into();
+        assert!(super::validate_tool_hook_diagnostic(&bad).is_none());
+        assert!(
+            super::ADAPTER
+                .forwarded_invocation_environment_vars()
+                .contains(&"ASB_OPENCODE_TOOL_HOOK_DIAGNOSTIC")
+        );
+    }
+
     #[test]
     fn marker_handoff_accepts_only_valid_opencode_evidence() {
         let mut document = serde_json::json!({"semantic_markers":{

@@ -521,6 +521,8 @@ pub(crate) struct AgentArtifacts {
     pub semantic_marker_timing: Option<crate::measurements::turns::SemanticMarkerTiming>,
     /// Optional child-session callback observations, without causal ownership.
     pub delegated_callbacks: Option<crate::measurements::turns::DelegatedCallbacks>,
+    /// Adapter-specific, bounded diagnostic; never used for attribution.
+    pub tool_hook_diagnostic: Option<serde_json::Value>,
     pub final_response: Option<String>,
     pub token_usage: Option<crate::measurements::TokenUsage>,
     /// Agent-reported completed model/tool calls, when the adapter exposes a

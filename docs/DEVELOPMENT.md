@@ -1,5 +1,15 @@
 # Development
 
+When an OpenCode tool-hook diagnostic is retained, report downloads are copied
+from checked open descriptors into the report generation before rendering.
+Each copy is limited to 64 MiB and the report to 512 MiB; larger downloads are
+omitted with a report notice while original measurements remain in place. This
+bounded snapshot prevents source-path replacement from redirecting the report;
+it does not protect a published report directory from later modification by its
+owner. Reports without that diagnostic retain their existing download behavior.
+Run the focused `private_report_` and
+`mixed_private_and_ordinary_rows_keep_their_own_flamegraph_previews` tests.
+
 Run the focused `supervisor_direct_child_requires_matching_lifecycle_and_loss_free_capture`,
 `versioned_exit_records_are_bounded_and_generation_qualified`, and
 `lifecycle_round_trips_and_rejects_malformed_or_lossy_streams` tests for the
@@ -406,6 +416,31 @@ leave launch matches unavailable. Run `node
 crates/asb-cli/tests/pi_executor_entry_diagnostic.mjs`; set `ASB_TEST_PI_ROOT`
 to the installed `@mariozechner` package directory to also exercise the pinned
 Pi source and concurrent actual subprocess launches.
+
+For OpenCode, `ASB_OPENCODE_TOOL_HOOK_DIAGNOSTIC=1` enables bounded,
+best-effort observations of the plugin's tool-before and tool-after callbacks
+in the existing private `opencode-turns.json` summary. After validation, ASB
+retains it under a unique private `measurements/opencode-tool-hook-diagnostic-*/diagnostic.json` name; absent
+measurements, missing summaries or publication errors can leave it unavailable.
+Each filename is unique to its publication and older files must not be treated
+as evidence for a later attempt. Once the first turn summary exists, callbacks
+schedule a coalesced update on the next event-loop iteration; a recovered write failure is marked in the
+diagnostic, while a final unrecovered failure can leave the last snapshot stale.
+Abrupt process termination before the scheduled update can also leave it stale.
+Only own data properties are read for callback IDs; accessors and unsupported
+callback layouts are counted invalid rather than invoked. Proxy property traps
+are not qualified. The installed plugin declaration describes string fields,
+but these synthetic tests do not establish the runtime object's behavior.
+It works independently
+of run, record or replay mode; replay hooks can describe replayed operations,
+not execution of the originally recorded tool. It records local ordinals and
+callback timestamps, never raw IDs, arguments, output or keyed digests. A
+missing key, duplicate/missing ID, missing after callback or overflow remains
+explicitly incomplete. Hook availability depends on the installed OpenCode;
+neither a matching version nor callback observations establish binary source
+provenance, process generation, asynchronous ownership, full coverage or causal
+collector attribution. Run `node crates/asb-cli/tests/opencode_turns.mjs` for
+offline synthetic plugin tests; these do not qualify an installed binary.
 
 For snapshot native replay with Pi or OpenCode, an optional bounded private
 broker receipt can match a replay dispatch ordinal to one completed semantic

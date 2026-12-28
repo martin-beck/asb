@@ -435,6 +435,7 @@ mod tests {
                 replica: if missing { 2 } else { 1 },
             },
             artifact_sources: BTreeMap::new(),
+            preview_measurement_dir: None,
             planning: None,
             effective_budgets: None,
             legacy_evaluation_provenance: None,

@@ -6,6 +6,7 @@ pub(super) struct Publisher {
     destination: PathBuf,
     stage: PathBuf,
     files: Vec<String>,
+    artifacts: Vec<(PathBuf, PathBuf)>,
     committed: bool,
     _lock: OutputLock,
 }
@@ -107,12 +108,49 @@ impl Publisher {
             destination: destination.into(),
             stage,
             files,
+            artifacts: Vec::new(),
             committed: false,
             _lock: lock,
         })
     }
     pub(super) fn stage(&self) -> &Path {
         &self.stage
+    }
+    pub(super) fn add_files(&mut self, files: Vec<String>) -> Result<(), Error> {
+        for name in files {
+            let mut components = Path::new(&name).components();
+            if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+                || components.next().is_some()
+                || self.files.contains(&name)
+            {
+                return Err(Error::Input(
+                    "generated report artifact names must be unique single filenames".into(),
+                ));
+            }
+            self.files.push(name);
+        }
+        Ok(())
+    }
+    pub(super) fn create_artifact(&mut self, relative: &str) -> Result<fs::File, Error> {
+        let mut components = Path::new(relative).components();
+        let (
+            Some(std::path::Component::Normal(directory)),
+            Some(std::path::Component::Normal(name)),
+            None,
+        ) = (components.next(), components.next(), components.next())
+        else {
+            return Err(Error::Input("invalid report artifact name".into()));
+        };
+        let directory = self.stage.join(directory);
+        fs::create_dir(&directory).map_err(crate::io_error)?;
+        let path = directory.join(name);
+        self.artifacts.push((path.clone(), directory));
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(crate::io_error)?;
+        Ok(file)
     }
     pub(super) fn commit(self) -> Result<Published, Error> {
         self.commit_with(&NativeRename)
@@ -128,6 +166,11 @@ impl Publisher {
                         "report preparation was not published: cannot synchronize {name}: {error}"
                     ))
                 })?;
+        }
+        for (_, directory) in &self.artifacts {
+            fs::File::open(directory)
+                .and_then(|file| file.sync_all())
+                .map_err(crate::io_error)?;
         }
         fs::File::open(&self.stage)
             .and_then(|file| file.sync_all())
@@ -229,6 +272,10 @@ impl Drop for Publisher {
         }
         for name in &self.files {
             let _ = fs::remove_file(self.stage.join(name));
+        }
+        for (path, directory) in &self.artifacts {
+            let _ = fs::remove_file(path);
+            let _ = fs::remove_dir(directory);
         }
         let _ = fs::remove_dir(&self.stage);
     }
