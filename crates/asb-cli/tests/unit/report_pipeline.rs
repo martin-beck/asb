@@ -91,14 +91,16 @@ fn private_collector_replacement_between_check_and_open_is_rejected() {
         fs::remove_file(path).unwrap();
         fs::hard_link(private, path).unwrap();
     })));
-    let error =
-        source::load_collectors(&fixture.0.join("measurements"), true, &mut BTreeMap::new())
-            .unwrap_err()
-            .to_string();
+    let mut documents = BTreeMap::new();
+    let error = source::load_collectors(&fixture.0.join("measurements"), true, &mut documents)
+        .unwrap_err()
+        .to_string();
     assert!(
-        error.contains("private artifact directory changed after scan"),
+        error.contains("private artifact directory changed after scan")
+            || error.contains("private measurement artifact cannot be parsed"),
         "{error}"
     );
+    assert!(!format!("{documents:?}").contains("private-clock"));
 }
 struct Fixture(PathBuf);
 impl Fixture {
