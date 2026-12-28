@@ -2666,7 +2666,7 @@ mod tests {
         let tools = root.join("tools");
         std::fs::create_dir_all(tools.join("bin")).unwrap();
         let perf = tools.join("bin/perf");
-        std::fs::write(&perf, "#!/usr/bin/python3\nimport signal,sys,time\nsignal.signal(signal.SIGINT,lambda *_:sys.exit(0))\nwhile True: time.sleep(1)\n").unwrap();
+        std::fs::write(&perf, "#!/usr/bin/python3\nimport signal,sys,time\nif sys.argv[1:] == ['--version']:\n print('perf fixture')\n sys.exit(0)\nsignal.signal(signal.SIGINT,lambda *_:sys.exit(0))\nprint('ready',flush=True)\nwhile True: time.sleep(1)\n").unwrap();
         std::fs::set_permissions(&perf, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut target = std::process::Command::new("sleep")
             .arg("30")
@@ -2685,6 +2685,21 @@ mod tests {
         session.set_test_adapters(vec![&super::ADAPTER]);
         session.set_test_measurement_target(identity);
         session.stage_isolated_perf(target.id()).unwrap();
+        // The fake must install its SIGINT handler before the injected
+        // startup failure asks the staged peers to stop. Otherwise the stop
+        // may land during Python startup and spend perf's production grace
+        // period waiting for a fixture that cannot handle it yet.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        for name in ["perf.stdout", "perf-stat.stdout"] {
+            let path = session.dir.join(name);
+            while !std::fs::read(&path).is_ok_and(|bytes| bytes.starts_with(b"ready\n")) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{name} fixture did not become ready"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
         let state = session.state::<super::PerfState>();
         let handles = {
             let state = state.borrow();
