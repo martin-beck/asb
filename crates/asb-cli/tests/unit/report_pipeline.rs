@@ -8,6 +8,7 @@ type PathHook = Box<dyn FnOnce(&Path)>;
 thread_local! { static READ_HOOK: std::cell::RefCell<Option<ReadHook>>=const {std::cell::RefCell::new(None)}; }
 thread_local! { static BEFORE_COLLECTOR_OPEN: std::cell::RefCell<Option<PathHook>> = const {std::cell::RefCell::new(None)}; }
 thread_local! { static AFTER_PRIVATE_OPEN: std::cell::RefCell<Option<PathHook>> = const {std::cell::RefCell::new(None)}; }
+thread_local! { static AFTER_ARTIFACT_CHECK: std::cell::RefCell<Option<PathHook>> = const {std::cell::RefCell::new(None)}; }
 thread_local! {static FAIL_SYNC: std::cell::Cell<bool>=const {std::cell::Cell::new(false)};}
 pub(super) fn fail_post_commit_sync() -> bool {
     FAIL_SYNC.get()
@@ -26,6 +27,42 @@ pub(super) fn after_private_artifact_open(path: &Path) {
     if let Some(hook) = AFTER_PRIVATE_OPEN.take() {
         hook(path);
     }
+}
+pub(super) fn after_artifact_identity_check(path: &Path) {
+    if let Some(hook) = AFTER_ARTIFACT_CHECK.take() {
+        hook(path);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn artifact_link_does_not_reresolve_swapped_path_during_publication() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let private = fixture.write(
+        "measurements/opencode-tool-hook-diagnostic-owned/diagnostic.json",
+        "private-clock",
+    );
+    let public = fixture.write("outside/public.txt", "public");
+    let alias = fixture.0.join("measurements/public-alias.txt");
+    symlink(&public, &alias).unwrap();
+    let replacement = public.clone();
+    AFTER_ARTIFACT_CHECK.set(Some(Box::new(move |path| {
+        assert_eq!(path, replacement);
+        fs::remove_file(path).unwrap();
+        symlink(private, path).unwrap();
+    })));
+    let artifacts = super::artifact_inventory(&fixture.0, &fixture.0.join("measurements"));
+    assert!(
+        artifacts
+            .iter()
+            .all(|(link, _)| !link.contains("opencode-tool-hook-diagnostic"))
+    );
+    assert!(
+        artifacts
+            .iter()
+            .any(|(link, _)| link.ends_with("outside/public.txt"))
+    );
 }
 
 #[cfg(unix)]

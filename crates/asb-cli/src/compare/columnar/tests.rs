@@ -28,9 +28,18 @@ fn private_opencode_diagnostic_aliases_never_enter_report_or_columnar() {
     fs::write(&diagnostic, json!({"schema_version":1,"clock_domain":marker,"records":[{"timestamp_ns":7654321987654u64}]}).to_string()).unwrap();
     let legacy_source = root.join("legacy-diagnostic.json");
     fs::copy(&diagnostic, &legacy_source).unwrap();
-    for (legacy, hard) in [(false, false), (false, true), (true, false), (true, true)] {
-        let current = if legacy {
-            let path = measured.join("opencode-tool-hook-diagnostic.json");
+    for (private_name, hard) in [
+        (None, false),
+        (None, true),
+        (Some("opencode-tool-hook-diagnostic.json"), false),
+        (Some("opencode-tool-hook-diagnostic.json"), true),
+        (Some("apparmor-capture-admission.json"), false),
+        (Some("apparmor-capture-admission.json"), true),
+        (Some("landlock-capture-admission.json"), false),
+        (Some("landlock-capture-admission.json"), true),
+    ] {
+        let current = if let Some(name) = private_name {
+            let path = measured.join(name);
             fs::rename(&legacy_source, &path).unwrap();
             path
         } else {
@@ -72,7 +81,7 @@ fn private_opencode_diagnostic_aliases_never_enter_report_or_columnar() {
             );
         }
         fs::remove_file(alias).unwrap();
-        if legacy {
+        if private_name.is_some() {
             fs::rename(current, &legacy_source).unwrap();
         }
     }

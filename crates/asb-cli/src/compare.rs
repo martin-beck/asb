@@ -174,6 +174,7 @@ pub(super) struct BenchmarkData {
     status: Option<String>,
     artifacts: Vec<String>,
     artifact_sources: BTreeMap<String, PathBuf>,
+    preview_measurement_dir: Option<PathBuf>,
 }
 
 fn trial_label(benchmark: &BenchmarkData) -> &str {
@@ -731,7 +732,12 @@ fn private_artifact_identities(
             let private_directory = name.trim_start_matches('.');
             if !(private_directory.starts_with("native-replay-identity-pages-")
                 || private_directory.starts_with("opencode-tool-hook-diagnostic-")
-                || name == "opencode-tool-hook-diagnostic.json")
+                || matches!(
+                    name.as_ref(),
+                    "opencode-tool-hook-diagnostic.json"
+                        | "apparmor-capture-admission.json"
+                        | "landlock-capture-admission.json"
+                ))
             {
                 continue;
             }
@@ -899,6 +905,8 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
                     return None;
                 }
             }
+            #[cfg(test)]
+            pipeline_tests::after_artifact_identity_check(&physical);
             let relative = relative_artifact(sweep_parent, &physical)?;
             Some((
                 format!("../../{}", relative.to_string_lossy().replace('\\', "/")),
@@ -917,7 +925,11 @@ fn relative_artifact(base: &Path, path: &Path) -> Option<PathBuf> {
         base
     };
     let base = base.canonicalize().ok()?;
-    let path = path.canonicalize().ok()?;
+    // Do not resolve a checked artifact a second time while constructing the
+    // link. Published paths remain mutable; this is not a custody guarantee.
+    if !path.is_absolute() {
+        return None;
+    }
     let base: Vec<_> = base.components().collect();
     let path: Vec<_> = path.components().collect();
     let shared = base.iter().zip(&path).take_while(|(a, b)| a == b).count();
