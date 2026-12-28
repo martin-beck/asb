@@ -67,7 +67,7 @@ def _launch_rendezvous(channel, pid, challenge):
         end = raw.rfind(')');fields = raw[end+2:].split() if end >= 0 and len(raw) <= 8192 else []
         if len(fields) <= 19 or not fields[19].isdigit() or int(fields[19]) == 0:return None
         if poll.poll(0):return None
-        return int(fields[19])
+        return int(fields[19]), fds.pop()
     except (OSError, ValueError, KeyError, OverflowError):
         return None
     finally:
@@ -381,28 +381,57 @@ class SnapshotApplier:
         self.previous_inventory = (after_files, after_dirs)
 
     def _run_observed(self, command, sequence):
-        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         try:
-            parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-            challenge = os.urandom(16)
+            parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        except OSError:
+            subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        error_read = error_write = None
+        try:
+            try:
+                parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                challenge = os.urandom(16)
+                error_read, error_write = os.pipe2(os.O_CLOEXEC)
+            except OSError:
+                subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
             parent.settimeout(2)
             wrapper = [snapshot_python_command(), '-B', '-S', str(Path(__file__).with_name('asb_snapshot_launch.py')),
-                       str(child.fileno()), *command]
-            with subprocess.Popen(wrapper, pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
-                child.close()
+                       str(child.fileno()), str(error_write), *command]
+            try:
+                process = subprocess.Popen(wrapper, pass_fds=(child.fileno(), error_write), stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return
+            with process:
+                child.close();os.close(error_write);error_write = None
                 try:
-                    ticks = _launch_rendezvous(parent, process.pid, challenge)
-                    if ticks is not None:
-                        try:self.launch_marker(self.launch_context, sequence, process.pid, ticks)
-                        except Exception:pass
-                        try:parent.send(b'OK')
-                        except OSError:pass
+                    witness = _launch_rendezvous(parent, process.pid, challenge)
+                    if witness is not None:
+                        ticks, pidfd = witness
+                        try:
+                            try:self.launch_marker(self.launch_context, sequence, process.pid, ticks)
+                            except Exception:pass
+                            try:parent.send(b'OK')
+                            except OSError:pass
+                        finally:os.close(pidfd)
                 finally:
                     parent.close()
+                error = os.read(error_read, 32)
+                if error:
+                    process.wait()
+                    try:code = int(error)
+                    except ValueError:code = 0
+                    raise OSError(code, 'snapshot sync executable could not start')
                 status = process.wait()
                 if status:raise subprocess.CalledProcessError(status, command)
         finally:
+            if error_read is not None:os.close(error_read)
+            if error_write is not None:os.close(error_write)
             child.close();parent.close()
 
     def apply_final(self):

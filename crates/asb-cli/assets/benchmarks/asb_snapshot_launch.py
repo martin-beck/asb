@@ -11,6 +11,8 @@ import sys
 
 def main(argv):
     descriptor = int(argv[1])
+    error_descriptor = int(argv[2])
+    os.set_inheritable(error_descriptor, False)
     channel = socket.socket(fileno=descriptor)
     try:
         channel.settimeout(2)
@@ -32,8 +34,10 @@ def main(argv):
     finally:
         channel.close()
     try:
-        os.execvpe(argv[2], argv[2:], os.environ)
-    except OSError:
+        os.execvpe(argv[3], argv[3:], os.environ)
+    except OSError as error:
+        try:os.write(error_descriptor, str(error.errno or 0).encode('ascii'))
+        except OSError:pass
         os._exit(127)
 
 

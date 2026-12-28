@@ -2545,14 +2545,16 @@ class SnapshotServiceTest(unittest.TestCase):
     def test_snapshot_sync_preexec_rejects_wrong_child_and_closes_pidfd(self):
         parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
         parent.setsockopt(socket.SOL_SOCKET,socket.SO_PASSCRED,1)
+        error_read,error_write=os.pipe2(os.O_CLOEXEC)
         process=subprocess.Popen([sys.executable,'-B','-S',str(ROOT/'assets/benchmarks/asb_snapshot_launch.py'),
-                                  str(child.fileno()),sys.executable,'-c','pass'],pass_fds=(child.fileno(),),
+                                  str(child.fileno()),str(error_write),sys.executable,'-c','pass'],
+                                 pass_fds=(child.fileno(),error_write),
                                  stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        child.close()
+        child.close();os.close(error_write)
         try:
             self.assertIsNone(asb_snapshot_service._launch_rendezvous(parent,process.pid+1,os.urandom(16)))
         finally:
-            parent.close()
+            parent.close();os.close(error_read)
         self.assertEqual(process.wait(timeout=5),0)
 
     @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
@@ -2570,6 +2572,93 @@ class SnapshotServiceTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'exited with status 9'):
                 service.marker('end','pi-1')
             self.assertEqual(applier.previous,1)
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
+    def test_snapshot_sync_observer_timeout_is_not_preexec_proof(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace';output=root/'executed'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir()
+            applier=SnapshotApplier(store,workspace,[sys.executable,'-c',
+                'from pathlib import Path; Path('+repr(str(output))+').touch()'])
+            seen=[]
+            def slow_marker(_context,_sequence,pid,_ticks):
+                time.sleep(2.5)
+                seen.append(output.exists())
+                # The child may already have executed, but its pidfd stays open
+                # throughout this callback.
+                self.assertTrue(any('Pid:\t'+str(pid) in Path('/proc/self/fdinfo',fd).read_text()
+                                    for fd in os.listdir('/proc/self/fd')
+                                    if Path('/proc/self/fdinfo',fd).exists()))
+            applier.launch_context='pi-1';applier.launch_marker=slow_marker
+            applier(2)
+            self.assertEqual(seen,[True])
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
+    def test_snapshot_sync_observer_preserves_missing_executable_errno(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir()
+            applier=SnapshotApplier(store,workspace,[str(root/'missing')])
+            applier.launch_context='pi-1';applier.launch_marker=lambda *_:None
+            with self.assertRaisesRegex(RuntimeError,'could not start \\(errno 2\\)'):
+                applier(2)
+            self.assertEqual(applier.previous,1)
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
+    def test_snapshot_sync_observer_setup_failure_falls_back(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace';output=root/'executed'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir()
+            applier=SnapshotApplier(store,workspace,[sys.executable,'-c',
+                'from pathlib import Path; Path('+repr(str(output))+').touch()'])
+            applier.launch_context='pi-1';applier.launch_marker=lambda *_:None
+            with patch('asb_snapshot_service.socket.socketpair',side_effect=OSError('unavailable')):
+                applier(2)
+            self.assertTrue(output.exists())
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
+    def test_snapshot_sync_failed_observer_releases_child(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace';output=root/'executed'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir()
+            applier=SnapshotApplier(store,workspace,[sys.executable,'-c',
+                'from pathlib import Path; Path('+repr(str(output))+').touch()'])
+            def failing_marker(*_):raise RuntimeError('observer failed')
+            applier.launch_context='pi-1';applier.launch_marker=failing_marker
+            applier(2)
+            self.assertTrue(output.exists())
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
+    def test_snapshot_sync_wrapper_launch_failure_falls_back_once(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace';output=root/'executed'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir()
+            applier=SnapshotApplier(store,workspace,[sys.executable,'-c',
+                'from pathlib import Path; Path('+repr(str(output))+').touch()'])
+            applier.launch_context='pi-1';applier.launch_marker=lambda *_:None
+            popen=subprocess.Popen
+            def unavailable_wrapper(args, *rest, **kwargs):
+                if 'asb_snapshot_launch.py' in ' '.join(args):raise FileNotFoundError(2,'missing helper')
+                return popen(args,*rest,**kwargs)
+            with patch('asb_snapshot_service.subprocess.Popen',side_effect=unavailable_wrapper):
+                applier(2)
+            self.assertTrue(output.exists())
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
+    def test_snapshot_sync_observer_preserves_permission_errno(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace';program=root/'no-exec'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir();program.write_text('#!/bin/sh\nexit 0\n');program.chmod(0o600)
+            applier=SnapshotApplier(store,workspace,[str(program)])
+            applier.launch_context='pi-1';applier.launch_marker=lambda *_:None
+            with self.assertRaisesRegex(RuntimeError,'could not start \\(errno 13\\)'):
+                applier(2)
 
     def test_replay_apply_witness_orders_overlapping_markers(self):
         witness=ReplayApplyWitness();waiting=threading.Event()

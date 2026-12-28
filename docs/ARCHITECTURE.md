@@ -2,11 +2,12 @@
 
 When optional supervisor kernel markers are active, snapshot replay starts its
 sync command through a staged pre-exec child. A bounded Unix-socket rendezvous
-checks the child's kernel credentials, pidfd and `/proc` start ticks before
-releasing it. The parent emits a distinct versioned launch marker into each
-collector stream; each parser requires a matching active apply operation and
-parent generation. Missing observations, recorded loss, or incomplete marker
-sequences remain unavailable. This is a partial supervisor sync observation:
+checks the child's kernel credentials, pidfd and `/proc` start ticks; the pidfd
+is retained while the parent emits a distinct versioned candidate marker into
+each collector stream. Each parser requires a matching active apply operation
+and parent generation. The child can time out independently before the marker,
+so these candidates do not prove pre-exec ordering and the corresponding report
+field remains unavailable. This is a partial supervisor sync observation:
 namespace-local child PID and tick identity are not reconciled with the full
 kernel lifecycle generation, and do not establish original agent-tool or
 per-turn causal ownership. The helper adds a bounded rendezvous and an extra

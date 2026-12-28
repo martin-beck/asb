@@ -1589,9 +1589,9 @@ fn summarize_marker_join(
                 "marker_quality":match quality[i] {0=>"unqualified-live-attach",1=>"recorded-loss",_=>"not-recorded"},
                 "observed":counts[i].observed, "assigned":assigned, "unmatched":counts[i].unmatched,
                 "preexec_launch": {
-                    "status": if !joins[i].has_launch_format || quality[i] != 0 || hook_loss[i] || joins[i].invalid || !joins[i].active.is_empty() { "unavailable" } else { "partial" },
-                    "observed": if !joins[i].has_launch_format || quality[i] != 0 || hook_loss[i] || joins[i].invalid || !joins[i].active.is_empty() { None } else { Some(joins[i].launches) },
-                    "scope":"collector-observed supervisor apply launches; origin, child namespace and full generation are not yet reconciled",
+                    "status": "unavailable",
+                    "observed": serde_json::Value::Null,
+                    "scope":"candidate marker only: child timeout can precede publication; execution ordering and full child generation are not established",
                 },
                 "direct_child_temporal": {
                     "status": if !joins[i].has_lifecycle_format || joins[i].lifecycle_invalid || quality[i] != 0 || hook_loss[i] || joins[i].invalid || !joins[i].active.is_empty() { "unavailable" } else { "partial" },

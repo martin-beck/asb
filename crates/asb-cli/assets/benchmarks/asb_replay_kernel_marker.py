@@ -579,10 +579,15 @@ class ReplayKernelMarker:
                 or len(attempt) != 16 or not any(attempt)):
             raise ValueError('invalid replay kernel marker descriptor or attempt')
         owned, library, marker = open_library(fd)
+        try:
+            launch_marker = library.asb_replay_launch_marker
+            launch_marker.argtypes = (ctypes.c_uint64,)*6
+            launch_marker.restype = None
+        except BaseException:
+            os.close(owned)
+            raise
         self._fd, self._library, self._marker = owned, library, marker
-        self._launch_marker = library.asb_replay_launch_marker
-        self._launch_marker.argtypes = (ctypes.c_uint64,)*6
-        self._launch_marker.restype = None
+        self._launch_marker = launch_marker
         self._attempt = (int.from_bytes(attempt[:8], 'big'), int.from_bytes(attempt[8:], 'big'))
 
     def observe(self, phase, alias, sequence, outcome=None):
