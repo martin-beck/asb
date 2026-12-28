@@ -509,8 +509,9 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if !(name.starts_with("native-replay-identity-pages-")
-                || name.starts_with(".native-replay-identity-pages-"))
+            let private_directory = name.trim_start_matches('.');
+            if !(private_directory.starts_with("native-replay-identity-pages-")
+                || private_directory.starts_with("opencode-tool-hook-diagnostic-"))
             {
                 continue;
             }
@@ -590,6 +591,11 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
                     .to_string_lossy()
                     .trim_start_matches('.')
                     .starts_with("native-replay-identity-pages-")
+                    || component
+                        .as_os_str()
+                        .to_string_lossy()
+                        .trim_start_matches('.')
+                        .starts_with("opencode-tool-hook-diagnostic-")
             })
         })
         .filter_map(|path| {
@@ -657,11 +663,11 @@ fn collect_artifacts(path: &Path, depth: usize, output: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let child = entry.path();
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .trim_start_matches('.')
-            .starts_with("native-replay-identity-pages-")
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let name = name.trim_start_matches('.');
+        if name.starts_with("native-replay-identity-pages-")
+            || name.starts_with("opencode-tool-hook-diagnostic-")
         {
             continue;
         }
@@ -2833,6 +2839,22 @@ mod tests {
             .unwrap();
             symlink(name, measurements.join(format!("private-link-{index}.txt"))).unwrap();
         }
+        for id in ["first", "second"] {
+            let directory = measurements.join(format!("opencode-tool-hook-diagnostic-{id}"));
+            std::fs::create_dir(&directory).unwrap();
+            let diagnostic = directory.join("diagnostic.json");
+            std::fs::write(&diagnostic, "nested private diagnostic").unwrap();
+            std::fs::hard_link(
+                &diagnostic,
+                measurements.join(format!("nested-hard-{id}.txt")),
+            )
+            .unwrap();
+            symlink(
+                format!("opencode-tool-hook-diagnostic-{id}/diagnostic.json"),
+                measurements.join(format!("nested-link-{id}.txt")),
+            )
+            .unwrap();
+        }
         std::fs::write(measurements.join("public.txt"), "public evidence").unwrap();
 
         let check = |has_current: bool| {
@@ -2852,6 +2874,9 @@ mod tests {
                     "opencode-tool-hook-diagnostic",
                     "private-hard-",
                     "private-link-",
+                    "nested-hard-",
+                    "nested-link-",
+                    "nested private diagnostic",
                     "malformed stale private evidence",
                 ] {
                     assert!(
