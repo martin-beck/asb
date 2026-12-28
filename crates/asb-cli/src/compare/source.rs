@@ -3718,8 +3718,14 @@ pub(super) fn attach_supervisor_run_observation(
                         .map(|(_, limits)| limits);
                     let Some(limits) = limits else { return false };
                     let mut totals = BTreeMap::<u64, u64>::new();
-                    child["assigned"]
-                        .as_array()
+                    // Legacy pre-exec reports marked unavailable predate
+                    // the assigned array and are equivalent to an empty one.
+                    let legacy_empty = Vec::new();
+                    let child_rows = child["assigned"].as_array().or_else(|| {
+                        (child["status"] == "unavailable" && child.get("assigned").is_none())
+                            .then_some(&legacy_empty)
+                    });
+                    child_rows
                         .zip(descendants["assigned"].as_array())
                         .is_some_and(|(children, descendants)| {
                             children.iter().chain(descendants).all(|row| {
@@ -5015,6 +5021,16 @@ mod landlock_qualification_tests {
                     }
                 );
             }
+            let mut legacy = initial.clone();
+            let join = &mut legacy.get_mut(&name).unwrap()["replay_apply_observation"];
+            join["preexec_launch"] = serde_json::json!({"status":"unavailable"});
+            join["replay_descendants"] = serde_json::json!({"status":"partial",
+                "assigned":[{"turn":1,"hook":7,"count":1}]});
+            attach_supervisor_run_observation(&run, &mut legacy);
+            assert_eq!(
+                legacy[&name]["replay_apply_observation"]["status"],
+                "partial"
+            );
         }
         for collector in ["apparmor", "landlock"] {
             let name = format!("{collector}-supervisor-session-temporal");
