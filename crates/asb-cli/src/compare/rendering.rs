@@ -2590,6 +2590,14 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
             .unwrap_or_else(|| "<p>Phase and process accounting unavailable or invalid.</p>".into())
         })
         .unwrap_or_default();
+    let partition = document
+        .get("turn_observation_partition")
+        .map(|value| {
+            render_turn_observation_partition(value, observed).unwrap_or_else(|| {
+                "<p>Turn observation partition unavailable or invalid.</p>".into()
+            })
+        })
+        .unwrap_or_default();
     let capture_consistency = match document["controller_consistency"]["status"].as_str() {
         Some("matched-retained-raw-and-run") => {
             "<p>Controller capture receipt matches this run and the retained raw capture. This is a consistency check, not authentication, complete coverage or causal attribution.</p>"
@@ -2598,8 +2606,93 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
         _ => "",
     };
     Some(format!(
-        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; incomplete-session uncertainty: {incomplete_uncertain}; invalid clock or interval: {invalid}.</p>{quality}{spool}{capture_consistency}{incomplete_sessions}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>{processes}{phases}{callbacks}{replay}"
+        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; incomplete-session uncertainty: {incomplete_uncertain}; invalid clock or interval: {invalid}.</p>{quality}{spool}{capture_consistency}{incomplete_sessions}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>{partition}{processes}{phases}{callbacks}{replay}"
     ))
+}
+
+fn render_turn_observation_partition(value: &Value, observed: u64) -> Option<String> {
+    use crate::measurements::turn_attribution::TURN_PARTITION_UNKNOWN;
+    if value["schema_version"] != 1
+        || value["status"] != "temporal-partition"
+        || value["observed"].as_u64()? != observed
+    {
+        return None;
+    }
+    let quality = value["capture_loss"].as_str()?;
+    if !matches!(
+        quality,
+        "no-reported-loss" | "reported-loss" | "loss-unknown"
+    ) {
+        return None;
+    }
+    let unknown = value["unknown"].as_object()?;
+    if unknown.len() != TURN_PARTITION_UNKNOWN.len() {
+        return None;
+    }
+    let mut total = 0u64;
+    let mut reasons = Vec::new();
+    for reason in TURN_PARTITION_UNKNOWN {
+        let count = unknown.get(reason)?.as_u64()?;
+        total = total.checked_add(count)?;
+        if count > 0 {
+            reasons.push(format!("{reason}: {count}"));
+        }
+    }
+    let turns = value["by_session_turn"].as_array()?;
+    if turns.len() > 4096 || (quality != "no-reported-loss" && !turns.is_empty()) {
+        return None;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut rows = String::new();
+    let mut assigned = 0u64;
+    for turn in turns {
+        let session = turn["session"].as_u64()?;
+        let index = turn["turn"].as_u64()?;
+        let events = turn["events"].as_u64()?;
+        if session == 0 || index == 0 || events == 0 || !seen.insert((session, index)) {
+            return None;
+        }
+        assigned = assigned.checked_add(events)?;
+        rows.push_str(&format!(
+            "<tr><td>{session}</td><td>{index}</td><td>{events}</td></tr>"
+        ));
+    }
+    if total.checked_add(assigned)? != observed {
+        return None;
+    }
+    Some(format!(
+        "<h4>Identity-qualified turn timing (recorded, unverified)</h4><p>Matched {assigned} of {observed} retained agent-tree intervals to a unique observed session turn; {total} remain unassigned. Capture loss: {quality}. A recorded task generation and timing are not causal ownership or complete coverage. Agent-tree activity during replay is not necessarily original tool execution; replay-apply and callback views are separate and must not be added.</p><p>Unassigned reasons: {}.</p><table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>",
+        if reasons.is_empty() {
+            "none".into()
+        } else {
+            reasons.join(", ")
+        }
+    ))
+}
+
+#[test]
+fn turn_observation_partition_report_rejects_bad_totals_and_loss_claims() {
+    let mut unknown = serde_json::Map::new();
+    for reason in crate::measurements::turn_attribution::TURN_PARTITION_UNKNOWN {
+        unknown.insert(reason.into(), 0.into());
+    }
+    unknown.insert("missing-task-generation".into(), 1.into());
+    let value = serde_json::json!({"schema_version":1,"status":"temporal-partition",
+        "observed":2,"capture_loss":"no-reported-loss","unknown":unknown,
+        "by_session_turn":[{"session":1,"turn":1,"events":1}]});
+    let html = render_turn_observation_partition(&value, 2).unwrap();
+    assert!(html.contains("Matched 1 of 2"));
+    assert!(html.contains("not causal ownership"));
+    assert!(html.contains("must not be added"));
+    let mut bad = value.clone();
+    bad["observed"] = 3.into();
+    assert!(render_turn_observation_partition(&bad, 2).is_none());
+    bad = value.clone();
+    bad["capture_loss"] = "reported-loss".into();
+    assert!(render_turn_observation_partition(&bad, 2).is_none());
+    bad = value.clone();
+    bad["unknown"]["missing-task-generation"] = 2.into();
+    assert!(render_turn_observation_partition(&bad, 2).is_none());
 }
 
 fn render_phase_task_accounting(

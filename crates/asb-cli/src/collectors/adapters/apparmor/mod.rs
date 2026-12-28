@@ -1594,6 +1594,17 @@ impl CollectorAdapter for AppArmorCollector {
             })?;
             let mut document = counter.document("apparmor");
             document["process_generations"] = counter.process_document();
+            let loss = match losses {
+                Some(values) if values.iter().all(|value| *value == 0) => {
+                    measurements::turn_attribution::CaptureLoss::NoneReported
+                }
+                Some(_) => measurements::turn_attribution::CaptureLoss::Reported,
+                None => measurements::turn_attribution::CaptureLoss::Unknown,
+            };
+            document["turn_observation_partition"] = phases.as_ref().map_or_else(
+                || serde_json::json!({"schema_version":1,"status":"unavailable"}),
+                |counter| counter.partition_document(loss),
+            );
             document["phase_task_accounting"] = phases.map_or_else(
                 || serde_json::json!({"schema_version":1,"status":"unavailable"}),
                 |counter| counter.document(),
@@ -2477,6 +2488,14 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 let output = job().unwrap();
+                assert_eq!(
+                    output["turn_observation_partition"]["status"],
+                    "temporal-partition"
+                );
+                assert_eq!(
+                    output["turn_observation_partition"]["observed"],
+                    output["observed"]
+                );
                 let evidence = &output["process_lifecycle"];
                 let run = serde_json::json!({"task":{"attempt_id":"attempt-1"},
                     "session_temporal_publication":"fixture"});

@@ -731,6 +731,45 @@ mod tests {
     }
 
     #[test]
+    fn turn_observation_partition_requires_current_session_turn() {
+        let token = "current";
+        let (boundaries, timeline) = temporal_timeline_fixture(token);
+        let summary = serde_json::json!({"publication":token,"incomplete_sessions":false,
+            "status":"temporal-observation","by_session_turn":[],
+            "turn_observation_partition":{"status":"temporal-partition",
+                "by_session_turn":[{"session":1,"turn":1,"events":1}]}});
+        let run = serde_json::json!({"agent_temporal_schema":1,
+            "session_temporal_publication":token,"agent_temporal_timeline":timeline,
+            "agent_temporal_observations":{"apparmor":summary}});
+        let documents = BTreeMap::from([
+            ("agent-turns".into(), boundaries),
+            (
+                "turn-measurements".into(),
+                serde_json::json!({"session_temporal_publication":token}),
+            ),
+        ]);
+        let mut valid = documents.clone();
+        validate_session_temporal_publication(&mut valid, Some(&run));
+        assert_eq!(
+            valid["apparmor-session-temporal"]["turn_observation_partition"]["status"],
+            "temporal-partition"
+        );
+        let mut stale = run.clone();
+        stale["agent_temporal_observations"]["apparmor"]["turn_observation_partition"]["by_session_turn"]
+            [0]["turn"] = 2.into();
+        let mut invalid = documents;
+        validate_session_temporal_publication(&mut invalid, Some(&stale));
+        assert_eq!(
+            invalid["apparmor-session-temporal"]["status"],
+            "temporal-observation"
+        );
+        assert_eq!(
+            invalid["apparmor-session-temporal"]["turn_observation_partition"]["status"],
+            "unavailable"
+        );
+    }
+
+    #[test]
     fn callback_candidates_require_current_published_session_turn() {
         let token = "current";
         let (boundaries, timeline, evidence, candidates) =
@@ -3269,6 +3308,31 @@ fn validate_session_temporal_publication(
                     }))
         {
             value["callback_candidates"] =
+                serde_json::json!({"schema_version":1,"status":"unavailable"});
+        }
+        if let Some(value) = documents.get_mut(name)
+            && value["turn_observation_partition"]["status"] == "temporal-partition"
+            && !value["turn_observation_partition"]["by_session_turn"]
+                .as_array()
+                .is_some_and(|rows| {
+                    rows.len() <= 4096
+                        && (!timeline
+                            .as_ref()
+                            .is_some_and(|timeline| timeline.incomplete_sessions())
+                            || rows.is_empty())
+                        && rows.iter().all(|row| {
+                            row["session"]
+                                .as_u64()
+                                .zip(row["turn"].as_u64())
+                                .is_some_and(|(session, turn)| {
+                                    timeline.as_ref().is_some_and(|timeline| {
+                                        timeline.contains_turn(session, turn)
+                                    })
+                                })
+                        })
+                })
+        {
+            value["turn_observation_partition"] =
                 serde_json::json!({"schema_version":1,"status":"unavailable"});
         }
     }
