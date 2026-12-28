@@ -2,7 +2,10 @@
 
 `cargo test --locked --offline -p asb-cli --lib
 causal_task_attribution::tests` exercises the unwired, agent-independent
-operation/task streaming prototype using synthetic records. Its successful
+operation/task streaming prototype using synthetic records. Exclusive context,
+including queued callbacks, is an external witness, not established here.
+Each collector needs its own qualified total-order merge and loss receipt; neither
+that merge nor transactional publication is implemented. Its successful
 settlement assumes externally qualified complete ordering and final sequence;
 the tests do not qualify Pi, OpenCode, a kernel collector, or replay.
 

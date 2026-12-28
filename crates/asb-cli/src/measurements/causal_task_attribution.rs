@@ -2,7 +2,7 @@
 //!
 //! This module neither establishes provenance nor proves capture completeness.
 //! A caller must first qualify attempt, clock, operation binding, task generation,
-//! explicit launch edges and ordering. Absence of a reported loss is not proof
+//! explicit launch edges, exclusive execution context and ordering. Absence of a reported loss is not proof
 //! that the evidence stream is complete. Results are provisional until `finish`
 //! succeeds; a later loss invalidates all earlier results in the same stream.
 //! Ordinary ancestry, callback timing, and reused worker threads are not launch
@@ -42,18 +42,30 @@ pub(crate) struct Envelope {
     pub(crate) timestamp: u64,
 }
 
+/// A claim supplied by an independently qualified producer, not proof created
+/// by this module. `Exclusive` must cover all synchronous and asynchronous work
+/// on the exact task generation until the operation ends, including callbacks
+/// already queued by earlier operations. No production producer exists yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ContextWitness {
+    Exclusive,
+    Unavailable,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Record {
     /// An actual execution-boundary witness, not an adapter callback.
     Begin {
         operation: Operation,
         task: Task,
+        context: ContextWitness,
     },
     /// A separately witnessed, operation-specific launch, not merely a fork.
     Launch {
         operation: OperationId,
         parent: Task,
         child: Task,
+        context: ContextWitness,
     },
     End {
         operation: OperationId,
@@ -77,6 +89,8 @@ pub(crate) enum Unknown {
     InvalidTransition,
     MissingTask,
     AmbiguousTask,
+    UnqualifiedContext,
+    UnresolvedTask,
     CrossesBoundary,
     Unsettled,
 }
@@ -96,6 +110,9 @@ struct ActiveOperation {
 
 struct TaskState {
     operations: BTreeSet<OperationId>,
+    /// Ended work may continue asynchronously on this generation until exit.
+    unresolved: bool,
+    context: ContextWitness,
     /// The latest membership boundary, including overlaps that have ended.
     boundary: u64,
     /// An end or exit may occur after a hook at the same timestamp; without a
@@ -111,6 +128,7 @@ pub(crate) struct Classifier {
     last_timestamp: u64,
     active: BTreeMap<OperationId, ActiveOperation>,
     tasks: BTreeMap<Task, TaskState>,
+    exited_tasks: BTreeSet<Task>,
     used_ids: BTreeSet<OperationId>,
     invalid: Option<Unknown>,
 }
@@ -135,6 +153,7 @@ impl Classifier {
             last_timestamp: 0,
             active: BTreeMap::new(),
             tasks: BTreeMap::new(),
+            exited_tasks: BTreeSet::new(),
             used_ids: BTreeSet::new(),
             invalid: None,
         })
@@ -173,7 +192,11 @@ impl Classifier {
         self.advance(envelope)?;
         match record {
             Record::Loss => self.fail(Unknown::Loss),
-            Record::Begin { operation, task } => {
+            Record::Begin {
+                operation,
+                task,
+                context,
+            } => {
                 if !valid_task(task)
                     || operation.id.0 == 0
                     || operation.turn.session == 0
@@ -182,6 +205,9 @@ impl Classifier {
                     return self.fail(Unknown::InvalidIdentity);
                 }
                 if self.used_ids.contains(&operation.id) {
+                    return self.fail(Unknown::InvalidTransition);
+                }
+                if self.exited_tasks.contains(&task) {
                     return self.fail(Unknown::InvalidTransition);
                 }
                 if self.tied_event(task, envelope.timestamp) {
@@ -204,9 +230,17 @@ impl Classifier {
                 );
                 let state = self.tasks.entry(task).or_insert_with(|| TaskState {
                     operations: BTreeSet::new(),
+                    unresolved: false,
+                    context,
                     boundary: envelope.timestamp,
                     last_event_end: None,
                 });
+                if !state.operations.is_empty() || state.unresolved {
+                    state.unresolved = true;
+                }
+                if state.context != context {
+                    state.context = ContextWitness::Unavailable;
+                }
                 state.operations.insert(operation.id);
                 state.boundary = envelope.timestamp;
                 Ok(())
@@ -215,15 +249,20 @@ impl Classifier {
                 operation,
                 parent,
                 child,
+                context,
             } => {
                 if !valid_task(parent) || !valid_task(child) || parent == child {
                     return self.fail(Unknown::InvalidIdentity);
                 }
                 if !self.active.contains_key(&operation)
                     || !self.tasks.get(&parent).is_some_and(|state| {
-                        state.operations.len() == 1 && state.operations.contains(&operation)
+                        !state.unresolved
+                            && state.context == ContextWitness::Exclusive
+                            && state.operations.len() == 1
+                            && state.operations.contains(&operation)
                     })
                     || self.tasks.contains_key(&child)
+                    || self.exited_tasks.contains(&child)
                 {
                     return self.fail(Unknown::InvalidTransition);
                 }
@@ -234,6 +273,8 @@ impl Classifier {
                     child,
                     TaskState {
                         operations: BTreeSet::from([operation]),
+                        unresolved: false,
+                        context,
                         boundary: envelope.timestamp,
                         last_event_end: None,
                     },
@@ -253,12 +294,12 @@ impl Classifier {
                     return self.fail(Unknown::InvalidTransition);
                 }
                 self.active.remove(&operation);
-                self.tasks.retain(|_, state| {
+                for state in self.tasks.values_mut() {
                     if state.operations.remove(&operation) {
                         state.boundary = envelope.timestamp;
+                        state.unresolved = true;
                     }
-                    !state.operations.is_empty()
-                });
+                }
                 Ok(())
             }
             Record::Exit { task } => {
@@ -274,7 +315,11 @@ impl Classifier {
                 if self.tied_event(task, envelope.timestamp) {
                     return self.fail(Unknown::InvalidTransition);
                 }
+                if self.exited_tasks.len() >= MAX_USED_IDS {
+                    return self.fail(Unknown::Capacity);
+                }
                 self.tasks.remove(&task);
+                self.exited_tasks.insert(task);
                 Ok(())
             }
         }
@@ -302,8 +347,14 @@ impl Classifier {
         let Some(state) = self.tasks.get(&task) else {
             return Association::Unknown(Unknown::MissingTask);
         };
+        if state.unresolved {
+            return Association::Unknown(Unknown::UnresolvedTask);
+        }
         if state.operations.len() != 1 {
             return Association::Unknown(Unknown::AmbiguousTask);
+        }
+        if state.context != ContextWitness::Exclusive {
+            return Association::Unknown(Unknown::UnqualifiedContext);
         }
         let entry = &self.active[state.operations.first().expect("one operation")];
         if start <= entry.start || start <= state.boundary {
@@ -374,6 +425,7 @@ mod tests {
                 Record::Begin {
                     operation: op,
                     task: task(10),
+                    context: ContextWitness::Exclusive,
                 },
             )
             .unwrap();
@@ -402,6 +454,7 @@ mod tests {
             Record::Begin {
                 operation: op,
                 task: task(10),
+                context: ContextWitness::Exclusive,
             },
         )
         .unwrap();
@@ -411,6 +464,7 @@ mod tests {
                 operation: op.id,
                 parent: task(10),
                 child: task(20),
+                context: ContextWitness::Exclusive,
             },
         )
         .unwrap();
@@ -452,6 +506,7 @@ mod tests {
             Record::Begin {
                 operation: one,
                 task: task(10),
+                context: ContextWitness::Exclusive,
             },
         )
         .unwrap();
@@ -460,12 +515,13 @@ mod tests {
             Record::Begin {
                 operation: two,
                 task: task(10),
+                context: ContextWitness::Exclusive,
             },
         )
         .unwrap();
         assert_eq!(
             c.classify(envelope(3, 17), task(10), 16, 17),
-            Association::Unknown(Unknown::AmbiguousTask)
+            Association::Unknown(Unknown::UnresolvedTask)
         );
         c.observe(
             envelope(4, 20),
@@ -477,11 +533,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             c.classify(envelope(5, 25), task(10), 14, 25),
-            Association::Unknown(Unknown::CrossesBoundary)
+            Association::Unknown(Unknown::UnresolvedTask)
         );
         assert_eq!(
             c.classify(envelope(6, 27), task(10), 21, 27),
-            Association::Witnessed(one)
+            Association::Unknown(Unknown::UnresolvedTask)
         );
         c.observe(
             envelope(7, 30),
@@ -503,6 +559,7 @@ mod tests {
             Record::Begin {
                 operation: op,
                 task: task(10),
+                context: ContextWitness::Exclusive,
             },
         )
         .unwrap();
@@ -518,6 +575,7 @@ mod tests {
             Record::Begin {
                 operation: op,
                 task: task(10),
+                context: ContextWitness::Exclusive,
             },
         )
         .unwrap();
@@ -544,7 +602,8 @@ mod tests {
                 },
                 Record::Begin {
                     operation: op,
-                    task: task(10)
+                    task: task(10),
+                    context: ContextWitness::Exclusive
                 }
             ),
             Err(Unknown::EnvelopeMismatch)
@@ -561,6 +620,7 @@ mod tests {
             Record::Begin {
                 operation: op,
                 task: task(10),
+                context: ContextWitness::Exclusive,
             },
         )
         .unwrap();
@@ -574,6 +634,7 @@ mod tests {
             Record::Begin {
                 operation: op,
                 task: task(10),
+                context: ContextWitness::Exclusive,
             },
         )
         .unwrap();
@@ -583,7 +644,8 @@ mod tests {
                 Record::Launch {
                     operation: op.id,
                     parent: task(99),
-                    child: task(20)
+                    child: task(20),
+                    context: ContextWitness::Exclusive
                 }
             ),
             Err(Unknown::InvalidTransition)
@@ -607,6 +669,7 @@ mod tests {
             Record::Begin {
                 operation: op,
                 task: task(10),
+                context: ContextWitness::Exclusive,
             },
         )
         .unwrap();
@@ -638,6 +701,7 @@ mod tests {
             Record::Begin {
                 operation: op,
                 task: task(10),
+                context: ContextWitness::Exclusive,
             },
         )
         .unwrap();
@@ -663,6 +727,7 @@ mod tests {
             Record::Begin {
                 operation: op,
                 task: task(10),
+                context: ContextWitness::Exclusive,
             },
         )
         .unwrap();
@@ -672,6 +737,7 @@ mod tests {
                 operation: op.id,
                 parent: task(10),
                 child: task(20),
+                context: ContextWitness::Exclusive,
             },
         )
         .unwrap();
@@ -694,6 +760,7 @@ mod tests {
             Record::Begin {
                 operation: op,
                 task: task(10),
+                context: ContextWitness::Exclusive,
             },
         )
         .unwrap();
@@ -703,6 +770,7 @@ mod tests {
                 operation: op.id,
                 parent: task(10),
                 child: task(20),
+                context: ContextWitness::Exclusive,
             },
         )
         .unwrap();
@@ -716,9 +784,208 @@ mod tests {
         .unwrap();
         assert_eq!(
             c.classify(envelope(4, 25), task(20), 21, 25),
-            Association::Unknown(Unknown::MissingTask)
+            Association::Unknown(Unknown::UnresolvedTask)
         );
         assert_eq!(c.finish(4), Ok(()));
+    }
+
+    #[test]
+    fn detached_child_reuse_and_prior_scheduled_callback_remain_unresolved() {
+        let first = operation(1, 1, ExecutionKind::AgentTool);
+        let later = operation(2, 2, ExecutionKind::AgentTool);
+        let mut c = classifier();
+        c.observe(
+            envelope(1, 10),
+            Record::Begin {
+                operation: first,
+                task: task(10),
+                context: ContextWitness::Exclusive,
+            },
+        )
+        .unwrap();
+        c.observe(
+            envelope(2, 12),
+            Record::Launch {
+                operation: first.id,
+                parent: task(10),
+                child: task(20),
+                context: ContextWitness::Exclusive,
+            },
+        )
+        .unwrap();
+        c.observe(
+            envelope(3, 20),
+            Record::End {
+                operation: first.id,
+                task: task(10),
+            },
+        )
+        .unwrap();
+        c.observe(
+            envelope(4, 25),
+            Record::Begin {
+                operation: later,
+                task: task(20),
+                context: ContextWitness::Exclusive,
+            },
+        )
+        .unwrap();
+        // Could be a delayed callback from the previous operation.
+        assert_eq!(
+            c.classify(envelope(5, 30), task(20), 26, 30),
+            Association::Unknown(Unknown::UnresolvedTask)
+        );
+        c.observe(
+            envelope(6, 31),
+            Record::End {
+                operation: later.id,
+                task: task(20),
+            },
+        )
+        .unwrap();
+        c.observe(envelope(7, 32), Record::Exit { task: task(20) })
+            .unwrap();
+        assert_eq!(c.finish(7), Ok(()));
+    }
+
+    #[test]
+    fn exclusive_context_is_required_and_launch_cannot_upgrade_unknown_parent() {
+        let op = operation(1, 1, ExecutionKind::AgentTool);
+        let mut c = classifier();
+        c.observe(
+            envelope(1, 10),
+            Record::Begin {
+                operation: op,
+                task: task(10),
+                context: ContextWitness::Unavailable,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            c.classify(envelope(2, 15), task(10), 11, 15),
+            Association::Unknown(Unknown::UnqualifiedContext)
+        );
+        assert_eq!(
+            c.observe(
+                envelope(3, 20),
+                Record::Launch {
+                    operation: op.id,
+                    parent: task(10),
+                    child: task(20),
+                    context: ContextWitness::Exclusive
+                }
+            ),
+            Err(Unknown::InvalidTransition)
+        );
+        assert_eq!(c.finish(3), Err(Unknown::InvalidTransition));
+
+        let mut c = classifier();
+        c.observe(
+            envelope(1, 10),
+            Record::Begin {
+                operation: op,
+                task: task(10),
+                context: ContextWitness::Exclusive,
+            },
+        )
+        .unwrap();
+        c.observe(
+            envelope(2, 12),
+            Record::Launch {
+                operation: op.id,
+                parent: task(10),
+                child: task(20),
+                context: ContextWitness::Unavailable,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            c.classify(envelope(3, 15), task(20), 13, 15),
+            Association::Unknown(Unknown::UnqualifiedContext)
+        );
+    }
+
+    #[test]
+    fn task_exit_clears_unresolved_state_but_a_new_generation_is_required() {
+        let first = operation(1, 1, ExecutionKind::AgentTool);
+        let later = operation(2, 2, ExecutionKind::AgentTool);
+        let mut c = classifier();
+        c.observe(
+            envelope(1, 10),
+            Record::Begin {
+                operation: first,
+                task: task(10),
+                context: ContextWitness::Exclusive,
+            },
+        )
+        .unwrap();
+        c.observe(
+            envelope(2, 20),
+            Record::End {
+                operation: first.id,
+                task: task(10),
+            },
+        )
+        .unwrap();
+        c.observe(envelope(3, 21), Record::Exit { task: task(10) })
+            .unwrap();
+        let mut replacement = task(10);
+        replacement.task_start_boottime_ns += 1;
+        replacement.leader_start_boottime_ns += 1;
+        c.observe(
+            envelope(4, 22),
+            Record::Begin {
+                operation: later,
+                task: replacement,
+                context: ContextWitness::Exclusive,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            c.classify(envelope(5, 25), replacement, 23, 25),
+            Association::Witnessed(later)
+        );
+        c.observe(
+            envelope(6, 30),
+            Record::End {
+                operation: later.id,
+                task: replacement,
+            },
+        )
+        .unwrap();
+        assert_eq!(c.finish(6), Ok(()));
+
+        let mut c = classifier();
+        c.observe(
+            envelope(1, 10),
+            Record::Begin {
+                operation: first,
+                task: task(10),
+                context: ContextWitness::Exclusive,
+            },
+        )
+        .unwrap();
+        c.observe(
+            envelope(2, 20),
+            Record::End {
+                operation: first.id,
+                task: task(10),
+            },
+        )
+        .unwrap();
+        c.observe(envelope(3, 21), Record::Exit { task: task(10) })
+            .unwrap();
+        assert_eq!(
+            c.observe(
+                envelope(4, 22),
+                Record::Begin {
+                    operation: later,
+                    task: task(10),
+                    context: ContextWitness::Exclusive
+                }
+            ),
+            Err(Unknown::InvalidTransition)
+        );
     }
 
     #[test]
@@ -730,6 +997,7 @@ mod tests {
             Record::Begin {
                 operation: op,
                 task: task(10),
+                context: ContextWitness::Exclusive,
             },
         )
         .unwrap();
@@ -746,7 +1014,8 @@ mod tests {
                 envelope(3, 30),
                 Record::Begin {
                     operation: op,
-                    task: task(10)
+                    task: task(10),
+                    context: ContextWitness::Exclusive
                 }
             ),
             Err(Unknown::InvalidTransition)
@@ -758,6 +1027,7 @@ mod tests {
                 Record::Begin {
                     operation: operation(id, 1, ExecutionKind::AgentTool),
                     task: task(id as u32),
+                    context: ContextWitness::Exclusive,
                 },
             )
             .unwrap();
@@ -768,7 +1038,8 @@ mod tests {
                 envelope(id, id),
                 Record::Begin {
                     operation: operation(id, 1, ExecutionKind::AgentTool),
-                    task: task(id as u32)
+                    task: task(id as u32),
+                    context: ContextWitness::Exclusive,
                 }
             ),
             Err(Unknown::Capacity)
