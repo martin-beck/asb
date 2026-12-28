@@ -12,6 +12,7 @@ import shutil
 import socket
 import socketserver
 import select
+import stat
 import struct
 import subprocess
 import sys
@@ -387,24 +388,25 @@ class SnapshotApplier:
             subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return
-        error_read = error_write = None
+        error_read = error_write = helper_fd = None
         try:
             try:
                 parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
                 challenge = os.urandom(16)
                 error_read, error_write = os.pipe2(os.O_CLOEXEC)
                 helper = Path(__file__).with_name('asb_snapshot_launch.py')
-                if not helper.is_file() or not os.access(helper, os.R_OK):
-                    raise OSError('snapshot launch helper unavailable')
+                helper_fd = os.open(helper, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+                if not stat.S_ISREG(os.fstat(helper_fd).st_mode):
+                    raise OSError('snapshot launch helper is not a regular file')
             except OSError:
                 subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return
             parent.settimeout(2)
-            wrapper = [snapshot_python_command(), '-B', '-S', str(helper),
+            wrapper = [snapshot_python_command(), '-B', '-S', '/proc/self/fd/'+str(helper_fd),
                        str(child.fileno()), str(error_write), *command]
             try:
-                process = subprocess.Popen(wrapper, pass_fds=(child.fileno(), error_write), stdin=subprocess.DEVNULL,
+                process = subprocess.Popen(wrapper, pass_fds=(child.fileno(), error_write, helper_fd), stdin=subprocess.DEVNULL,
                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except OSError:
                 subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
@@ -438,6 +440,7 @@ class SnapshotApplier:
         finally:
             if error_read is not None:os.close(error_read)
             if error_write is not None:os.close(error_write)
+            if helper_fd is not None:os.close(helper_fd)
             child.close();parent.close()
 
     def apply_final(self):

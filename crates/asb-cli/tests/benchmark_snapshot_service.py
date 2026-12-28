@@ -2643,7 +2643,7 @@ class SnapshotServiceTest(unittest.TestCase):
             applier.launch_context='pi-1';applier.launch_marker=lambda *_:None
             popen=subprocess.Popen
             def unavailable_wrapper(args, *rest, **kwargs):
-                if 'asb_snapshot_launch.py' in ' '.join(args):raise FileNotFoundError(2,'missing helper')
+                if any(str(arg).startswith('/proc/self/fd/') for arg in args):raise FileNotFoundError(2,'missing helper')
                 return popen(args,*rest,**kwargs)
             with patch('asb_snapshot_service.subprocess.Popen',side_effect=unavailable_wrapper):
                 applier(2)
@@ -2658,8 +2658,11 @@ class SnapshotServiceTest(unittest.TestCase):
             applier=SnapshotApplier(store,workspace,[sys.executable,'-c',
                 'from pathlib import Path; Path('+repr(str(output))+').touch()'])
             applier.launch_context='pi-1';applier.launch_marker=lambda *_:None
-            access=os.access
-            with patch('asb_snapshot_service.os.access',side_effect=lambda path,mode:False if str(path).endswith('asb_snapshot_launch.py') else access(path,mode)):
+            original_open=os.open
+            def unavailable(path,*args,**kwargs):
+                if str(path).endswith('asb_snapshot_launch.py'):raise PermissionError(13,'unreadable')
+                return original_open(path,*args,**kwargs)
+            with patch('asb_snapshot_service.os.open',side_effect=unavailable):
                 applier(2)
             self.assertTrue(output.exists())
 
