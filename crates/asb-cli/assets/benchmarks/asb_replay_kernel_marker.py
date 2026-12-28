@@ -210,11 +210,11 @@ class ApplyReceiptCollector:
             try:self.channel.shutdown(socket.SHUT_RDWR)
             except OSError:pass
 
-    def finish(self):
-        # Never make optional evidence delay replay settlement.
-        self.thread.join(0)
+    def finish(self, timeout=1):
+        # Settlement has a finite diagnostic-only grace period for queued data.
+        self.thread.join(timeout)
         self.cancel()
-        self.thread.join(0)
+        self.thread.join(.1)
         if self.thread.is_alive():
             return {'schema_version':1,'status':'unavailable','origin':'unverified',
                     'completeness':'unverified','causal_attribution':False,'events':[],

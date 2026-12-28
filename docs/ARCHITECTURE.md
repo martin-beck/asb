@@ -133,7 +133,8 @@ custody, complete capture, operation identity, or turn attribution. Invalid,
 lost, truncated, unmatched, unclosed, or excessive observations make the
 diagnostic unavailable. A bounded concurrent receiver reduces socket-buffer
 saturation, but cannot prevent loss when a producer outpaces it. Receipt failure
-does not invalidate or change the underlying replay.
+does not invalidate the underlying replay; settlement allows a bounded grace
+period for diagnostic drain and marks a stalled receiver unavailable.
 
 When a marker-enabled supervisor collector settles, ASB separately attempts
 to transfer bounded AppArmor and Landlock marker observations from the exact

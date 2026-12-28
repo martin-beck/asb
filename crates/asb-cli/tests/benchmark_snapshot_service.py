@@ -224,7 +224,7 @@ class SnapshotServiceTest(unittest.TestCase):
             sender.send(b'E 1 begin 1 4 -\n')
             if close_writer:sender.close()
             if close_writer:self.assertTrue(collector.done.wait(1))
-            started=time.monotonic();result=collector.finish()
+            started=time.monotonic();result=collector.finish(timeout=.05)
             self.assertTrue(collector.done.wait(1))
             self.assertLess(time.monotonic()-started,.5)
             self.assertEqual(result['status'],'unavailable')
@@ -240,6 +240,16 @@ class SnapshotServiceTest(unittest.TestCase):
             self.assertEqual(collector.finish()['status'],'unavailable')
             self.assertFalse(collector.thread.is_alive())
         finally:sender.close()
+
+    def test_apply_receipt_immediate_finish_after_terminal(self):
+        marker=asb_replay_kernel_marker
+        for _ in range(100):
+            receiver,sender=marker.optional_receipt_pair();collector=marker.ApplyReceiptCollector(receiver)
+            witness=marker.ApplyReceiptSender(sender)
+            witness.observe('begin','pi-4',1);witness.observe('end','pi-4',1,'completed');witness.finish()
+            result=collector.finish()
+            self.assertEqual(result['status'],'observed-unverified')
+            self.assertFalse(collector.thread.is_alive())
 
     def test_apply_receipt_stream_rejects_empty_lines_and_extra_frames(self):
         marker=asb_replay_kernel_marker
