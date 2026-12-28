@@ -3175,8 +3175,29 @@ fn render_streamed_apply_observation(value: &Value) -> String {
             }
             Some(_) => return None,
         };
+        let qualified_descendants = match value.get("acknowledged_replay_descendants") {
+            None => String::new(),
+            Some(child) if child["status"] == "unavailable" => {
+                "<p>Acknowledged replay descendant observations are unavailable.</p>".into()
+            }
+            Some(child) if child["status"] == "partial" => {
+                let mut rows = String::new();
+                for item in child["assigned"].as_array()? {
+                    rows.push_str(&format!(
+                        "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+                        item["turn"].as_u64()?,
+                        item["hook"].as_u64()?,
+                        item["count"].as_u64()?
+                    ));
+                }
+                format!(
+                    "<h5>Acknowledged replay descendant observations</h5><p>Observed descendants of a nonce-matched snapshot-apply child, after the child witness. These are replay apply observations, not original agent-tool execution, causal ownership, or complete coverage. Counts overlap other views.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+                )
+            }
+            Some(_) => return None,
+        };
         Some(format!(
-            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}; recorded hook loss: {hook_loss}. Matches are temporal observations, not causal ownership; coverage is incomplete. Child and descendant diagnostic views can overlap each other and the primary assigned or unmatched counts; do not add them.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>{operations}{receipt}{child}{replay_child}{descendants}{qualified}"
+            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}; recorded hook loss: {hook_loss}. Matches are temporal observations, not causal ownership; coverage is incomplete. Child and descendant diagnostic views can overlap each other and the primary assigned or unmatched counts; do not add them.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>{operations}{receipt}{child}{replay_child}{descendants}{qualified}{qualified_descendants}"
         ))
     }
     checked(value).unwrap_or_else(|| {
@@ -6817,6 +6838,20 @@ mod tests {
         assert!(html.contains("receipt is not revalidated when this report is generated"));
         assert!(html.contains("matched 1 of 1 operations with observed hooks; 2 completed receipt operations with known ordinals had no matched observed hooks; 3 completed receipt operations had unknown ordinals"));
         assert!(html.contains("not proof of completeness or causality"));
+    }
+
+    #[test]
+    fn replay_apply_report_labels_acknowledged_descendants() {
+        let join = serde_json::json!({"status":"partial","marker_quality":"unqualified-live-attach",
+            "observed":1,"assigned":[],"unmatched":{"outside-observed-apply":1},
+            "acknowledged_replay_descendants":{"status":"partial","assigned":[{"turn":1,"hook":7,"count":1}]}});
+        let html = render_streamed_apply_observation(&join);
+        assert!(html.contains("Acknowledged replay descendant observations"));
+        assert!(html.contains("not original agent-tool execution"));
+        assert!(html.contains("<td>1</td><td>7</td><td>1</td>"));
+        let mut malformed = join;
+        malformed["acknowledged_replay_descendants"]["assigned"] = serde_json::json!([{}]);
+        assert!(render_streamed_apply_observation(&malformed).contains("unavailable or invalid"));
     }
 
     #[test]

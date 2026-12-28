@@ -3592,6 +3592,7 @@ pub(super) fn attach_supervisor_run_observation(
                 "preexec_launch",
                 "replay_descendants",
                 "acknowledged_replay_child",
+                "acknowledged_replay_descendants",
             ]
             .iter()
             .all(|key| {
@@ -3674,6 +3675,28 @@ pub(super) fn attach_supervisor_run_observation(
                             })
                     })
                 });
+            let acknowledged_descendants_valid = join
+                .get("acknowledged_replay_descendants")
+                .is_none_or(|child| {
+                    child["assigned"].as_array().is_some_and(|rows| {
+                        rows.iter().all(|row| {
+                            join["replay_descendants"]["assigned"]
+                                .as_array()
+                                .is_some_and(|parent| {
+                                    parent.iter().any(|candidate| {
+                                        candidate["turn"] == row["turn"]
+                                            && candidate["hook"] == row["hook"]
+                                            && candidate["count"]
+                                                .as_u64()
+                                                .zip(row["count"].as_u64())
+                                                .is_some_and(|(available, count)| {
+                                                    count <= available
+                                                })
+                                    })
+                                })
+                        })
+                    })
+                });
             if !current_attempt
                 || !collector_valid
                 || !totals_valid
@@ -3682,6 +3705,7 @@ pub(super) fn attach_supervisor_run_observation(
                 || !apply_receipt_valid
                 || !child_valid
                 || !acknowledged_subset_valid
+                || !acknowledged_descendants_valid
                 || !identity_valid
             {
                 value["replay_apply_observation"] = serde_json::json!({"status":"unavailable","reason":"current replay identity or turn binding unavailable"});
@@ -4897,6 +4921,26 @@ mod landlock_qualification_tests {
                 join["preexec_launch"] = serde_json::json!({"status":"partial","assigned":[{"turn":1,"hook":7,"count":1}]});
             }
             join["acknowledged_replay_child"] = serde_json::json!({"status":"partial","assigned":[{"turn":1,"hook":7,"count":if invalid == 2 {2} else {1}}]});
+            attach_supervisor_run_observation(&run, &mut child);
+            assert_eq!(
+                child["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],
+                if invalid == 0 {
+                    "partial"
+                } else {
+                    "unavailable"
+                }
+            );
+        }
+        for invalid in 0..4 {
+            let mut child = initial.clone();
+            let join = &mut child
+                .get_mut("apparmor-supervisor-session-temporal")
+                .unwrap()["replay_apply_observation"];
+            if invalid != 1 {
+                join["replay_descendants"] = serde_json::json!({"status":"partial","assigned":[{"turn":1,"hook":7,"count":1}]});
+            }
+            join["acknowledged_replay_descendants"] = serde_json::json!({"status":"partial",
+                "assigned":[{"turn":if invalid == 3 {2} else {1},"hook":7,"count":if invalid == 2 {2} else {1}}]});
             attach_supervisor_run_observation(&run, &mut child);
             assert_eq!(
                 child["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],
