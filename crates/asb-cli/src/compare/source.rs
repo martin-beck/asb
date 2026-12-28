@@ -3359,6 +3359,13 @@ pub(super) fn attach_supervisor_run_observation(
         .filter_map(|(_, _, turn, sequence)| sequence.map(|_| turn))
         .filter(|turn| boundary_turns.contains(turn))
         .collect();
+    let valid_operations: std::collections::BTreeSet<(u64, u64, u64)> = valid_identity
+        .into_iter()
+        .flat_map(|(_, identity)| identity.join_assignments())
+        .filter_map(|(ordinal, _, turn, sequence)| {
+            sequence.map(|sequence| (turn, ordinal, sequence))
+        })
+        .collect();
     for (collector, name) in [
         ("apparmor", "apparmor-supervisor-session-temporal"),
         ("landlock", "landlock-supervisor-session-temporal"),
@@ -3451,6 +3458,24 @@ pub(super) fn attach_supervisor_run_observation(
                             .is_some_and(|turn| valid_turns.contains(&turn))
                     })
             });
+            let operations_valid = join.get("operations").is_none_or(|operations| {
+                operations.as_array().is_some_and(|rows| {
+                    rows.iter().all(|row| {
+                        row["turn"]
+                            .as_u64()
+                            .zip(row["ordinal"].as_u64())
+                            .zip(row["snapshot_sequence"].as_u64())
+                            .is_some_and(|((turn, ordinal), sequence)| {
+                                valid_operations.contains(&(turn, ordinal, sequence))
+                            })
+                    })
+                })
+            });
+            let apply_receipt_valid = join.get("apply_receipt").is_none_or(|receipt| {
+                crate::measurements::supervisor_observation::valid_apply_receipt_consistency(
+                    receipt, join,
+                )
+            });
             let child_valid = [
                 "direct_child_temporal",
                 "preexec_launch",
@@ -3521,6 +3546,8 @@ pub(super) fn attach_supervisor_run_observation(
                 || !collector_valid
                 || !totals_valid
                 || !rows_valid
+                || !operations_valid
+                || !apply_receipt_valid
                 || !child_valid
                 || !identity_valid
             {
@@ -4678,6 +4705,17 @@ mod landlock_qualification_tests {
         ]);
         let mut valid = initial.clone();
         attach_supervisor_run_observation(&run, &mut valid);
+        for (ordinal, status) in [(0, "partial"), (1, "unavailable")] {
+            let mut documents = initial.clone();
+            documents
+                .get_mut("apparmor-supervisor-session-temporal")
+                .unwrap()["replay_apply_observation"]["operations"] = serde_json::json!([{"turn":1,"ordinal":ordinal,"snapshot_sequence":2,"hook":7,"count":1}]);
+            attach_supervisor_run_observation(&run, &mut documents);
+            assert_eq!(
+                documents["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],
+                status
+            );
+        }
         assert_eq!(
             valid["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],
             "partial"

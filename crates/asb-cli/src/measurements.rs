@@ -3509,7 +3509,12 @@ impl Session {
             observe(adapter.finish(&mut self));
         }
         observe(self.write_component_measurements());
-        let turns_result = turns::publish(&mut self, measurement.steps, measurement.tool_calls);
+        let turns_result = turns::publish_with_artifacts(
+            &mut self,
+            measurement.steps,
+            measurement.tool_calls,
+            measurement.workload_artifacts,
+        );
         #[cfg(target_os = "linux")]
         if turns_result.is_err() && self.supervisor_temporal_observations.is_some() {
             self.supervisor_temporal_observations = Some(
@@ -3962,7 +3967,12 @@ impl Session {
             observe(adapter.finish(&mut self));
         }
         observe(self.write_component_measurements());
-        let turns_result = turns::publish(&mut self, measurement.steps, measurement.tool_calls);
+        let turns_result = turns::publish_with_artifacts(
+            &mut self,
+            measurement.steps,
+            measurement.tool_calls,
+            measurement.workload_artifacts,
+        );
         #[cfg(target_os = "linux")]
         if turns_result.is_err() && self.supervisor_temporal_observations.is_some() {
             self.supervisor_temporal_observations = Some(

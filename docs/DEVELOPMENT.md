@@ -1,5 +1,12 @@
 # Development
 
+For supervisor apply report changes, run the focused
+`mixed_stream_correlates_only_matching_attempt_and_reports_marker_loss`,
+`apply_receipt_reconciliation_is_bounded_and_unverified`, and
+`supervisor_correspondence_requires_current_native_replay_attempt` tests.
+Receipt consistency and per-operation intervals are unverified diagnostics,
+not evidence of complete capture or causal attribution.
+
 Run the focused `replay_child_marker_is_bound_to_fork_turn_and_loss_free_collector`,
 `replay_descendants_require_complete_ordered_generation_chain`, and
 `streamed_replay_apply_report_checks_counts_and_does_not_render_untrusted_text`

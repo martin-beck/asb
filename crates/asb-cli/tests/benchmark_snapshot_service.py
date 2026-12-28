@@ -187,6 +187,31 @@ class SnapshotServiceTest(unittest.TestCase):
             with self.assertRaises(ValueError):marker.receive_apply_receipt(receiver,limit=8193)
         finally:receiver.close();sender.close()
 
+    def test_apply_receipt_is_retained_before_snapshot_close_returns(self):
+        marker=asb_replay_kernel_marker
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);receiver,sender=marker.optional_receipt_pair()
+            isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+            isolated.task=SimpleNamespace(artifacts=root)
+            isolated.apply_receipt_collector=marker.ApplyReceiptCollector(receiver)
+            witness=marker.ApplyReceiptSender(sender)
+            witness.observe('begin','pi-4',2);witness.observe('end','pi-4',2,'completed');witness.finish()
+            isolated.process=SimpleNamespace(stdin=io.BytesIO(),stdout=io.BytesIO(b'SAVED\n'))
+            isolated.defer_cleanup=True;isolated.replay=True;isolated.baseline_path=None
+            isolated._write_scope=lambda *args,**kwargs:None
+            isolated.task.defer_snapshot_cleanup=lambda snapshot:None
+            class Selector:
+                def __enter__(self):return self
+                def __exit__(self,*args):pass
+                def register(self,*args):pass
+                def select(self,*args):return [object()]
+            with patch.object(asb_snapshot_control.selectors,'DefaultSelector',Selector), \
+                 patch.object(asb_snapshot_control,'retain_replay_witness'):
+                isolated.close()
+            path=root/'snapshot-controller-apply-receipt.json'
+            self.assertEqual(json.loads(path.read_text())['status'],'observed-unverified')
+            self.assertTrue(isolated.awaiting_task_cleanup)
+
     def test_apply_receipt_concurrent_drain_at_limit(self):
         marker=asb_replay_kernel_marker
         receiver,sender=marker.optional_receipt_pair();collector=marker.ApplyReceiptCollector(receiver)

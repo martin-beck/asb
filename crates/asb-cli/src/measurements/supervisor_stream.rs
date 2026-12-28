@@ -763,9 +763,14 @@ pub(crate) fn section(
 const MAX_MARKERS: usize = 8192;
 const MAX_JOIN_GROUPS: usize = 16_384;
 
+type JoinOperation = Option<(u64, u64, u64)>;
 type JoinWindows = std::collections::BTreeMap<
     super::turn_attribution::Task,
-    Vec<(super::turn_attribution::Interval, Option<u64>)>,
+    Vec<(super::turn_attribution::Interval, JoinOperation)>,
+>;
+type JoinIndex = std::collections::BTreeMap<
+    super::turn_attribution::Task,
+    super::turn_attribution::WindowIndex<JoinOperation>,
 >;
 
 #[derive(Default)]
@@ -892,7 +897,9 @@ impl MarkerJoin {
             && binding.attempt == Some((marker.attempt_hi, marker.attempt_lo)))
         .then(|| binding.assignments.get(&marker.ordinal))
         .flatten()
-        .and_then(|(turn, sequence)| (*sequence == marker.operation).then_some(*turn));
+        .and_then(|(turn, sequence)| {
+            (*sequence == marker.operation).then_some((*turn, marker.ordinal, *sequence))
+        });
         self.windows.entry(task).or_default().push((
             super::turn_attribution::Interval {
                 start: begin.monotonic_ns,
@@ -1057,6 +1064,7 @@ impl JoinBinding {
 #[derive(Default)]
 struct JoinCounts {
     assigned: std::collections::BTreeMap<(u64, u16), u64>,
+    operations: std::collections::BTreeMap<(u64, u64, u64, u16), u64>,
     unmatched: std::collections::BTreeMap<&'static str, u64>,
     observed: u64,
     invalid: bool,
@@ -1421,7 +1429,7 @@ fn summarize_marker_join(
     use std::collections::BTreeMap;
     let (binding, joins) = context;
 
-    let indexes: [BTreeMap<Task, WindowIndex<Option<u64>>>; 2] = std::array::from_fn(|i| {
+    let indexes: [JoinIndex; 2] = std::array::from_fn(|i| {
         joins[i]
             .windows
             .iter()
@@ -1431,7 +1439,7 @@ fn summarize_marker_join(
     // A fork in a marker window is an observed temporal relationship, not an
     // operation-specific launch witness. Preserve it separately from assignments.
     let child_windows: [JoinWindows; 2] = std::array::from_fn(|i| {
-        let mut children = BTreeMap::<Task, Vec<(Interval, Option<u64>)>>::new();
+        let mut children = BTreeMap::<Task, Vec<(Interval, JoinOperation)>>::new();
         if !joins[i].has_lifecycle_format
             || joins[i].lifecycle_invalid
             || quality[i] != 0
@@ -1526,7 +1534,7 @@ fn summarize_marker_join(
         }
         children
     });
-    let child_indexes: [BTreeMap<Task, WindowIndex<Option<u64>>>; 2] = std::array::from_fn(|i| {
+    let child_indexes: [JoinIndex; 2] = std::array::from_fn(|i| {
         child_windows[i]
             .iter()
             .map(|(task, windows)| (*task, WindowIndex::new(windows.clone())))
@@ -1603,12 +1611,14 @@ fn summarize_marker_join(
                 if child.pid != child.tid || child.generation != child.leader_generation {
                     continue;
                 }
-                let Some(&[(_, Some(window_turn))]) =
+                let Some(&[(_, Some((window_turn, window_ordinal, window_operation)))]) =
                     child_windows[i].get(&task).map(Vec::as_slice)
                 else {
                     continue;
                 };
-                if window_turn != turn {
+                if (window_turn, window_ordinal, window_operation)
+                    != (turn, child.ordinal, operation)
+                {
                     continue;
                 }
                 let (window, _) = child_windows[i][&task][0];
@@ -1825,7 +1835,8 @@ fn summarize_marker_join(
                         .is_some_and(|(fork, exit)| {
                             *fork < event_sequence && event_sequence < *exit
                         })
-                    && let Some(Association::Associated(Some(turn))) = child_indexes[current]
+                    && let Some(Association::Associated(Some((turn, _, _)))) = child_indexes
+                        [current]
                         .get(&task)
                         .map(|index| index.classify(interval))
                 {
@@ -1850,7 +1861,7 @@ fn summarize_marker_join(
                         .get(&task)
                         .map(|index| index.classify(interval))
                     {
-                        Some(Association::Associated(Some(turn))) => Ok(turn),
+                        Some(Association::Associated(Some(operation))) => Ok(operation),
                         Some(Association::Associated(None)) => Err("unbound-or-failed-apply"),
                         Some(Association::Unattributed(Unattributed::Boundary)) => Err("boundary"),
                         Some(Association::Unattributed(Unattributed::OverlappingWindows)) => {
@@ -1863,13 +1874,24 @@ fn summarize_marker_join(
                     continue;
                 }
                 let item = match association {
-                    Ok(turn) => {
+                    Ok((turn, ordinal, sequence)) => {
                         if !count.assigned.contains_key(&(turn, hook))
                             && count.assigned.len() == MAX_JOIN_GROUPS
                         {
                             count.invalid = true;
                             continue;
                         }
+                        let operation = (turn, ordinal, sequence, hook);
+                        if !count.operations.contains_key(&operation)
+                            && count.operations.len() == MAX_JOIN_GROUPS
+                        {
+                            count.invalid = true;
+                            continue;
+                        }
+                        let item = count.operations.entry(operation).or_insert(0);
+                        *item = item
+                            .checked_add(1)
+                            .ok_or("supervisor operation count overflow")?;
                         count.assigned.entry((turn, hook)).or_insert(0)
                     }
                     Err(reason) => count.unmatched.entry(reason).or_insert(0),
@@ -1950,6 +1972,7 @@ fn summarize_marker_join(
                 "projection_overlap":"diagnostic child and descendant views can overlap each other and the primary assigned or unmatched counts; do not add them",
                 "marker_quality":match quality[i] {0=>"unqualified-live-attach",1=>"recorded-loss",_=>"not-recorded"},
                 "observed":counts[i].observed, "assigned":assigned, "unmatched":counts[i].unmatched,
+                "operations":counts[i].operations.iter().map(|((turn, ordinal, sequence, hook), count)| serde_json::json!({"turn":turn,"ordinal":ordinal,"snapshot_sequence":sequence,"hook":hook,"count":count})).collect::<Vec<_>>(),
                 "preexec_launch": {
                     "status": if correlated_children[i].is_empty() { "unavailable" } else { "partial" },
                     "identity_correlation":"unverified",
@@ -3087,6 +3110,12 @@ mod tests {
                     joined["assigned"],
                     serde_json::json!([{"turn":1,"hook":7,"count":1}])
                 );
+                assert_eq!(
+                    joined["operations"],
+                    serde_json::json!([
+                        {"turn":1,"ordinal":0,"snapshot_sequence":2,"hook":7,"count":1}
+                    ])
+                );
                 let result = summarize_with_binding(
                     &file,
                     target,
@@ -3731,7 +3760,7 @@ mod tests {
         let other_index = WindowIndex::new(join.windows[&other].clone());
         assert_eq!(
             target_index.classify(Interval { start: 20, end: 21 }),
-            Association::Associated(Some(1))
+            Association::Associated(Some((1, 0, 2)))
         );
         assert_eq!(
             other_index.classify(Interval { start: 20, end: 21 }),
