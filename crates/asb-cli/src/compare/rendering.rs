@@ -2593,9 +2593,13 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
     let partition = document
         .get("turn_observation_partition")
         .map(|value| {
-            render_turn_observation_partition(value, observed).unwrap_or_else(|| {
-                "<p>Turn observation partition unavailable or invalid.</p>".into()
-            })
+            render_turn_observation_partition(
+                value,
+                observed,
+                document.get("capture_quality"),
+                collector,
+            )
+            .unwrap_or_else(|| "<p>Turn observation partition unavailable or invalid.</p>".into())
         })
         .unwrap_or_default();
     let capture_consistency = match document["controller_consistency"]["status"].as_str() {
@@ -2610,7 +2614,12 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
     ))
 }
 
-fn render_turn_observation_partition(value: &Value, observed: u64) -> Option<String> {
+fn render_turn_observation_partition(
+    value: &Value,
+    observed: u64,
+    capture: Option<&Value>,
+    collector: &str,
+) -> Option<String> {
     use crate::measurements::turn_attribution::TURN_PARTITION_UNKNOWN;
     if value["schema_version"] != 1
         || value["status"] != "temporal-partition"
@@ -2623,6 +2632,32 @@ fn render_turn_observation_partition(value: &Value, observed: u64) -> Option<Str
         quality,
         "no-reported-loss" | "reported-loss" | "loss-unknown"
     ) {
+        return None;
+    }
+    let capture = capture?;
+    let counters: Option<Vec<u64>> = match collector {
+        "apparmor" => capture["transport_losses"]
+            .as_array()
+            .filter(|values| values.len() == 5)
+            .and_then(|values| values.iter().map(Value::as_u64).collect()),
+        "landlock" => [
+            "ring_buffer_drops",
+            "correlation_overflows",
+            "unmatched_entries",
+            "lifecycle_gaps",
+            "reader_truncations",
+        ]
+        .into_iter()
+        .map(|name| capture[name].as_u64())
+        .collect(),
+        _ => return None,
+    };
+    let expected_quality = match counters {
+        Some(counters) if counters.iter().all(|count| *count == 0) => "no-reported-loss",
+        Some(_) => "reported-loss",
+        None => "loss-unknown",
+    };
+    if quality != expected_quality {
         return None;
     }
     let unknown = value["unknown"].as_object()?;
@@ -2680,19 +2715,33 @@ fn turn_observation_partition_report_rejects_bad_totals_and_loss_claims() {
     let value = serde_json::json!({"schema_version":1,"status":"temporal-partition",
         "observed":2,"capture_loss":"no-reported-loss","unknown":unknown,
         "by_session_turn":[{"session":1,"turn":1,"events":1}]});
-    let html = render_turn_observation_partition(&value, 2).unwrap();
+    let capture = serde_json::json!({"transport_losses":[0,0,0,0,0]});
+    let html = render_turn_observation_partition(&value, 2, Some(&capture), "apparmor").unwrap();
     assert!(html.contains("Matched 1 of 2"));
     assert!(html.contains("not causal ownership"));
     assert!(html.contains("must not be added"));
     let mut bad = value.clone();
     bad["observed"] = 3.into();
-    assert!(render_turn_observation_partition(&bad, 2).is_none());
+    assert!(render_turn_observation_partition(&bad, 2, Some(&capture), "apparmor").is_none());
     bad = value.clone();
     bad["capture_loss"] = "reported-loss".into();
-    assert!(render_turn_observation_partition(&bad, 2).is_none());
+    assert!(render_turn_observation_partition(&bad, 2, Some(&capture), "apparmor").is_none());
     bad = value.clone();
     bad["unknown"]["missing-task-generation"] = 2.into();
-    assert!(render_turn_observation_partition(&bad, 2).is_none());
+    assert!(render_turn_observation_partition(&bad, 2, Some(&capture), "apparmor").is_none());
+    let lossy_capture = serde_json::json!({"transport_losses":[1,0,0,0,0]});
+    assert!(
+        render_turn_observation_partition(&value, 2, Some(&lossy_capture), "apparmor").is_none()
+    );
+    assert!(render_turn_observation_partition(&value, 2, None, "apparmor").is_none());
+    let landlock = serde_json::json!({"ring_buffer_drops":0,"correlation_overflows":0,
+        "unmatched_entries":0,"lifecycle_gaps":0,"reader_truncations":0});
+    assert!(render_turn_observation_partition(&value, 2, Some(&landlock), "landlock").is_some());
+    let mut bad_landlock = landlock;
+    bad_landlock["lifecycle_gaps"] = 1.into();
+    assert!(
+        render_turn_observation_partition(&value, 2, Some(&bad_landlock), "landlock").is_none()
+    );
 }
 
 fn render_phase_task_accounting(
