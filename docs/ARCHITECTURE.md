@@ -131,9 +131,9 @@ controller may retain them as `snapshot-controller-apply-receipt.json`; this
 is an unverified diagnostic, not a settlement receipt or evidence of controller
 custody, complete capture, operation identity, or turn attribution. Invalid,
 lost, truncated, unmatched, unclosed, or excessive observations make the
-diagnostic unavailable. The receiver currently drains only at settlement, so
-socket-buffer saturation can make even a shorter stream unavailable. Receipt
-failure does not invalidate or change the underlying replay.
+diagnostic unavailable. A bounded concurrent receiver reduces socket-buffer
+saturation, but cannot prevent loss when a producer outpaces it. Receipt failure
+does not invalidate or change the underlying replay.
 
 When a marker-enabled supervisor collector settles, ASB separately attempts
 to transfer bounded AppArmor and Landlock marker observations from the exact
