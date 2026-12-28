@@ -908,6 +908,7 @@ fn validate_tool_hook_diagnostic(value: &serde_json::Value) -> Option<serde_json
         "ambiguous",
         "active",
         "records",
+        "write_failed",
     ];
     let object = value.as_object()?;
     if object.len() != fields.len()
@@ -919,6 +920,7 @@ fn validate_tool_hook_diagnostic(value: &serde_json::Value) -> Option<serde_json
         || value["causal_ownership"] != "unknown"
         || value["process_generation"] != "unknown"
         || value["completeness"] != "unknown"
+        || !value["write_failed"].is_boolean()
     {
         return None;
     }
@@ -938,6 +940,8 @@ fn validate_tool_hook_diagnostic(value: &serde_json::Value) -> Option<serde_json
     if records.len() > 1024 || value["active"].as_u64()? > 1024 {
         return None;
     }
+    let mut active = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
     for record in records {
         let fields = record.as_object()?;
         if fields.len() != 3
@@ -953,6 +957,24 @@ fn validate_tool_hook_diagnostic(value: &serde_json::Value) -> Option<serde_json
         {
             return None;
         }
+        let operation = record["operation"].as_u64()?;
+        match record["kind"].as_str()? {
+            "before" if seen.insert(operation) => {
+                active.insert(operation);
+            }
+            "after" if active.remove(&operation) => (),
+            _ => return None,
+        }
+    }
+    if active.len() as u64 != value["active"].as_u64()? {
+        return None;
+    }
+    let accounted = (records.len() as u64)
+        .checked_add(value["dropped"].as_u64()?)?
+        .checked_add(value["invalid"].as_u64()?)?
+        .checked_add(value["ambiguous"].as_u64()?)?;
+    if accounted != value["observed"].as_u64()? {
+        return None;
     }
     Some(value.clone())
 }
@@ -1074,7 +1096,7 @@ mod tests {
             "clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
             "timestamp_origin":"adapter-callback-observed","causal_ownership":"unknown",
             "process_generation":"unknown","completeness":"unknown","observed":2,
-            "dropped":0,"invalid":0,"ambiguous":0,"active":0,"records":[
+            "dropped":0,"invalid":0,"ambiguous":0,"active":0,"write_failed":false,"records":[
                 {"kind":"before","operation":1,"timestamp_ns":1},
                 {"kind":"after","operation":1,"timestamp_ns":2}]});
         assert_eq!(
@@ -1100,6 +1122,18 @@ mod tests {
         assert!(super::validate_tool_hook_diagnostic(&bad).is_none());
         let mut bad = valid.clone();
         bad["records"][0]["operation"] = 0.into();
+        assert!(super::validate_tool_hook_diagnostic(&bad).is_none());
+        let mut bad = valid.clone();
+        bad["observed"] = 0.into();
+        assert!(super::validate_tool_hook_diagnostic(&bad).is_none());
+        let mut bad = valid.clone();
+        bad["write_failed"] = "no".into();
+        assert!(super::validate_tool_hook_diagnostic(&bad).is_none());
+        let mut bad = valid.clone();
+        bad["active"] = 1.into();
+        assert!(super::validate_tool_hook_diagnostic(&bad).is_none());
+        let mut bad = valid.clone();
+        bad["records"][1]["kind"] = "before".into();
         assert!(super::validate_tool_hook_diagnostic(&bad).is_none());
         assert!(
             super::ADAPTER

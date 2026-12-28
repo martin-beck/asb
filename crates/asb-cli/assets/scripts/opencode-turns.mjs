@@ -57,11 +57,18 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
   const hookKey = /^[0-9a-f]{64}$/.test(keyText || '') ? Buffer.from(keyText, 'hex') : undefined;
   const hookRecords = [], hookActive = new Map(), hookSeen = new Set();
   let hookObserved = 0, hookDropped = 0, hookInvalid = 0, hookAmbiguous = 0;
+  let hookWriteFailed = false;
+  let hookWritePending = false;
   const hookLimit = 1024, hookIncrement = value => Math.min(Number.MAX_SAFE_INTEGER, value + 1);
+  function ownDataValue(input, name) {
+    if (!input || typeof input !== 'object') return undefined;
+    const descriptor = Object.getOwnPropertyDescriptor(input, name);
+    return descriptor && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+  }
   function observeHook(kind, input) {
     try {
       hookObserved = hookIncrement(hookObserved);
-      const session = input?.sessionID, call = input?.callID;
+      const session = ownDataValue(input, 'sessionID'), call = ownDataValue(input, 'callID');
       if (!hookKey || typeof session !== 'string' || typeof call !== 'string'
           || !session || !call || Buffer.byteLength(session, 'utf8') > 256 || Buffer.byteLength(call, 'utf8') > 256) {
         hookInvalid = hookIncrement(hookInvalid); return;
@@ -79,9 +86,19 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
         hookActive.delete(id);
       }
       let time = null;
-      try { time = timestamp(); } catch { hookInvalid = hookIncrement(hookInvalid); }
+      try { time = timestamp(); } catch {}
       hookRecords.push({kind, operation:ordinal, timestamp_ns:time});
     } catch { hookInvalid = hookIncrement(hookInvalid); }
+    finally {
+      if (root && !hookWritePending) {
+        hookWritePending = true;
+        setImmediate(() => {
+          hookWritePending = false;
+          try { write(); }
+          catch { hookWriteFailed = true; }
+        });
+      }
+    }
   }
   function hookDocument() {
     return {schema_version:1, source:'opencode-tool-hook-callback-v1',
@@ -89,7 +106,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
       timestamp_origin:'adapter-callback-observed', causal_ownership:'unknown',
       process_generation:'unknown', completeness:'unknown', observed:hookObserved,
       dropped:hookDropped, invalid:hookInvalid, ambiguous:hookAmbiguous,
-      active:hookActive.size, records:hookRecords};
+      active:hookActive.size, records:hookRecords, write_failed:hookWriteFailed};
   }
   let root, active, valid = true, ended = false, finishes = 0;
   const turns = [], operations = [];

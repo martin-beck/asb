@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createTurnObserver } from '../assets/scripts/opencode-turns.mjs';
@@ -242,8 +242,43 @@ try {
   assert.equal(hookDocument.active, 0);
   assert.equal(hookDocument.completeness, 'unknown');
   assert.equal(hookDocument.causal_ownership, 'unknown');
+  assert.equal(hookDocument.write_failed, false);
+  assert.equal(hookDocument.observed, hookDocument.records.length + hookDocument.dropped + hookDocument.invalid + hookDocument.ambiguous);
   assert(!JSON.stringify(hookDocument).includes('private'));
   assert(!JSON.stringify(hookDocument).includes(key));
+
+  // Callbacks arriving after the final session event must still be persisted.
+  const latePath = join(root, 'hook-late.json');
+  const lateHooks = createTurnObserver(latePath, clock, () => time++, key, true);
+  lateHooks.event({event:{type:'session.created', properties:{info:{id:'root'}}}});
+  lateHooks.event({event:{type:'message.part.updated', properties:{part:{sessionID:'root', messageID:'m', type:'step-start'}}}});
+  lateHooks.event({event:{type:'message.part.updated', properties:{part:{sessionID:'root', messageID:'m', type:'step-finish', reason:'stop'}}}});
+  lateHooks.event({event:{type:'session.status', properties:{sessionID:'root', status:{type:'idle'}}}});
+  await lateHooks['tool.execute.before'](inputA);
+  await lateHooks['tool.execute.after'](inputA);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(JSON.parse(readFileSync(latePath, 'utf8')).tool_hook_diagnostic.observed, 2);
+  let getterCalls = 0;
+  await lateHooks['tool.execute.before']({get sessionID() { getterCalls++; return 's'; }, callID:'c'});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(getterCalls, 0);
+  assert.equal(JSON.parse(readFileSync(latePath, 'utf8')).tool_hook_diagnostic.invalid, 1);
+
+  // A transient publication failure never rejects the hook and is retained on recovery.
+  const failedPath = join(root, 'hook-failure.json');
+  const failed = createTurnObserver(failedPath, clock, () => time++, key, true);
+  failed.event({event:{type:'session.created', properties:{info:{id:'root'}}}});
+  failed.event({event:{type:'message.part.updated', properties:{part:{sessionID:'root', messageID:'m', type:'step-start'}}}});
+  const failureTemp = `${failedPath}.${process.pid}.tmp`;
+  mkdirSync(failureTemp);
+  await assert.doesNotReject(failed['tool.execute.before'](inputA));
+  await new Promise(resolve => setImmediate(resolve));
+  rmdirSync(failureTemp);
+  await failed['tool.execute.after'](inputA);
+  await new Promise(resolve => setImmediate(resolve));
+  const recovered = JSON.parse(readFileSync(failedPath, 'utf8')).tool_hook_diagnostic;
+  assert.equal(recovered.write_failed, true);
+  assert.equal(recovered.observed, 2);
 
   const noHookKeyPath = join(root, 'hook-no-key.json');
   const noHookKey = createTurnObserver(noHookKeyPath, clock, () => time++, undefined, true);
@@ -262,6 +297,7 @@ try {
   const overflowDocument = JSON.parse(readFileSync(overflowPath, 'utf8')).tool_hook_diagnostic;
   assert.equal(overflowDocument.records.length, 1024);
   assert.equal(overflowDocument.dropped, 1);
+  assert.equal(overflowDocument.observed, overflowDocument.records.length + overflowDocument.dropped + overflowDocument.invalid + overflowDocument.ambiguous);
 
   // OpenCode composes plugin hooks; the diagnostic never mutates replay inputs.
   for (const mode of ['record', 'replay']) {

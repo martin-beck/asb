@@ -404,8 +404,17 @@ Pi source and concurrent actual subprocess launches.
 For OpenCode, `ASB_OPENCODE_TOOL_HOOK_DIAGNOSTIC=1` enables bounded,
 best-effort observations of the plugin's tool-before and tool-after callbacks
 in the existing private `opencode-turns.json` summary. After validation, ASB
-retains it as private `measurements/opencode-tool-hook-diagnostic.json`; absent
+retains it under a unique private `measurements/opencode-tool-hook-diagnostic-*/diagnostic.json` name; absent
 measurements, missing summaries or publication errors can leave it unavailable.
+Each filename is unique to its publication and older files must not be treated
+as evidence for a later attempt. Once the first turn summary exists, callbacks
+schedule a coalesced update on the next event-loop iteration; a recovered write failure is marked in the
+diagnostic, while a final unrecovered failure can leave the last snapshot stale.
+Abrupt process termination before the scheduled update can also leave it stale.
+Only own data properties are read for callback IDs; accessors and unsupported
+callback layouts are counted invalid rather than invoked. Proxy property traps
+are not qualified. The installed plugin declaration describes string fields,
+but these synthetic tests do not establish the runtime object's behavior.
 It works independently
 of run, record or replay mode; replay hooks can describe replayed operations,
 not execution of the originally recorded tool. It records local ordinals and
