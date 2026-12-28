@@ -89,6 +89,7 @@ pub(super) static ADAPTER: StaticAdapter = StaticAdapter::new(
 .with_guest_artifact_answer(validate_guest_answer)
 .with_final_response_failure(super::terminal_refusal)
 .with_state_environment_vars(&["PI_CODING_AGENT_DIR"])
+.with_forwarded_invocation_environment_vars(&["ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC"])
 .with_execution_failure(execution_failure);
 
 fn final_response(output: &str, _: &Path) -> Option<String> {
@@ -794,6 +795,216 @@ handlers.agent_end({messages:[]});
 
     #[test]
     #[cfg(unix)]
+    fn pi_executor_entry_opt_in_reaches_record_only_without_replay() {
+        use crate::agents::AgentAdapter;
+        assert_eq!(
+            super::ADAPTER.forwarded_invocation_environment_vars(),
+            &["ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC"]
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn pi_executor_entry_summary_is_bounded_private_and_unverified() {
+        use crate::agents::{ArtifactFormat, ArtifactOwner, ArtifactSpec};
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-pi-entry-summary-")
+                .unwrap();
+        std::fs::write(root.join("extension.mjs"), super::SUMMARY_EXTENSION).unwrap();
+        std::fs::write(
+            root.join("diagnostic.mjs"),
+            include_str!("../../../assets/scripts/pi-executor-entry-diagnostic.mjs"),
+        )
+        .unwrap();
+        std::fs::write(root.join("test.mjs"), r#"
+import {createExecutorDiagnostic} from './diagnostic.mjs';
+const diagnostic = createExecutorDiagnostic(Buffer.from(process.env.ASB_PI_CALL_JOIN_KEY, 'hex'));
+diagnostic.activate();
+Object.defineProperty(globalThis, Symbol.for('asb.pi.executor-entry-diagnostic.v1'), {value:diagnostic.observer});
+const {default:extension} = await import('./extension.mjs');
+const handlers = {};
+extension({on(name, callback) { handlers[name] = callback; }});
+handlers.turn_start();
+handlers.tool_execution_start({toolCallId:'private-call',toolName:'bash',args:{secret:'private-argument'}});
+diagnostic.observer.observe('private-call');
+diagnostic.observer.observe('unknown-private-call');
+handlers.tool_execution_end({toolCallId:'private-call',toolName:'bash',result:'private-result'});
+handlers.turn_end({message:{role:'assistant',usage:{input:1,output:2,cacheRead:0,cacheWrite:0},content:[{type:'toolCall',id:'private-call'}]},toolResults:[{toolName:'bash',toolCallId:'private-call'}]});
+handlers.agent_end({messages:[]});
+"#).unwrap();
+        let spec = [ArtifactSpec {
+            namespace: "pi",
+            filename: "pi-summary.json",
+            format: ArtifactFormat::Json,
+        }];
+        let mut owner = ArtifactOwner::prepare(&root, &spec).unwrap();
+        let source = root.join("pi/pi-summary.json");
+        let key = "2a".repeat(32);
+        let output = std::process::Command::new("node")
+            .arg(root.join("test.mjs"))
+            .env("ASB_PI_SUMMARY_PATH", &source)
+            .env("ASB_PI_CALL_JOIN_KEY", &key)
+            .env("ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC", "1")
+            .env("ASB_NATIVE_MODE", "record")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let frozen = owner.freeze();
+        assert!(!frozen.error);
+        let text = std::str::from_utf8(frozen.bytes("pi-summary.json").unwrap()).unwrap();
+        for secret in [&key, "private-call", "private-argument", "private-result"] {
+            assert!(!text.contains(secret));
+        }
+        let summary: serde_json::Value = serde_json::from_str(text).unwrap();
+        let diagnostic = &summary["executor_entry_diagnostic"];
+        assert_eq!(diagnostic["status"], "unverified-diagnostic");
+        assert_eq!(diagnostic["causal_ownership"], "unknown");
+        assert_eq!(diagnostic["instrumented"], true);
+        assert_eq!(
+            diagnostic["entries"],
+            serde_json::json!([{"marker_operation":"tool-1","turn":1}])
+        );
+        assert_eq!(diagnostic["unmatched"], 1);
+        let settlement = owner.handoff_and_settle();
+        assert!(settlement.error.is_none());
+
+        // Duplicate executor IDs are ambiguous; never turn them into a join.
+        let script = std::fs::read_to_string(root.join("test.mjs"))
+            .unwrap()
+            .replace(
+                "diagnostic.observer.observe('unknown-private-call');",
+                "diagnostic.observer.observe('private-call');",
+            );
+        std::fs::write(root.join("test.mjs"), script).unwrap();
+        let duplicate = root.join("duplicate.json");
+        let output = std::process::Command::new("node")
+            .arg(root.join("test.mjs"))
+            .env("ASB_PI_SUMMARY_PATH", &duplicate)
+            .env("ASB_PI_CALL_JOIN_KEY", &key)
+            .env("ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC", "1")
+            .env("ASB_NATIVE_MODE", "record")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(duplicate).unwrap()).unwrap();
+        assert_eq!(
+            summary["executor_entry_diagnostic"]["entries"],
+            serde_json::json!([])
+        );
+        assert_eq!(summary["executor_entry_diagnostic"]["unmatched"], 2);
+
+        let script = std::fs::read_to_string(root.join("test.mjs"))
+            .unwrap()
+            .replace(
+                "diagnostic.observer.observe('private-call');\nhandlers.tool_execution_end",
+                "diagnostic.observer.observe(null);\nhandlers.tool_execution_end",
+            );
+        std::fs::write(root.join("loss.mjs"), script).unwrap();
+        let loss = root.join("loss.json");
+        let output = std::process::Command::new("node")
+            .arg(root.join("loss.mjs"))
+            .env("ASB_PI_SUMMARY_PATH", &loss)
+            .env("ASB_PI_CALL_JOIN_KEY", &key)
+            .env("ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC", "1")
+            .env("ASB_NATIVE_MODE", "record")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(loss).unwrap()).unwrap();
+        assert_eq!(
+            summary["executor_entry_diagnostic"]["entries"],
+            serde_json::json!([])
+        );
+        assert_eq!(summary["executor_entry_diagnostic"]["unknown"], 1);
+
+        for (requested, mode) in [("0", "record"), ("1", "replay")] {
+            let path = root.join(format!("disabled-{requested}-{mode}.json"));
+            let output = std::process::Command::new("node")
+                .arg(root.join("test.mjs"))
+                .env("ASB_PI_SUMMARY_PATH", &path)
+                .env("ASB_PI_CALL_JOIN_KEY", &key)
+                .env("ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC", requested)
+                .env("ASB_NATIVE_MODE", mode)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let summary: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert!(summary.get("executor_entry_diagnostic").is_none());
+        }
+
+        // A conflicting diagnostic getter is ignored without losing summary.
+        std::fs::write(root.join("throwing.mjs"), r#"
+Object.defineProperty(globalThis, Symbol.for('asb.pi.executor-entry-diagnostic.v1'), {get() { throw new Error('injected'); }});
+const {default:extension} = await import('./extension.mjs');
+const handlers = {}; extension({on(name, callback) { handlers[name] = callback; }});
+handlers.agent_end({messages:[]});
+"#).unwrap();
+        let path = root.join("throwing.json");
+        let output = std::process::Command::new("node")
+            .arg(root.join("throwing.mjs"))
+            .env("ASB_PI_SUMMARY_PATH", &path)
+            .env("ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC", "1")
+            .env("ASB_NATIVE_MODE", "record")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(summary.get("executor_entry_diagnostic").is_none());
+
+        // Even a conflicting nonconfigurable value cannot publish arbitrary
+        // strings through the diagnostic counters.
+        std::fs::write(root.join("malformed.mjs"), r#"
+Object.defineProperty(globalThis, Symbol.for('asb.pi.executor-entry-diagnostic.v1'), {value:{snapshot() { return {state:'active',records:[],dropped:'private-counter',unknown:0,errors:0}; }}});
+const {default:extension} = await import('./extension.mjs');
+const handlers = {}; extension({on(name, callback) { handlers[name] = callback; }});
+handlers.agent_end({messages:[]});
+"#).unwrap();
+        let path = root.join("malformed.json");
+        let output = std::process::Command::new("node")
+            .arg(root.join("malformed.mjs"))
+            .env("ASB_PI_SUMMARY_PATH", &path)
+            .env("ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC", "1")
+            .env("ASB_NATIVE_MODE", "record")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(!text.contains("private-counter"));
+        let summary: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(summary.get("executor_entry_diagnostic").is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn generated_summary_keeps_join_key_out_of_frozen_and_failed_handoff_evidence() {
         use crate::agents::{ArtifactFormat, ArtifactOwner, ArtifactSpec, FrozenArtifacts};
 
@@ -1101,6 +1312,8 @@ const semanticOperations = [];
 const proxyCallKeyText = process.env.ASB_PI_CALL_JOIN_KEY;
 delete process.env.ASB_PI_CALL_JOIN_KEY;
 const proxyCallKey = /^[0-9a-f]{64}$/.test(proxyCallKeyText || '') ? Buffer.from(proxyCallKeyText, 'hex') : undefined;
+const executorDiagnosticRequested = process.env.ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC === '1' && process.env.ASB_NATIVE_MODE === 'record';
+delete process.env.ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC;
 const proxyCallIdFormat = process.env.ASB_PI_CALL_ID_FORMAT;
 delete process.env.ASB_PI_CALL_ID_FORMAT;
 const MAX_SEMANTIC_OPERATIONS = 65536;
@@ -1257,6 +1470,51 @@ function publish(event) {
   const summary = { schema_version: 1, completed: true, steps, usage_complete: complete };
   summary.semantic_operations = semanticOperations;
   summary.semantic_markers = markerDocument();
+  // Only marker identities are persisted. Executor entry is unverified and
+  // does not establish process identity, asynchronous work or causality.
+  try {
+    const descriptor = executorDiagnosticRequested
+      ? Object.getOwnPropertyDescriptor(globalThis, Symbol.for('asb.pi.executor-entry-diagnostic.v1')) : undefined;
+    const diagnostic = descriptor && descriptor.configurable === false && descriptor.writable === false ? descriptor.value : undefined;
+    if (diagnostic && typeof diagnostic.snapshot === 'function') {
+      const observed = diagnostic.snapshot();
+      const {state, records, dropped, unknown, errors} = observed;
+      if (!Array.isArray(records) || records.length > MAX_MARKER_BINDINGS ||
+          !['unsupported','active'].includes(state) || (state === 'unsupported' && records.length !== 0) ||
+          ![dropped, unknown, errors].every(value => number(value) !== undefined)) throw new Error('invalid diagnostic');
+      const copiedRecords = [];
+      const length = records.length;
+      if (!Number.isSafeInteger(length) || length < 0 || length > MAX_MARKER_BINDINGS) throw new Error('invalid diagnostic');
+      for (let index = 0; index < length; index++) {
+        const digest = records[index];
+        if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) throw new Error('invalid diagnostic');
+        copiedRecords.push(digest);
+      }
+      const matches = new Map();
+      const usable = state === 'active' && dropped === 0 && unknown === 0 && errors === 0 && !markerOverflow && markerAnomalies === 0;
+      if (usable && proxyCallKey && markerBindingValid) for (const [id, candidates] of completedMarkerTools) {
+        if (candidates.length !== 1) continue;
+        const digest = nativeCallDigest({toolCallId:id});
+        if (!digest) continue;
+        matches.set(digest, matches.has(digest) ? null : candidates[0]);
+      }
+      const counts = new Map();
+      for (const digest of copiedRecords) counts.set(digest, (counts.get(digest) || 0) + 1);
+      const entries = [];
+      let unmatched = 0;
+      for (const digest of copiedRecords) {
+        const candidate = matches.get(digest);
+        if (!candidate || counts.get(digest) !== 1) { unmatched++; continue; }
+        entries.push({marker_operation:candidate.operation, turn:candidate.turn});
+      }
+      entries.sort((a,b) => a.turn-b.turn || Number(a.marker_operation.slice(5))-Number(b.marker_operation.slice(5)));
+      summary.executor_entry_diagnostic = {schema_version:1, source:'pi-bash-executor-entry',
+        status:'unverified-diagnostic', instrumented:state === 'active',
+        order:'canonical-marker-order-not-executor-sequence',
+        causal_ownership:'unknown', process_generation:'unknown', async_work:'unresolved',
+        entries, unmatched, dropped, unknown, errors};
+    }
+  } catch { /* Optional evidence must not change agent completion. */ }
   if (!markerBindingValid) markerBindings.length = 0;
   if (turnDestination && clockDomain) summary.semantic_marker_timing = markerTimingDocument();
   if (turnDestination && clockDomain) summary.turn_boundaries = turnDocument(true);
@@ -1513,6 +1771,10 @@ fn start_native_service(
         (
             "pi-native-transform.mjs",
             include_str!("../../../assets/scripts/pi-native-transform.mjs"),
+        ),
+        (
+            "pi-executor-entry-diagnostic.mjs",
+            include_str!("../../../assets/scripts/pi-executor-entry-diagnostic.mjs"),
         ),
         (
             "pi-fetch-diagnostic.mjs",

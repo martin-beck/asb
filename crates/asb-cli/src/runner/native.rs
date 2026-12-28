@@ -325,6 +325,9 @@ impl NativePlan<'_> {
             }
             Ok(())
         })?;
+        // The Pi entry probe is supported only by the isolated native
+        // snapshot recorder, never by the host-native execution path.
+        command.env_remove("ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC");
         // Adapter preparation may contribute a deterministic host event to the
         // same trace.  Open the append-only gate channel only after it has
         // finished, so a descriptor never races a truncating adapter write.
