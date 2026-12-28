@@ -2192,7 +2192,7 @@ fn pump_compressed(
             Err(error) => return Err(format!("cannot read collector capture: {error}")),
         }
     }
-    Ok(false)
+    Ok(*eof)
 }
 
 #[cfg(target_os = "linux")]
@@ -2243,6 +2243,42 @@ pub(super) mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn compressed_supervisor_capture_remains_drained_after_eof() {
+        let fixture = Fixture::new();
+        let mut file = File::create(fixture.path.join("compressed-eof")).unwrap();
+        let mut reader = &b"prefix-tail"[..];
+        let mut encoder = None;
+        let mut length = 0;
+        let mut eof = false;
+        for _ in 0..2 {
+            assert!(
+                pump_compressed(
+                    &mut reader,
+                    &mut file,
+                    &mut encoder,
+                    &mut length,
+                    &mut eof,
+                    1024,
+                    1024,
+                    None,
+                    6,
+                )
+                .unwrap()
+            );
+            assert!(eof);
+        }
+        encoder.as_mut().unwrap().try_finish().unwrap();
+        drop(encoder);
+        let stored = std::fs::read(fixture.path.join("compressed-eof")).unwrap();
+        let mut decoded = Vec::new();
+        crate::measurements::supervisor_stream::capture_reader(&stored[..], 6)
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, b"prefix-tail");
+    }
 
     #[test]
     fn compressed_supervisor_capture_round_trips_and_preserves_startup() {
