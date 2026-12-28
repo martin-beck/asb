@@ -189,6 +189,24 @@ pub(crate) use producer::with_supervisor_compression;
 pub(crate) enum SupervisorStreamRecord<'a> {
     Marker(&'a replay_marker::Marker),
     Hook(&'a SupervisorHookObservation),
+    Lifecycle(&'a SupervisorLifecycleObservation),
+}
+
+/// Collector-observed lifecycle identity; zero leader generation means unknown.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
+pub(crate) struct SupervisorLifecycleObservation {
+    pub sequence: u64,
+    pub fork: bool,
+    pub parent_pid: u32,
+    pub parent_tid: u32,
+    pub parent_generation: u64,
+    pub parent_leader_generation: u64,
+    pub child_pid: u32,
+    pub child_tid: u32,
+    pub child_generation: u64,
+    pub child_leader_generation: u64,
+    pub timestamp_ns: u64,
 }
 
 pub(crate) mod replay_marker;
@@ -1429,6 +1447,9 @@ impl SupervisorProjection {
                     }
                     SupervisorStreamRecord::Marker(marker) => {
                         supervisor_stream::marker(output, index as u8, marker)
+                    }
+                    SupervisorStreamRecord::Lifecycle(lifecycle) => {
+                        supervisor_stream::lifecycle(output, index as u8, lifecycle)
                     }
                 };
                 let totals = match *name {

@@ -26,6 +26,7 @@ pub(crate) fn supervisor_hook_stream(
     supervisor_mixed_stream(reader, target, |record| match record {
         measurements::SupervisorStreamRecord::Hook(event) => emit(event),
         measurements::SupervisorStreamRecord::Marker(_) => Ok(()),
+        measurements::SupervisorStreamRecord::Lifecycle(_) => Ok(()),
     })
 }
 
@@ -55,6 +56,51 @@ pub(crate) fn supervisor_mixed_stream(
             (emit.borrow_mut())(measurements::SupervisorStreamRecord::Hook(&observation))
         },
         |marker| (emit.borrow_mut())(measurements::SupervisorStreamRecord::Marker(marker)),
+        |sequence, fork, exit| {
+            let observation = if let Some(fork) = fork {
+                let parent_generation = fork.parent_start_boottime_ns.unwrap_or(0);
+                let child_generation = fork.child_start_boottime_ns.unwrap_or(0);
+                measurements::SupervisorLifecycleObservation {
+                    sequence,
+                    fork: true,
+                    parent_pid: fork.parent_tgid,
+                    parent_tid: fork.parent_tid,
+                    parent_generation,
+                    parent_leader_generation: if fork.parent_tgid == fork.parent_tid {
+                        parent_generation
+                    } else {
+                        0
+                    },
+                    child_pid: fork.child_tgid,
+                    child_tid: fork.child_tid,
+                    child_generation,
+                    child_leader_generation: if fork.child_tgid == fork.child_tid {
+                        child_generation
+                    } else {
+                        0
+                    },
+                    timestamp_ns: fork.fork_ns,
+                }
+            } else {
+                let exit = exit.ok_or("missing lifecycle record")?;
+                measurements::SupervisorLifecycleObservation {
+                    sequence,
+                    fork: false,
+                    parent_pid: 0,
+                    parent_tid: 0,
+                    parent_generation: 0,
+                    parent_leader_generation: 0,
+                    child_pid: exit.tgid,
+                    child_tid: exit.tid,
+                    child_generation: exit.start_boottime_ns,
+                    child_leader_generation: exit.process_start_boottime_ns,
+                    timestamp_ns: exit.exit_ns,
+                }
+            };
+            (emit.borrow_mut())(measurements::SupervisorStreamRecord::Lifecycle(
+                &observation,
+            ))
+        },
     )?;
     if stream.target.is_none_or(|receipt| {
         receipt.pid != target.pid
@@ -104,6 +150,7 @@ pub(crate) fn supervisor_marker_observations(
             Ok(())
         },
         |_| Ok(()),
+        |_, _, _| Ok(()),
     )?;
     if stream.target.is_none_or(|receipt| {
         receipt.pid != target.pid
