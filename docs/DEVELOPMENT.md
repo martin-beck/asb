@@ -389,6 +389,17 @@ coverage. It currently recognizes only the exact reviewed Pi 0.73.1 source;
 unsupported versions, a missing observation key or an unavailable summary may
 produce no diagnostic. The sorted marker matches do not establish execution
 order. Retained summaries are attempt-owned evidence, not report attribution.
+The same opt-in also records when Pi's built-in local bash operations return a
+child handle with a positive PID. The bounded summary matches only unique,
+loss-free executor and callback identities, and does not retain the PID,
+private call ID, command, or keyed digest. A child handle does not establish a
+successful exec, process generation, ordering, asynchronous ownership or
+collector attribution. Custom operations, other tools, unsupported Pi sources
+and replay are outside this witness. Overflow, missing IDs and observer errors
+leave launch matches unavailable. Run `node
+crates/asb-cli/tests/pi_executor_entry_diagnostic.mjs`; set `ASB_TEST_PI_ROOT`
+to the installed `@mariozechner` package directory to also exercise the pinned
+Pi source and concurrent actual subprocess launches.
 
 For OpenCode, `ASB_OPENCODE_TOOL_HOOK_DIAGNOSTIC=1` enables bounded,
 best-effort observations of the plugin's tool-before and tool-after callbacks
