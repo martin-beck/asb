@@ -1250,6 +1250,7 @@ class IsolatedSnapshot:
                                'causal_attribution':False}
         self.marker_fd=None
         self.marker_supervisor_pidfd=None
+        self.apply_receipt_channel=None
         self.marker_listener=None
         self.marker_socket_path=None
         self.marker_socket_identity=None
@@ -1383,8 +1384,18 @@ class IsolatedSnapshot:
                         except Exception:
                             observer_status='unavailable'
                     attempt=bytes.fromhex(self.task.attempt.removeprefix('asb-'))
-                    self.marker_readiness=controller_handshake(frame,self.marker_fd,peer,marker_deadline,
-                        attempt=attempt,observer_ready=observer_status == 'ready' and pinned is not None)
+                    receipt_sender=None
+                    if observer_status == 'ready' and pinned is not None:
+                        try:
+                            from asb_replay_kernel_marker import optional_receipt_pair
+                            self.apply_receipt_channel,receipt_sender=optional_receipt_pair()
+                        except OSError:self.apply_receipt_channel=None
+                    try:
+                        self.marker_readiness=controller_handshake(frame,self.marker_fd,peer,marker_deadline,
+                            attempt=attempt,observer_ready=observer_status == 'ready' and pinned is not None,
+                            receipt_descriptor=receipt_sender)
+                    finally:
+                        if receipt_sender is not None:receipt_sender.close()
                     self.marker_readiness['supervisor_collector']=observer_status if observer_status in ('ready','unavailable') else 'unavailable'
                     self.marker_readiness['supervisor']='peer-pidfd-pinned-unverified' if pinned is not None else 'unavailable'
                     if pinned is not None:self.marker_readiness['start_ticks']=pinned
@@ -1666,6 +1677,7 @@ class IsolatedSnapshot:
                 self.process=None
                 if not getattr(self,'_mount_ambiguous',False):self._remove()
         finally:
+            self._retain_apply_receipt()
             if getattr(self,'marker_listener',None) is not None:
                 self.marker_listener.close();self.marker_listener=None
             self._remove_marker_socket()
@@ -1680,6 +1692,19 @@ class IsolatedSnapshot:
                 (self.task.workspace.snapshot_storage/'freeze-control.sock').unlink(missing_ok=True)
                 self.freeze_server=self.freeze_thread=None
             self.log.close()
+
+    def _retain_apply_receipt(self):
+        channel=getattr(self,'apply_receipt_channel',None)
+        if channel is None:return
+        self.apply_receipt_channel=None
+        try:
+            from asb_replay_kernel_marker import receive_apply_receipt
+            data=json.dumps(receive_apply_receipt(channel),separators=(',',':'),sort_keys=True).encode('ascii')
+            fd=os.open(self.task.artifacts/'snapshot-controller-apply-receipt.json',
+                       os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,0o600)
+            with os.fdopen(fd,'wb') as output:output.write(data)
+        except Exception:pass
+        finally:channel.close()
 
     def interrupt(self):
         self.abort()
@@ -1696,6 +1721,7 @@ class IsolatedSnapshot:
                 ready=selector.select(600)
             if not ready or self.process.stdout.readline()!=b'SAVED\n':
                 raise ExecutionError('snapshot workspace did not settle; inspect snapshot-supervisor.log')
+            self._retain_apply_receipt()
             if self.replay:retain_replay_witness(self.task)
             if not deferred:
                 for index,path in enumerate(self.roots):

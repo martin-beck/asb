@@ -18,6 +18,132 @@ _MAX_LIBRARY_BYTES = 1024 * 1024
 _CONTROL_LIMIT = 256
 
 
+def optional_receipt_pair():
+    """Independent packet transport; caller retains ownership of both ends."""
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    left.setblocking(False)
+    right.setblocking(False)
+    return left, right
+
+
+def send_receipt_descriptor(channel, descriptor, deadline):
+    import array
+    _wait_channel(channel, deadline, write=True)
+    sent=channel.sendmsg([b'R'], [(socket.SOL_SOCKET,socket.SCM_RIGHTS,
+                                 array.array('i',[descriptor.fileno()]))],
+                         socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+    if sent != 1:raise OSError('receipt descriptor send incomplete')
+
+
+def receive_receipt_descriptor(channel, deadline):
+    import array
+    descriptors=array.array('i');received=[]
+    try:
+        _wait_channel(channel, deadline)
+        frame,ancillary,flags,_=channel.recvmsg(1,socket.CMSG_SPACE(descriptors.itemsize*8),
+                                                 socket.MSG_CMSG_CLOEXEC | socket.MSG_DONTWAIT)
+        valid=True
+        for level,kind,data in ancillary:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                if len(data)%descriptors.itemsize:valid=False
+                descriptors.frombytes(data[:len(data)-len(data)%descriptors.itemsize])
+                received.extend(descriptors.tolist());descriptors=array.array('i')
+            else:valid=False
+        if not valid or frame != b'R' or flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC) or len(received) != 1:
+            raise ValueError('invalid receipt descriptor frame')
+        descriptor=received.pop()
+        try:candidate=socket.socket(fileno=descriptor)
+        except BaseException:
+            os.close(descriptor);raise
+        try:
+            if candidate.family != socket.AF_UNIX or candidate.getsockopt(socket.SOL_SOCKET,socket.SO_TYPE) != socket.SOCK_SEQPACKET:
+                raise ValueError('receipt descriptor is not a Unix packet socket')
+            candidate.setblocking(False)
+            return candidate
+        except BaseException:
+            candidate.close();raise
+    finally:
+        for descriptor in received:os.close(descriptor)
+
+
+class ApplyReceiptSender:
+    """Best-effort packets. No packet or terminal frame proves completeness."""
+    def __init__(self, channel, limit=8192):
+        if type(limit) is not int or not 0 <= limit <= 8192:raise ValueError('invalid receipt limit')
+        self.channel=channel;self.limit=limit;self.sequence=0;self.dropped=0;self.closed=False
+
+    def observe(self, phase, alias, sequence, outcome=None):
+        if self.closed:return
+        match=_ALIAS.fullmatch(alias) if isinstance(alias,str) else None
+        ordinal=int(match.group(2)) if match else None
+        if ordinal is not None and ordinal > _MAX_SAFE_INTEGER:ordinal=None
+        if (phase not in ('begin','end') or type(sequence) is not int or not 1 <= sequence <= _MAX_SAFE_INTEGER
+                or (phase == 'begin' and outcome is not None)
+                or (phase == 'end' and outcome not in ('completed','failed'))):
+            raise ValueError('invalid apply receipt event')
+        self.sequence+=1
+        if self.sequence > self.limit:self.dropped+=1;return
+        frame=f'E {self.sequence} {phase} {sequence} {ordinal if ordinal is not None else "-"} {outcome or "-"}\n'.encode('ascii')
+        try:
+            if self.channel.send(frame,socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) != len(frame):self.dropped+=1
+        except OSError:self.dropped+=1
+
+    def finish(self):
+        if self.closed:return
+        self.closed=True
+        frame=f'END {self.sequence} {self.dropped}\n'.encode('ascii')
+        try:self.channel.send(frame,socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+        except OSError:pass
+        self.channel.close()
+
+    def abort(self):
+        if not self.closed:
+            self.closed=True
+            self.channel.close()
+
+
+def receive_apply_receipt(channel, *, limit=8192):
+    """Read available packets without waiting; absent end, loss or errors are unavailable."""
+    if type(limit) is not int or not 0 <= limit <= 8192:raise ValueError('invalid receipt limit')
+    events=[];active={};seen=set();invalid=False;terminal=None;previous=0;eof=False;packets=0
+    while packets <= limit:
+        try:frame,_,flags,_=channel.recvmsg(256,0,socket.MSG_DONTWAIT)
+        except BlockingIOError:break
+        except OSError:invalid=True;break
+        if not frame:eof=True;break
+        packets+=1
+        if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or terminal is not None:
+            invalid=True;continue
+        match=re.fullmatch(rb'E ([1-9][0-9]{0,15}) (begin|end) ([1-9][0-9]{0,15}) (-|0|[1-9][0-9]{0,15}) (-|completed|failed)\n',frame)
+        if match:
+            index=int(match.group(1));phase=match.group(2).decode('ascii');sequence=int(match.group(3))
+            ordinal=None if match.group(4)==b'-' else int(match.group(4));outcome=None if match.group(5)==b'-' else match.group(5).decode('ascii')
+            if (index != previous+1 or index > limit or sequence > _MAX_SAFE_INTEGER
+                    or ordinal is not None and ordinal > _MAX_SAFE_INTEGER
+                    or phase == 'begin' and (outcome is not None or sequence in seen)
+                    or phase == 'end' and (outcome is None or sequence not in active or active[sequence] != ordinal)):
+                invalid=True;continue
+            previous=index
+            if phase == 'begin':seen.add(sequence);active[sequence]=ordinal
+            else:del active[sequence]
+            events.append({'phase':phase,'snapshot_sequence':sequence,'ordinal_candidate':ordinal,'outcome':outcome})
+            continue
+        end=re.fullmatch(rb'END (0|[1-9][0-9]{0,15}) (0|[1-9][0-9]{0,15})\n',frame)
+        if end:terminal=(int(end.group(1)),int(end.group(2)))
+        else:invalid=True
+    # Read once more for EOF even when the terminal is the last allowed packet.
+    if not eof and packets == limit+1:
+        try:
+            frame,_,_,_=channel.recvmsg(1,0,socket.MSG_DONTWAIT)
+            eof=not frame
+        except (BlockingIOError,OSError):pass
+    complete=not invalid and eof and terminal == (previous,0) and not active
+    return {'schema_version':1,'status':'observed-unverified' if complete else 'unavailable',
+            'origin':'unverified','completeness':'unverified','causal_attribution':False,
+            'events':events if complete else [],'received':len(events),
+            'terminal_received':terminal is not None,'unmatched_begins':len(active)}
+
+
 def _seal_constants():
     # Linux UAPI values are stable even when Python was built without the
     # corresponding fcntl constants; unsupported kernels still reject them.
@@ -254,7 +380,7 @@ def _send_frame(channel, frame, deadline):
     finally:raw.close()
 
 
-def supervisor_handshake(channel, deadline):
+def supervisor_handshake(channel, deadline, receipt_sink=None):
     """Pause before handler creation; only ENABLE installs the marker.
 
     Device/inode values are candidates until the controller independently
@@ -268,6 +394,16 @@ def supervisor_handshake(channel, deadline):
         send_marker_descriptor(channel, fd, deadline)
         _send_frame(channel, f'MARKER:{info.st_dev}:{info.st_ino}:{os.getpid()}\n'.encode('ascii'), deadline)
         request = read_control_frame(channel, deadline).decode('ascii')
+        if re.fullmatch(r'RECEIPT:[0-9a-f]{32}\n', request):
+            receipt=receive_receipt_descriptor(channel,deadline)
+            attempt=bytes.fromhex(request[8:40])
+            try:
+                marker=ReplayKernelMarker(fd,attempt) if any(attempt) else None
+                if marker is not None and receipt_sink is not None:
+                    receipt_sink.append(ApplyReceiptSender(receipt));receipt=None
+                return marker
+            finally:
+                if receipt is not None:receipt.close()
         if request == 'DISABLE\n':return None
         if re.fullmatch(r'ENABLE:[0-9a-f]{32}\n', request):
             attempt = bytes.fromhex(request[7:39])
@@ -283,7 +419,7 @@ def supervisor_handshake(channel, deadline):
     return None
 
 
-def controller_handshake(frame, fd, channel, deadline, *, attempt=None, observer_ready=False):
+def controller_handshake(frame, fd, channel, deadline, *, attempt=None, observer_ready=False, receipt_descriptor=None):
     """Send a decision after caller verifies peer, inode, and observer readiness.
 
     A ready observer provides only unqualified live-attach evidence. The
@@ -297,7 +433,11 @@ def controller_handshake(frame, fd, channel, deadline, *, attempt=None, observer
     enabled = (status == 'claimed-inode-matches' and observer_ready is True
                and type(attempt) is bytes and len(attempt) == 16 and any(attempt))
     try:
-        _send_frame(channel, b'ENABLE:' + attempt.hex().encode('ascii') + b'\n' if enabled else b'DISABLE\n', deadline)
+        if enabled and receipt_descriptor is not None:
+            _send_frame(channel,b'RECEIPT:'+attempt.hex().encode('ascii')+b'\n',deadline)
+            send_receipt_descriptor(channel,receipt_descriptor,deadline)
+        else:
+            _send_frame(channel, b'ENABLE:' + attempt.hex().encode('ascii') + b'\n' if enabled else b'DISABLE\n', deadline)
     except Exception:
         try:channel.shutdown(socket.SHUT_RDWR)
         except OSError:pass

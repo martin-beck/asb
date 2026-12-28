@@ -409,7 +409,7 @@ class SnapshotReplay:
     the actual application mechanism. This protocol is an offline prototype.
     """
     def __init__(self, boundaries, apply, order_wait_seconds=REPLAY_ORDER_WAIT_SECONDS, finalize=None, boundary=None,
-                 after_apply=None, witness=None, kernel_marker=None):
+                 after_apply=None, witness=None, kernel_marker=None, apply_receipt=None):
         self.boundaries = list(boundaries)
         if any(not isinstance(item, tuple) or len(item) != 2 or
                not isinstance(item[0], str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', item[0]) or
@@ -428,6 +428,7 @@ class SnapshotReplay:
         self.witness_failures = 0
         self.kernel_marker = kernel_marker
         self.kernel_marker_failures = 0
+        self.apply_receipt = apply_receipt
         self.order_wait_seconds = order_wait_seconds
         self.position = 0
         self.waiting = {}
@@ -457,6 +458,14 @@ class SnapshotReplay:
             try:self.kernel_marker.close()
             except Exception:pass
             self.kernel_marker = None
+
+    def _apply_receipt(self, phase, alias, sequence, outcome=None):
+        if self.apply_receipt is not None:
+            try:self.apply_receipt.observe(phase,alias,sequence,outcome)
+            except Exception:
+                try:self.apply_receipt.abort()
+                except Exception:pass
+                self.apply_receipt=None
 
     def marker(self, action, alias, process=None, thread=None):
         with self.changed:
@@ -490,14 +499,17 @@ class SnapshotReplay:
                         _replay_progress(self.position,'apply-start',frozen-started)
                         self._witness('begin', alias, sequence)
                         self._kernel_marker('begin', alias, sequence)
+                        self._apply_receipt('begin', alias, sequence)
                         try:
                             self.apply(sequence)
                         except BaseException:
+                            self._apply_receipt('end', alias, sequence, 'failed')
                             self._kernel_marker('end', alias, sequence, 'failed')
                             self._witness('end', alias, sequence, 'failed')
                             raise
                         self._kernel_marker('end', alias, sequence, 'completed')
                         self._witness('end', alias, sequence, 'completed')
+                        self._apply_receipt('end', alias, sequence, 'completed')
                         if self.after_apply is not None:self.after_apply(guard)
                         if guard is not None:guard.check()
                         applied = time.monotonic_ns()
