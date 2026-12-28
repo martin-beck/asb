@@ -342,7 +342,6 @@ pub(super) fn verify_report(
     verify_report_with_analysis(directory, manifest, inventory, None)
 }
 
-#[cfg(test)]
 pub(super) fn verify_report_with_analysis(
     directory: &Path,
     manifest: &Value,
@@ -364,7 +363,6 @@ pub(super) fn verify_report_with_analysis(
     verify_report_with_snapshots(directory, manifest, inventory, analysis, &documents)
 }
 
-#[cfg(test)]
 pub(super) fn verify_report_with_snapshots(
     directory: &Path,
     manifest: &Value,
