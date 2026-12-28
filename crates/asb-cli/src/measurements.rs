@@ -190,6 +190,7 @@ pub(crate) enum SupervisorStreamRecord<'a> {
     Marker(&'a replay_marker::Marker),
     Launch(&'a replay_marker::Launch),
     ChildLaunch(&'a replay_marker::ChildLaunch),
+    LaunchNonce(&'a replay_marker::LaunchNonce),
     Hook(&'a SupervisorHookObservation),
     Lifecycle(&'a SupervisorLifecycleObservation),
 }
@@ -1455,6 +1456,9 @@ impl SupervisorProjection {
                     }
                     SupervisorStreamRecord::ChildLaunch(child) => {
                         supervisor_stream::child_launch(output, index as u8, child)
+                    }
+                    SupervisorStreamRecord::LaunchNonce(nonce) => {
+                        supervisor_stream::launch_nonce(output, index as u8, nonce)
                     }
                     SupervisorStreamRecord::Lifecycle(lifecycle) => {
                         supervisor_stream::lifecycle(output, index as u8, lifecycle)

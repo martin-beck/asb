@@ -463,9 +463,11 @@ class SnapshotServiceTest(unittest.TestCase):
                                     (0x0123456789abcdef,0x123456789abcdef0,3,5,2),
                                     (0x0123456789abcdef,0x123456789abcdef0,0,6,3)])
             launches=[];marker._launch_marker=lambda *args:launches.append(args)
-            marker.observe_launch('opencode-3',5,42,123)
+            nonces=[];marker._parent_nonce=lambda *args:nonces.append(args)
+            marker.observe_launch('opencode-3',5,42,123,456)
             self.assertEqual(launches,[(0x0123456789abcdef,0x123456789abcdef0,3,5,42,123)])
-            for args in [('pi-1',0,42,123),('pi-1',2,0,123),('pi-1',2,42,0),('bad',2,42,123)]:
+            self.assertEqual(nonces,[(0x0123456789abcdef,0x123456789abcdef0,3,5,456)])
+            for args in [('pi-1',0,42,123,1),('pi-1',2,0,123,1),('pi-1',2,42,0,1),('bad',2,42,123,1),('pi-1',2,42,123,0)]:
                 with self.assertRaises(ValueError):marker.observe_launch(*args)
             for args in [('begin','pi-01',2,None),('begin','other-1',2,None),
                          ('begin','pi-1',0,None),('end','pi-1',2,None),
@@ -2531,9 +2533,12 @@ class SnapshotServiceTest(unittest.TestCase):
         observations=[]
         class Marker:
             def observe(self,*args):observations.append(('apply',args))
-            def observe_launch(self,alias,sequence,pid,ticks):
+            def observe_launch(self,alias,sequence,pid,ticks,nonce):
+                self.assert_nonce(nonce)
                 self.assert_live(pid,ticks)
                 observations.append(('launch',(alias,sequence,pid,ticks)))
+            def assert_nonce(self,nonce):
+                if not 0 < nonce <= 0xffffffffffffffff:raise AssertionError('missing nonce')
             def assert_live(self,pid,ticks):
                 with open(f'/proc/{pid}/stat',encoding='ascii') as stream:
                     self_ticks=int(stream.read().rsplit(')',1)[1].split()[19])
@@ -2607,8 +2612,8 @@ class SnapshotServiceTest(unittest.TestCase):
             root=Path(directory); output=root/'marker'; library=root/'marker.so'
             source=root/'marker.c'
             source.write_text('#include <stdlib.h>\n#include <stdio.h>\n'
-                              'void asb_replay_child_marker(unsigned long a,unsigned long b,unsigned long c,unsigned long d) '
-                              '{FILE *f=fopen(getenv("ASB_TEST_MARKER"),"w");if(f)fclose(f);}\n')
+                              'void asb_replay_child_marker(unsigned long a,unsigned long b,unsigned long c,unsigned long d,unsigned long nonce) '
+                              '{FILE *f=fopen(getenv("ASB_TEST_MARKER"),"w");if(f){fprintf(f,"%lu",nonce);fclose(f);}}\n')
             subprocess.run(['cc','-shared','-fPIC',str(source),'-o',str(library)],check=True)
             marker_fd=os.open(library,os.O_RDONLY | os.O_CLOEXEC)
             try:
@@ -2624,7 +2629,8 @@ class SnapshotServiceTest(unittest.TestCase):
                                              stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                     child.close();os.close(error_write)
                     try:
-                        witness=asb_snapshot_service._launch_rendezvous(parent,process.pid,os.urandom(16))
+                        challenge=bytes.fromhex('0123456789abcdef0123456789abcdef')
+                        witness=asb_snapshot_service._launch_rendezvous(parent,process.pid,challenge)
                         self.assertIsNotNone(witness)
                         _,pidfd=witness
                         os.close(pidfd)
@@ -2633,6 +2639,8 @@ class SnapshotServiceTest(unittest.TestCase):
                         parent.close();os.close(error_read)
                     self.assertEqual(process.wait(timeout=5),0)
                     self.assertEqual(output.exists(),expected)
+                    if expected:
+                        self.assertEqual(output.read_text(),str(int.from_bytes(challenge[:8],'big')))
             finally:os.close(marker_fd)
 
     @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
@@ -2660,7 +2668,7 @@ class SnapshotServiceTest(unittest.TestCase):
             applier=SnapshotApplier(store,workspace,[sys.executable,'-c',
                 'from pathlib import Path; Path('+repr(str(output))+').touch()'])
             seen=[]
-            def slow_marker(_context,_sequence,pid,_ticks):
+            def slow_marker(_context,_sequence,pid,_ticks,_nonce):
                 time.sleep(2.5)
                 seen.append(output.exists())
                 # The child may already have executed, but its pidfd stays open

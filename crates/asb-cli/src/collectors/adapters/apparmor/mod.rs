@@ -28,6 +28,7 @@ pub(crate) fn supervisor_hook_stream(
         measurements::SupervisorStreamRecord::Marker(_) => Ok(()),
         measurements::SupervisorStreamRecord::Launch(_) => Ok(()),
         measurements::SupervisorStreamRecord::ChildLaunch(_) => Ok(()),
+        measurements::SupervisorStreamRecord::LaunchNonce(_) => Ok(()),
         measurements::SupervisorStreamRecord::Lifecycle(_) => Ok(()),
     })
 }
@@ -105,6 +106,7 @@ pub(crate) fn supervisor_mixed_stream(
         },
         |launch| (emit.borrow_mut())(measurements::SupervisorStreamRecord::Launch(launch)),
         |child| (emit.borrow_mut())(measurements::SupervisorStreamRecord::ChildLaunch(child)),
+        |nonce| (emit.borrow_mut())(measurements::SupervisorStreamRecord::LaunchNonce(nonce)),
     )?;
     if stream.target.is_none_or(|receipt| {
         receipt.pid != target.pid
@@ -120,7 +122,8 @@ pub(crate) fn supervisor_mixed_stream(
     };
     Ok(
         serde_json::json!({"status":"observed", "quality":stream.replay_marker_status,
-        "hook_quality":hook_quality, "hook_totals":counts.json()}),
+        "hook_quality":hook_quality, "hook_totals":counts.json(),
+        "clock_ticks_per_second":stream.target.map(|target| target.ticks_per_second)}),
     )
 }
 
@@ -155,6 +158,7 @@ pub(crate) fn supervisor_marker_observations(
         },
         |_| Ok(()),
         |_, _, _| Ok(()),
+        |_| Ok(()),
         |_| Ok(()),
         |_| Ok(()),
     )?;
@@ -307,28 +311,28 @@ const PROBE_LOSS_SCOPE_PARTIAL: &str = "Kernel kprobe and kretprobe misses are n
 const PROBE_LOSS_SCOPE_REVIEWED: &str = "Kernel probe misses and callback quiescence are not independently accounted; zero transport losses do not establish complete capture.";
 fn probe_mechanism(version: u16) -> Option<(&'static str, &'static str)> {
     match version {
-        15 | 21 | 25 | 28 | 31 => Some(("sched_prepare_exec", "ordinary-kprobe")),
+        15 | 21 | 25 | 28 | 31 | 34 => Some(("sched_prepare_exec", "ordinary-kprobe")),
         16 | 22 => Some(("begin_new_exec", "kprobe-multi")),
-        18 | 23 | 26 | 29 | 32 => Some(("begin_new_exec", "ordinary-kprobe")),
+        18 | 23 | 26 | 29 | 32 | 35 => Some(("begin_new_exec", "ordinary-kprobe")),
         _ => None,
     }
 }
 
 #[test]
 fn supervisor_wire_versions_report_their_actual_probe_mechanisms() {
-    for version in [25, 28, 31] {
+    for version in [25, 28, 31, 34] {
         assert_eq!(
             probe_mechanism(version),
             Some(("sched_prepare_exec", "ordinary-kprobe"))
         );
     }
-    for version in [26, 29, 32] {
+    for version in [26, 29, 32, 35] {
         assert_eq!(
             probe_mechanism(version),
             Some(("begin_new_exec", "ordinary-kprobe"))
         );
     }
-    for version in [24, 27, 30] {
+    for version in [24, 27, 30, 33] {
         assert_eq!(probe_mechanism(version), None);
     }
 }

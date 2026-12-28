@@ -124,8 +124,26 @@ struct replay_child {
     __u64 generation, leader_generation, monotonic_ns;
     __u32 pid, tid;
 };
+struct replay_nonce { __u64 tag, version, attempt_hi, attempt_lo, ordinal, operation, nonce; __u64 generation, leader_generation, monotonic_ns; __u32 pid, tid; };
+SEC("uprobe") int BPF_KPROBE(apparmor_replay_parent_nonce, __u64 hi, __u64 lo,
+                             __u64 ordinal, __u64 operation, __u64 nonce)
+{
+    struct lifetime actor = {};
+    if (!custody(&actor) || !nonce) return 0;
+    struct task_struct *task = (void *)bpf_get_current_task_btf();
+    __u64 generation = BPF_CORE_READ(task, start_boottime);
+    __u64 leader = BPF_CORE_READ(task, group_leader, start_boottime);
+    if (!generation || !leader) { LOSS(lifecycle_gaps); return 0; }
+    struct replay_nonce *proof = bpf_ringbuf_reserve(&events, sizeof(*proof), 0);
+    if (!proof) { LOSS(ring_drops); return 0; }
+    proof->tag=0x41534250ULL; proof->version=1; proof->attempt_hi=hi; proof->attempt_lo=lo;
+    proof->ordinal=ordinal; proof->operation=operation; proof->nonce=nonce;
+    proof->generation=generation; proof->leader_generation=leader;
+    proof->monotonic_ns=bpf_ktime_get_ns(); proof->pid=actor.tgid; proof->tid=(__u32)bpf_get_current_pid_tgid();
+    bpf_ringbuf_submit(proof, 0); return 0;
+}
 SEC("uprobe") int BPF_KPROBE(apparmor_replay_child, __u64 hi, __u64 lo,
-                             __u64 ordinal, __u64 operation)
+                             __u64 ordinal, __u64 operation, __u64 nonce)
 {
     struct lifetime actor = {};
     if (!custody(&actor)) return 0;
@@ -139,7 +157,17 @@ SEC("uprobe") int BPF_KPROBE(apparmor_replay_child, __u64 hi, __u64 lo,
     event->ordinal=ordinal; event->operation=operation; event->generation=generation;
     event->leader_generation=leader; event->monotonic_ns=bpf_ktime_get_ns();
     event->pid=actor.tgid; event->tid=(__u32)bpf_get_current_pid_tgid();
-    bpf_ringbuf_submit(event, 0); return 0;
+    bpf_ringbuf_submit(event, 0);
+    if (nonce) {
+        struct replay_nonce *proof = bpf_ringbuf_reserve(&events, sizeof(*proof), 0);
+        if (!proof) { LOSS(ring_drops); return 0; }
+        proof->tag=0x4153424eULL; proof->version=1; proof->attempt_hi=hi; proof->attempt_lo=lo;
+        proof->ordinal=ordinal; proof->operation=operation; proof->nonce=nonce;
+        proof->generation=generation; proof->leader_generation=leader;
+        proof->monotonic_ns=bpf_ktime_get_ns(); proof->pid=actor.tgid; proof->tid=(__u32)bpf_get_current_pid_tgid();
+        bpf_ringbuf_submit(proof, 0);
+    }
+    return 0;
 }
 SEC("uprobe") int BPF_KPROBE(apparmor_replay_launch, __u64 attempt_hi, __u64 attempt_lo,
                              __u64 ordinal, __u64 operation, __u64 child_pid, __u64 child_ticks)

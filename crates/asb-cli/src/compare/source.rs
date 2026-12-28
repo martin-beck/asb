@@ -3591,6 +3591,7 @@ pub(super) fn attach_supervisor_run_observation(
                 "direct_child_temporal",
                 "preexec_launch",
                 "replay_descendants",
+                "acknowledged_replay_child",
             ]
             .iter()
             .all(|key| {
@@ -3653,6 +3654,26 @@ pub(super) fn attach_supervisor_run_observation(
                     })
                 })
             });
+            let acknowledged_subset_valid =
+                join.get("acknowledged_replay_child").is_none_or(|child| {
+                    let Some(rows) = child["assigned"].as_array() else {
+                        return false;
+                    };
+                    rows.iter().all(|row| {
+                        join["preexec_launch"]["assigned"]
+                            .as_array()
+                            .is_some_and(|parent| {
+                                parent.iter().any(|candidate| {
+                                    candidate["turn"] == row["turn"]
+                                        && candidate["hook"] == row["hook"]
+                                        && candidate["count"]
+                                            .as_u64()
+                                            .zip(row["count"].as_u64())
+                                            .is_some_and(|(available, count)| count <= available)
+                                })
+                            })
+                    })
+                });
             if !current_attempt
                 || !collector_valid
                 || !totals_valid
@@ -3660,6 +3681,7 @@ pub(super) fn attach_supervisor_run_observation(
                 || !operations_valid
                 || !apply_receipt_valid
                 || !child_valid
+                || !acknowledged_subset_valid
                 || !identity_valid
             {
                 value["replay_apply_observation"] = serde_json::json!({"status":"unavailable","reason":"current replay identity or turn binding unavailable"});
@@ -4856,6 +4878,25 @@ mod landlock_qualification_tests {
                 .get_mut("apparmor-supervisor-session-temporal")
                 .unwrap()["replay_apply_observation"]["preexec_launch"] = serde_json::json!({"status":if invalid == 4 {"unavailable"} else {"partial"},
                     "assigned":[{"turn":if invalid == 1 {2} else {1},"hook":if invalid == 2 {8} else {7},"count":if invalid == 3 {2} else {1}}]});
+            attach_supervisor_run_observation(&run, &mut child);
+            assert_eq!(
+                child["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],
+                if invalid == 0 {
+                    "partial"
+                } else {
+                    "unavailable"
+                }
+            );
+        }
+        for invalid in 0..3 {
+            let mut child = initial.clone();
+            let join = &mut child
+                .get_mut("apparmor-supervisor-session-temporal")
+                .unwrap()["replay_apply_observation"];
+            if invalid != 1 {
+                join["preexec_launch"] = serde_json::json!({"status":"partial","assigned":[{"turn":1,"hook":7,"count":1}]});
+            }
+            join["acknowledged_replay_child"] = serde_json::json!({"status":"partial","assigned":[{"turn":1,"hook":7,"count":if invalid == 2 {2} else {1}}]});
             attach_supervisor_run_observation(&run, &mut child);
             assert_eq!(
                 child["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],

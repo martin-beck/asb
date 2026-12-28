@@ -3154,8 +3154,29 @@ fn render_streamed_apply_observation(value: &Value) -> String {
             }
             Some(_) => return None,
         };
+        let qualified = match value.get("acknowledged_replay_child") {
+            None => String::new(),
+            Some(child) if child["status"] == "unavailable" => {
+                "<p>Generation-matched replay child observations are unavailable.</p>".into()
+            }
+            Some(child) if child["status"] == "partial" => {
+                let mut rows = String::new();
+                for item in child["assigned"].as_array()? {
+                    rows.push_str(&format!(
+                        "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
+                        item["turn"].as_u64()?,
+                        item["hook"].as_u64()?,
+                        item["count"].as_u64()?
+                    ));
+                }
+                format!(
+                    "<h5>Acknowledged replay child observations</h5><p>The collector-local child matches a pidfd-backed acknowledged snapshot-apply launch by nonce, fork order, and start tick. These are observations during replay apply, not original agent-tool execution, proof of successful exec, causal ownership, or complete coverage. Counts overlap other views.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+                )
+            }
+            Some(_) => return None,
+        };
         Some(format!(
-            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}; recorded hook loss: {hook_loss}. Matches are temporal observations, not causal ownership; coverage is incomplete. Child and descendant diagnostic views can overlap each other and the primary assigned or unmatched counts; do not add them.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>{operations}{receipt}{child}{replay_child}{descendants}"
+            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}; recorded hook loss: {hook_loss}. Matches are temporal observations, not causal ownership; coverage is incomplete. Child and descendant diagnostic views can overlap each other and the primary assigned or unmatched counts; do not add them.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>{operations}{receipt}{child}{replay_child}{descendants}{qualified}"
         ))
     }
     checked(value).unwrap_or_else(|| {

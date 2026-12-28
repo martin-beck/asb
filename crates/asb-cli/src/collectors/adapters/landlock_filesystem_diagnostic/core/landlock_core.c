@@ -39,7 +39,7 @@
 #define ROOT_SLOT 0U
 #define HOOK_COUNT 33U
 #define FALLBACK_COUNT 5U
-#define MAX_LINKS (8U + (HOOK_COUNT + FALLBACK_COUNT) * 2U)
+#define MAX_LINKS (10U + (HOOK_COUNT + FALLBACK_COUNT) * 2U)
 #define DRAIN_BUDGET_NS (120ULL * 1000000000ULL)
 #define RING_MIN_BYTES (1U << 20)
 #define RING_PREFERRED_BYTES (1U << 25)
@@ -155,7 +155,7 @@ static uint64_t monotonic_ns(void) {
 static int emit(uint16_t kind, const void *body, uint32_t size) {
   uint64_t timestamp = monotonic_ns();
   if (!timestamp) return -1;
-  struct header h = { MAGIC, replay_marker_mode ? 9 : VERSION, kind, sizeof(h) + size, 0, ++sequence, timestamp };
+  struct header h = { MAGIC, replay_marker_mode ? 10 : VERSION, kind, sizeof(h) + size, 0, ++sequence, timestamp };
   return fwrite(&h, sizeof(h), 1, stdout) == 1 &&
     (!size || fwrite(body, size, 1, stdout) == 1) && !ferror(stdout) ? 0 : -1;
 }
@@ -163,6 +163,8 @@ static int receive(void *ctx, void *data, size_t size) {
   struct reader *reader = ctx;
   uint64_t tag = 0;
   if (size >= sizeof(tag)) memcpy(&tag, data, sizeof(tag));
+  if (replay_marker_mode && size == 88 && (tag == 0x41534250ULL || tag == 0x4153424eULL))
+    return emit(9, data, size);
   if (replay_marker_mode && size == 80 && tag == 0x41534243ULL)
     return emit(8, data, size);
   if (replay_marker_mode && size == 96 && tag == 0x4153424cULL)
@@ -514,7 +516,7 @@ static int configure_autoload(struct bpf_object *object, const struct hook_state
   bpf_object__for_each_program(program, object) {
     const char *name = bpf_program__name(program);
     bool enabled = lifecycle_name(name) || (owner_tracking && auxiliary_name(name)) ||
-      (replay_marker_mode && (!strcmp(name, "landlock_replay_marker") || !strcmp(name, "landlock_replay_launch") || !strcmp(name, "landlock_replay_child"))) ||
+      (replay_marker_mode && (!strcmp(name, "landlock_replay_marker") || !strcmp(name, "landlock_replay_launch") || !strcmp(name, "landlock_replay_child") || !strcmp(name, "landlock_replay_parent_nonce"))) ||
       (boundary && !strcmp(name, "landlock_boundary_marker"));
     for (size_t index = 0; !enabled && index < HOOK_COUNT; index++)
       enabled = states[index].status == HOOK_ATTACHED && hook_name(name, states[index].spec.name);
@@ -1111,6 +1113,11 @@ int main(int argc, char **argv) {
     } else instance.links[instance.links_count++] = link;
     program = bpf_object__find_program_by_name(instance.object, "landlock_replay_launch");
     opts.func_name = "asb_replay_launch_marker";
+    link = program && instance.links_count < MAX_LINKS ? bpf_program__attach_uprobe_opts(program, root.tgid, path, 0, &opts) : NULL;
+    if (!link || libbpf_get_error(link)) reader.truncations++;
+    else instance.links[instance.links_count++] = link;
+    program = bpf_object__find_program_by_name(instance.object, "landlock_replay_parent_nonce");
+    opts.func_name = "asb_replay_parent_nonce";
     link = program && instance.links_count < MAX_LINKS ? bpf_program__attach_uprobe_opts(program, root.tgid, path, 0, &opts) : NULL;
     if (!link || libbpf_get_error(link)) reader.truncations++;
     else instance.links[instance.links_count++] = link;
