@@ -927,6 +927,16 @@ fn prepare(request: &GuestRequest) -> Result<PreparedGuest, Error> {
                 cassette,
             }),
     })?;
+    // The Pi diagnostic is an opt-in record-only probe, including when a
+    // provider or MCP replay is combined with native tool recording.
+    if pi_entry_diagnostic_disabled_for_replay(
+        request.replay,
+        request.tool_replay,
+        request.mcp_mode,
+        request.capsule.mode,
+    ) {
+        command.env_remove("ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC");
+    }
     let auxiliary_plan = adapter.prepare_guest_service(
         &mut command,
         process_program,
@@ -956,6 +966,40 @@ fn prepare(request: &GuestRequest) -> Result<PreparedGuest, Error> {
         instrumentation,
         execution_identity: adapter.execution_identity(),
     })
+}
+
+fn pi_entry_diagnostic_disabled_for_replay(
+    provider: bool,
+    tool: bool,
+    mcp: Option<crate::tape::Mode>,
+    capsule: GuestCapsuleMode,
+) -> bool {
+    provider
+        || tool
+        || mcp == Some(crate::tape::Mode::Replay)
+        || capsule == GuestCapsuleMode::Replay
+}
+
+#[test]
+fn pi_executor_entry_diagnostic_is_disabled_for_each_replay_mode() {
+    use crate::tape::Mode;
+    let disabled = pi_entry_diagnostic_disabled_for_replay;
+    assert!(!disabled(false, false, None, GuestCapsuleMode::Record));
+    assert!(!disabled(
+        false,
+        false,
+        Some(Mode::Record),
+        GuestCapsuleMode::None
+    ));
+    assert!(disabled(true, false, None, GuestCapsuleMode::Record));
+    assert!(disabled(false, true, None, GuestCapsuleMode::Record));
+    assert!(disabled(
+        false,
+        false,
+        Some(Mode::Replay),
+        GuestCapsuleMode::Record
+    ));
+    assert!(disabled(false, false, None, GuestCapsuleMode::Replay));
 }
 
 fn replay_identity_observation_enabled(request: &GuestRequest) -> bool {

@@ -5435,6 +5435,7 @@ time.sleep(60)
         let values = std::collections::BTreeMap::from([
             ("ASB_CODEX_SANDBOX_MODE", "danger-full-access"),
             ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "65536"),
+            ("ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC", "1"),
             ("HTTPS_PROXY", "http://proxy.invalid:8443"),
             ("UNRELATED_HOST_VALUE", "must-not-cross"),
         ]);
@@ -5460,6 +5461,9 @@ time.sleep(60)
             Value::String("65536".into())
         );
         assert!(claude.get("ASB_CODEX_SANDBOX_MODE").is_none());
+        assert!(claude.get("ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC").is_none());
+        let pi = guest_environment("pi", lookup);
+        assert_eq!(pi["ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC"], "1");
     }
 
     #[test]

@@ -1,0 +1,68 @@
+// Pi bash executor entry is diagnostic evidence, not a causal or task witness.
+import { createHash, createHmac } from 'node:crypto';
+import { readFileSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const VERSION = '0.73.1';
+const SOURCE_SHA256 = 'da95655ac2fbcd0e775570764b6e15f332d104adef67eb9d94b4056d3b7fd3df';
+const ENTRY = '        async execute(_toolCallId, { command, timeout }, signal, onUpdate, _ctx) {';
+const SYMBOL = Symbol.for('asb.pi.executor-entry-diagnostic.v1');
+const GUARD = "try { globalThis[Symbol.for('asb.pi.executor-entry-diagnostic.v1')]?.observe(_toolCallId); } catch {}";
+const MAX_RECORDS = 2048;
+
+export function transformExecutor(source, codingVersion, coreVersion) {
+  try {
+    if (typeof source !== 'string' || codingVersion !== VERSION || coreVersion !== VERSION ||
+        createHash('sha256').update(source, 'utf8').digest('hex') !== SOURCE_SHA256) return source;
+    const index = source.indexOf(ENTRY);
+    if (index < 0 || index !== source.lastIndexOf(ENTRY)) return source;
+    return source.slice(0, index + ENTRY.length) + `\n            ${GUARD}` + source.slice(index + ENTRY.length);
+  } catch { return source; }
+}
+
+// Only bounded keyed identities are held in memory; no IDs, arguments or keys
+// enter the summary. Saturating counters do not grow with a pathological run.
+export function createExecutorDiagnostic(key) {
+  if (!Buffer.isBuffer(key) || key.length !== 32) throw new TypeError('invalid diagnostic key');
+  const secret = Buffer.from(key), records = [];
+  let state = 'unsupported', dropped = 0, unknown = 0, errors = 0;
+  const increment = value => Math.min(Number.MAX_SAFE_INTEGER, value + 1);
+  const observer = Object.freeze({
+    observe(id) {
+      try {
+        if (typeof id !== 'string' || !id || Buffer.byteLength(id, 'utf8') > 256) { unknown = increment(unknown); return; }
+        if (records.length >= MAX_RECORDS) { dropped = increment(dropped); return; }
+        records.push(createHmac('sha256', secret).update(id, 'utf8').digest('hex'));
+      } catch { errors = increment(errors); }
+    },
+    snapshot() { return {state, records:records.slice(), dropped, unknown, errors}; },
+  });
+  return {observer, activate() { state = 'active'; }};
+}
+
+// Unsupported files, versions, loader errors and existing observers are left
+// untouched. Importantly, the replay bootstrap never invokes this function.
+export function installExecutorDiagnostic(bundle, keyText, global = globalThis) {
+  try {
+    if (!/^[0-9a-f]{64}$/.test(keyText || '') || Object.hasOwn(global, SYMBOL)) return undefined;
+    const scope = dirname(dirname(dirname(fileURLToPath(bundle))));
+    const coreVersion = JSON.parse(readFileSync(join(scope, 'pi-agent-core/package.json'), 'utf8')).version;
+    const codingVersion = JSON.parse(readFileSync(join(scope, 'pi-coding-agent/package.json'), 'utf8')).version;
+    if (codingVersion !== VERSION || coreVersion !== VERSION) return undefined;
+    const file = realpathSync(resolve(scope, 'pi-coding-agent/dist/core/tools/bash.js'));
+    const url = pathToFileURL(file).href;
+    const diagnostic = createExecutorDiagnostic(Buffer.from(keyText, 'hex'));
+    Object.defineProperty(global, SYMBOL, {value:diagnostic.observer, writable:false, configurable:false});
+    return (candidate, loaded) => {
+      try {
+        if (candidate !== url || loaded.source == null) return loaded;
+        const source = loaded.source.toString();
+        const transformed = transformExecutor(source, codingVersion, coreVersion);
+        if (transformed === source) return loaded;
+        diagnostic.activate();
+        return {...loaded, source:transformed};
+      } catch { return loaded; }
+    };
+  } catch { return undefined; }
+}
