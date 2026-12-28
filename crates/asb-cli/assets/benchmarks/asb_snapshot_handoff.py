@@ -115,6 +115,7 @@ def isolated(args):
     workspace = SnapshotWorkspace(root/'workspace.img', root/'filesystem', args.size,
                                   [args.mkfs], [args.btrfs], snapshot_sync_command(args.rsync))
     service = server = worker = marker = marker_control = None
+    receipt_sink=[]
     overlay_mounted = False
     live = root/'live'
     upper = root/'upper'
@@ -160,7 +161,7 @@ def isolated(args):
                     # shorter attachment budget; leave time for that response.
                     marker_decision_deadline=min(args.kernel_marker_deadline+5,time.monotonic()+5)
                     marker_control.settimeout(max(.001,marker_decision_deadline-time.monotonic()))
-                    marker=supervisor_handshake(marker_control,marker_decision_deadline)
+                    marker=supervisor_handshake(marker_control,marker_decision_deadline,receipt_sink)
                 except (ImportError,OSError,ValueError,TimeoutError):
                     marker=None
                 finally:
@@ -172,7 +173,7 @@ def isolated(args):
                                      boundary=lambda:BoundaryGuard(args.freeze_socket),
                                      after_apply=(lambda guard:guard.transfer_entry(restore=True)) if args.typed_entry else None,
                                      witness=ReplayApplyWitness() if getattr(args,'replay_witness',None) else None,
-                                     kernel_marker=marker)
+                                     kernel_marker=marker,apply_receipt=receipt_sink[0] if receipt_sink else None)
         else:
             def capture(destination):
                 subprocess.run(snapshot_sync_command(args.rsync)+['-aHAX','--inplace','--checksum','--delete',
@@ -194,6 +195,9 @@ def isolated(args):
         Path(args.socket).unlink(missing_ok=True)
         if args.replay_archive:
             publish_replay_witness(getattr(args,'replay_witness',None), service)
+            if service.apply_receipt is not None:
+                try:service.apply_receipt.finish()
+                except Exception:pass
         service = None
         if not args.replay_archive:
             export_snapshot_streams(store,args.output,[args.btrfs])
@@ -201,6 +205,9 @@ def isolated(args):
         if sys.stdin.readline() != 'CLEANUP\n':
             raise RuntimeError('snapshot custody cleanup was not confirmed')
     finally:
+        if receipt_sink:
+            try:receipt_sink[0].abort()
+            except Exception:pass
         if server is not None:
             if service is not None:service.invalidate()
             server.shutdown();server.interrupt_clients();server.server_close();worker.join()
