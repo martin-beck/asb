@@ -979,6 +979,12 @@ fn snapshot_report_artifacts(
     let mut omitted_keys = BTreeSet::new();
     let mut omitted_rows = BTreeSet::new();
     let mut have_diagnostic = false;
+    let mut href_counts = BTreeMap::<String, usize>::new();
+    for row in &data.rows {
+        for href in row.artifact_sources.keys() {
+            *href_counts.entry(href.clone()).or_default() += 1;
+        }
+    }
     for row in &mut data.rows {
         if row.artifact_sources.is_empty() {
             continue;
@@ -996,6 +1002,15 @@ fn snapshot_report_artifacts(
             continue;
         }
         have_diagnostic = true;
+        if row
+            .artifact_sources
+            .keys()
+            .any(|href| href_counts.get(href).copied().unwrap_or_default() > 1)
+        {
+            return Err(Error::Input(
+                "private report artifact link is shared by multiple benchmark rows; cannot safely identify its source".into(),
+            ));
+        }
         // A same-path row without this diagnostic cannot keep a live link to
         // the same mutable file. Hide shared aliases unless a later checked
         // snapshot replaces them.

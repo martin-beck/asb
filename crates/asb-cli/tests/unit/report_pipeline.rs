@@ -197,6 +197,62 @@ fn mixed_private_and_ordinary_rows_keep_their_own_flamegraph_previews() {
 }
 
 #[test]
+fn shared_private_artifact_href_across_distinct_rows_fails_closed() {
+    let fixture = Fixture::new();
+    let manifest = fixture.write("sweep.toml", "configs=['one.toml','two.toml']\n");
+    for (index, name) in ["one", "two"].into_iter().enumerate() {
+        fixture.write(
+            &format!("{name}.toml"),
+            format!("agent='{name}'\nworkload='bug-fix'\nprovider='local'\nmodel='fixture'\n"),
+        );
+        let directory = format!("sweep-results/{index:03}-{name}/measurements");
+        fixture.write(
+            &format!("{directory}/run.json"),
+            r#"{"status":"completed","elapsed_ms":12}"#,
+        );
+        fixture.write(
+            &format!("{directory}/opencode-tool-hook-diagnostic-owned/diagnostic.json"),
+            "private-clock",
+        );
+    }
+    let mut report =
+        ValidatedReport::validate(source::load(manifest.to_str().unwrap()).unwrap()).unwrap();
+    let shared = "../../shared-output.txt".to_owned();
+    for row in &mut report.rows {
+        row.artifact_sources
+            .insert(shared.clone(), fixture.0.join("shared-output.txt"));
+    }
+    let mut publisher = publication::Publisher::begin(&fixture.0.join("report"), vec![]).unwrap();
+    let error = super::snapshot_report_artifacts(&mut report, &mut publisher)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("shared by multiple benchmark rows"),
+        "{error}"
+    );
+}
+
+#[test]
+fn unpublished_artifact_directories_are_cleaned_without_touching_previous_report() {
+    let fixture = Fixture::new();
+    let destination = fixture.0.join("report");
+    fixture.write("report/report.html", "previous");
+    let mut publisher =
+        publication::Publisher::begin(&destination, vec!["report.html".into()]).unwrap();
+    let stage = publisher.stage().to_path_buf();
+    let mut artifact = publisher.create_artifact("artifact-1/sample.txt").unwrap();
+    std::io::Write::write_all(&mut artifact, b"sample").unwrap();
+    drop(artifact);
+    // Missing report.html causes publication to fail before the rename.
+    assert!(publisher.commit().is_err());
+    assert!(!stage.exists());
+    assert_eq!(
+        fs::read_to_string(destination.join("report.html")).unwrap(),
+        "previous"
+    );
+}
+
+#[test]
 fn private_report_omits_oversized_flamegraph_without_reserving_missing_outputs() {
     let fixture = Fixture::new();
     let manifest = fixture.write("sweep.toml", "configs=['one.toml']\n");

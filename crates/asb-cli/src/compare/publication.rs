@@ -144,12 +144,12 @@ impl Publisher {
         let directory = self.stage.join(directory);
         fs::create_dir(&directory).map_err(crate::io_error)?;
         let path = directory.join(name);
+        self.artifacts.push((path.clone(), directory));
         let file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
             .map_err(crate::io_error)?;
-        self.artifacts.push((path, directory));
         Ok(file)
     }
     pub(super) fn commit(self) -> Result<Published, Error> {
