@@ -16,6 +16,128 @@ pub(crate) struct Marker {
     pub tid: u32,
 }
 
+/// A supervisor-reported child candidate. The child may have passed its
+/// deadline before this marker; it is not proof of pre-exec ordering.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Launch {
+    pub sequence: u64,
+    pub attempt_hi: u64,
+    pub attempt_lo: u64,
+    pub ordinal: u64,
+    pub operation: u64,
+    pub child_namespace_pid: u32,
+    pub child_start_ticks: u64,
+    pub parent_generation: u64,
+    pub parent_leader_generation: u64,
+    pub monotonic_ns: u64,
+    pub pid: u32,
+    pub tid: u32,
+}
+
+/// A marker emitted in the staged child before its exec attempt. This does not
+/// prove a successful exec or operation ownership without an exact fork join.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ChildLaunch {
+    pub sequence: u64,
+    pub attempt_hi: u64,
+    pub attempt_lo: u64,
+    pub ordinal: u64,
+    pub operation: u64,
+    pub generation: u64,
+    pub leader_generation: u64,
+    pub monotonic_ns: u64,
+    pub pid: u32,
+    pub tid: u32,
+}
+
+pub(crate) fn decode_child_launch(
+    bytes: &[u8],
+    sequence: u64,
+    observed_ns: u64,
+) -> Result<ChildLaunch, String> {
+    if bytes.len() != 80 {
+        return Err("invalid replay child launch length".into());
+    }
+    let word = |offset| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    let dword = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    if word(0) != 0x4153_4243
+        || word(8) != 1
+        || word(16) == 0 && word(24) == 0
+        || word(32) > 9_007_199_254_740_991
+        || word(40) == 0
+        || word(40) > 9_007_199_254_740_991
+        || word(48) == 0
+        || word(56) == 0
+        || word(64) == 0
+        || word(64) > observed_ns
+        || dword(72) == 0
+        || dword(76) == 0
+        || sequence == 0
+        || dword(72) == dword(76) && word(48) != word(56)
+    {
+        return Err("invalid replay child launch payload".into());
+    }
+    Ok(ChildLaunch {
+        sequence,
+        attempt_hi: word(16),
+        attempt_lo: word(24),
+        ordinal: word(32),
+        operation: word(40),
+        generation: word(48),
+        leader_generation: word(56),
+        monotonic_ns: word(64),
+        pid: dword(72),
+        tid: dword(76),
+    })
+}
+
+pub(crate) fn decode_launch(
+    bytes: &[u8],
+    sequence: u64,
+    observed_ns: u64,
+) -> Result<Launch, String> {
+    if bytes.len() != 96 {
+        return Err("invalid replay launch length".into());
+    }
+    let word = |offset| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    let dword = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    let child = word(48);
+    if word(0) != 0x4153_424c
+        || word(8) != 1
+        || word(16) == 0 && word(24) == 0
+        || word(32) > 9_007_199_254_740_991
+        || word(40) == 0
+        || word(40) > 9_007_199_254_740_991
+        || child == 0
+        || child > u64::from(u32::MAX)
+        || word(56) == 0
+        || word(64) == 0
+        || word(72) == 0
+        || word(80) == 0
+        || word(80) > observed_ns
+        || dword(88) == 0
+        || dword(92) == 0
+        || sequence == 0
+        || dword(88) == dword(92) && word(64) != word(72)
+    {
+        return Err("invalid replay launch payload".into());
+    }
+    Ok(Launch {
+        sequence,
+        attempt_hi: word(16),
+        attempt_lo: word(24),
+        ordinal: word(32),
+        operation: word(40),
+        child_namespace_pid: child as u32,
+        child_start_ticks: word(56),
+        parent_generation: word(64),
+        parent_leader_generation: word(72),
+        monotonic_ns: word(80),
+        pid: dword(88),
+        tid: dword(92),
+    })
+}
+
 #[derive(Eq, PartialEq)]
 struct PairIdentity {
     ordinal: u64,
@@ -34,9 +156,48 @@ pub(crate) struct Validator {
     last_sequence: u64,
     active: std::collections::BTreeMap<u64, (PairIdentity, u64)>,
     seen: std::collections::BTreeSet<u64>,
+    launched: std::collections::BTreeSet<u64>,
 }
 
 impl Validator {
+    pub(crate) fn observe_child_launch(&mut self, child: &ChildLaunch) -> Result<(), String> {
+        let valid = self
+            .active
+            .get(&child.operation)
+            .is_some_and(|(active, timestamp)| {
+                self.attempt == Some((child.attempt_hi, child.attempt_lo))
+                    && active.ordinal == child.ordinal
+                    && child.monotonic_ns >= *timestamp
+            });
+        if !valid || child.sequence <= self.last_sequence {
+            return Err("replay child marker lacks an active operation".into());
+        }
+        self.last_sequence = child.sequence;
+        Ok(())
+    }
+    pub(crate) fn observe_launch(&mut self, launch: &Launch) -> Result<(), String> {
+        let valid = self
+            .active
+            .get(&launch.operation)
+            .is_some_and(|(active, timestamp)| {
+                self.attempt == Some((launch.attempt_hi, launch.attempt_lo))
+                    && active.ordinal == launch.ordinal
+                    && active.pid == launch.pid
+                    && active.tid == launch.tid
+                    && active.generation == launch.parent_generation
+                    && active.leader_generation == launch.parent_leader_generation
+                    && launch.monotonic_ns >= *timestamp
+            });
+        if !valid
+            || launch.sequence <= self.last_sequence
+            || self.launched.contains(&launch.operation)
+        {
+            return Err("replay launch lacks its exact active operation".into());
+        }
+        self.launched.insert(launch.operation);
+        self.last_sequence = launch.sequence;
+        Ok(())
+    }
     pub(crate) fn observe(&mut self, marker: &Marker) -> Result<(), String> {
         let attempt = (marker.attempt_hi, marker.attempt_lo);
         if self.attempt.is_some_and(|known| known != attempt) {
@@ -240,5 +401,49 @@ mod tests {
         let mut validator = Validator::default();
         validator.observe(&begin).unwrap();
         assert!(validator.observe(&end).is_err());
+    }
+
+    #[test]
+    fn launch_requires_live_matching_operation_and_generation() {
+        let begin = decode(&body(), 1, 20).unwrap();
+        let mut bytes = Vec::new();
+        for value in [0x4153_424cu64, 1, 1, 2, 3, 4, 99, 123, 10, 10, 21] {
+            bytes.extend(value.to_le_bytes());
+        }
+        bytes.extend(7u32.to_le_bytes());
+        bytes.extend(7u32.to_le_bytes());
+        let launch = decode_launch(&bytes, 2, 21).unwrap();
+        assert!(Validator::default().observe_launch(&launch).is_err());
+        let mut validator = Validator::default();
+        validator.observe(&begin).unwrap();
+        let mut wrong = launch.clone();
+        wrong.parent_generation += 1;
+        assert!(validator.observe_launch(&wrong).is_err());
+        wrong = launch.clone();
+        wrong.attempt_lo += 1;
+        assert!(validator.observe_launch(&wrong).is_err());
+        validator.observe_launch(&launch).unwrap();
+        wrong = launch.clone();
+        wrong.sequence = 3;
+        assert!(validator.observe_launch(&wrong).is_err());
+        let mut end = begin.clone();
+        end.sequence = 3;
+        end.phase = 2;
+        end.monotonic_ns = 22;
+        validator.observe(&end).unwrap();
+        validator.finish().unwrap();
+        for offset in [0, 8, 40, 48, 56, 64, 72, 80] {
+            let mut bad = bytes.clone();
+            bad[offset..offset + 8].copy_from_slice(&0u64.to_le_bytes());
+            assert!(decode_launch(&bad, 2, 21).is_err(), "offset {offset}");
+        }
+    }
+
+    #[test]
+    fn launch_wire_uses_the_c_layout() {
+        assert_eq!(
+            std::mem::size_of::<[u64; 11]>() + 2 * std::mem::size_of::<u32>(),
+            96
+        );
     }
 }

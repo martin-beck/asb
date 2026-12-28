@@ -1,5 +1,22 @@
 # Architecture
 
+When optional supervisor kernel markers are active, snapshot replay starts its
+sync command through a staged pre-exec child. A bounded Unix-socket rendezvous
+checks the child's kernel credentials, pidfd and `/proc` start ticks; the pidfd
+is retained while the parent emits a distinct versioned candidate marker into
+each collector stream. Each parser requires a matching active apply operation
+and parent generation. The child can time out independently before the parent
+marker, so that marker alone does not prove pre-exec ordering. A separate child
+marker runs immediately before the exec attempt and carries its kernel task
+generation; an ordered, unique fork record can link that generation to the
+active supervisor operation. Missing or lossy records remain unknown, and the
+report field remains unavailable pending independent qualification. This is a
+partial supervisor sync observation:
+namespace-local child PID and tick identity are not reconciled with the full
+kernel lifecycle generation, and do not establish original agent-tool or
+per-turn causal ownership. The helper adds a bounded rendezvous and an extra
+exec when enabled; the ordinary uninstrumented sync path is unchanged.
+
 Agent-tree AppArmor and Landlock temporal summaries additionally partition the
 retained intervals into primary-session turn, inter-turn, outer-phase, boundary,
 and unknown categories, with bounded process-generation breakdowns. Overlapping

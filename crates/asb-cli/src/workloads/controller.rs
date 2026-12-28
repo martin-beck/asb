@@ -226,6 +226,10 @@ pub(crate) fn publish_support(root: &std::path::Path) -> Result<(), crate::Error
             include_str!("../../assets/benchmarks/asb_snapshot_service.py"),
         ),
         (
+            "asb_snapshot_launch.py",
+            include_str!("../../assets/benchmarks/asb_snapshot_launch.py"),
+        ),
+        (
             "asb_replay_kernel_marker.py",
             include_str!("../../assets/benchmarks/asb_replay_kernel_marker.py"),
         ),

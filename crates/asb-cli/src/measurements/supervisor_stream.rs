@@ -568,7 +568,9 @@ impl Drop for StreamPermit {
         ACTIVE_STREAMS.store(false, std::sync::atomic::Ordering::Release);
     }
 }
-const MAGIC: &[u8; 8] = b"ASBSUP03";
+const MAGIC: &[u8; 8] = b"ASBSUP05";
+const LAUNCH_MAGIC: &[u8; 8] = b"ASBSUP04";
+const LIFECYCLE_MAGIC: &[u8; 8] = b"ASBSUP03";
 const PREVIOUS_MAGIC: &[u8; 8] = b"ASBSUP02";
 const LEGACY_MAGIC: &[u8; 8] = b"ASBSUP01";
 const EVENT_BYTES: usize = 51;
@@ -620,6 +622,52 @@ pub(crate) fn marker(
     }
     write(output, &marker.pid.to_le_bytes())?;
     write(output, &marker.tid.to_le_bytes())
+}
+
+pub(crate) fn launch(
+    output: &mut dyn Write,
+    collector: u8,
+    launch: &super::replay_marker::Launch,
+) -> Result<(), String> {
+    write(output, &[7, collector])?;
+    for value in [
+        launch.sequence,
+        launch.attempt_hi,
+        launch.attempt_lo,
+        launch.ordinal,
+        launch.operation,
+        u64::from(launch.child_namespace_pid),
+        launch.child_start_ticks,
+        launch.parent_generation,
+        launch.parent_leader_generation,
+        launch.monotonic_ns,
+    ] {
+        write(output, &value.to_le_bytes())?;
+    }
+    write(output, &launch.pid.to_le_bytes())?;
+    write(output, &launch.tid.to_le_bytes())
+}
+
+pub(crate) fn child_launch(
+    output: &mut dyn Write,
+    collector: u8,
+    child: &super::replay_marker::ChildLaunch,
+) -> Result<(), String> {
+    write(output, &[8, collector])?;
+    for value in [
+        child.sequence,
+        child.attempt_hi,
+        child.attempt_lo,
+        child.ordinal,
+        child.operation,
+        child.generation,
+        child.leader_generation,
+        child.monotonic_ns,
+    ] {
+        write(output, &value.to_le_bytes())?;
+    }
+    write(output, &child.pid.to_le_bytes())?;
+    write(output, &child.tid.to_le_bytes())
 }
 
 pub(crate) fn lifecycle(
@@ -727,8 +775,17 @@ struct MarkerJoin {
     ordinals: std::collections::BTreeSet<u64>,
     windows: JoinWindows,
     seen: usize,
+    launches: usize,
+    has_launch_format: bool,
+    child_launches: usize,
+    child_invalid: bool,
+    child_seen: std::collections::BTreeSet<u64>,
     invalid: bool,
     lifecycle: Vec<super::SupervisorLifecycleObservation>,
+    fork_index: std::collections::BTreeMap<
+        (u32, u32, u64, u64),
+        Option<super::SupervisorLifecycleObservation>,
+    >,
     lifecycle_invalid: bool,
     has_lifecycle_format: bool,
     marker_order: std::collections::BTreeMap<
@@ -738,6 +795,64 @@ struct MarkerJoin {
 }
 
 impl MarkerJoin {
+    fn index_fork(&mut self, fork: &super::SupervisorLifecycleObservation) {
+        if !fork.fork {
+            return;
+        }
+        let key = (
+            fork.child_pid,
+            fork.child_tid,
+            fork.child_generation,
+            fork.child_leader_generation,
+        );
+        if !self.fork_index.contains_key(&key) && self.fork_index.len() >= MAX_JOIN_GROUPS {
+            self.lifecycle_invalid = true;
+            return;
+        }
+        self.fork_index
+            .entry(key)
+            .and_modify(|value| *value = None)
+            .or_insert_with(|| Some(fork.clone()));
+    }
+    fn observe_child(&mut self, child: &super::replay_marker::ChildLaunch) {
+        let key = (
+            child.pid,
+            child.tid,
+            child.generation,
+            child.leader_generation,
+        );
+        let matching_fork = self
+            .fork_index
+            .get(&key)
+            .and_then(Option::as_ref)
+            .is_some_and(|fork| {
+                fork.sequence < child.sequence
+                    && fork.timestamp_ns <= child.monotonic_ns
+                    && self.active.get(&child.operation).is_some_and(|parent| {
+                        parent.attempt_hi == child.attempt_hi
+                            && parent.attempt_lo == child.attempt_lo
+                            && parent.ordinal == child.ordinal
+                            && parent.tid == fork.parent_tid
+                            && parent.pid == fork.parent_pid
+                            && parent.generation == fork.parent_generation
+                            && (fork.parent_leader_generation == 0
+                                || parent.leader_generation == fork.parent_leader_generation)
+                            && parent.sequence < fork.sequence
+                            && parent.monotonic_ns <= fork.timestamp_ns
+                    })
+            });
+        if self.validator.observe_child_launch(child).is_err()
+            || self.lifecycle_invalid
+            || !matching_fork
+            || self.active.len() != 1
+            || !self.child_seen.insert(child.operation)
+            || self.child_seen.len() > MAX_MARKERS
+        {
+            self.child_invalid = true;
+        } else {
+            self.child_launches += 1;
+        }
+    }
     fn observe(&mut self, marker: super::replay_marker::Marker, binding: &JoinBinding) {
         let Some(seen) = self.seen.checked_add(1) else {
             self.invalid = true;
@@ -999,7 +1114,11 @@ fn summarize_with_binding(
     reader
         .read_exact(&mut head)
         .map_err(|_| "truncated supervisor stream")?;
-    if (&head[..8] != MAGIC && &head[..8] != PREVIOUS_MAGIC && &head[..8] != LEGACY_MAGIC)
+    if (&head[..8] != MAGIC
+        && &head[..8] != LAUNCH_MAGIC
+        && &head[..8] != LIFECYCLE_MAGIC
+        && &head[..8] != PREVIOUS_MAGIC
+        && &head[..8] != LEGACY_MAGIC)
         || read_u32(&head[8..12]) != target.pid
         || read_u64(&head[12..20]) != target.start_time_ticks
     {
@@ -1018,7 +1137,8 @@ fn summarize_with_binding(
         std::collections::BTreeMap::new(),
     ];
     for join in &mut marker_joins {
-        join.has_lifecycle_format = &head[..8] == MAGIC;
+        join.has_lifecycle_format =
+            &head[..8] == MAGIC || &head[..8] == LAUNCH_MAGIC || &head[..8] == LIFECYCLE_MAGIC;
     }
     loop {
         let mut tag = [0u8; 1];
@@ -1102,7 +1222,11 @@ fn summarize_with_binding(
                 }
                 marker_joins[current].observe(marker, binding);
             }
-            6 if current < 2 && &head[..8] == MAGIC => {
+            6 if current < 2
+                && (&head[..8] == MAGIC
+                    || &head[..8] == LAUNCH_MAGIC
+                    || &head[..8] == LIFECYCLE_MAGIC) =>
+            {
                 let mut body = [0u8; 66];
                 reader
                     .read_exact(&mut body)
@@ -1113,6 +1237,7 @@ fn summarize_with_binding(
                 }
                 previous[current] = record.sequence;
                 let join = &mut marker_joins[current];
+                join.index_fork(&record);
                 let last = &mut lifecycle_last[current];
                 if record.fork && (record.parent_generation == 0 || record.child_generation == 0) {
                     join.lifecycle_invalid = true;
@@ -1148,6 +1273,56 @@ fn summarize_with_binding(
                 } else if !join.lifecycle_invalid {
                     join.lifecycle.push(record);
                 }
+            }
+            7 if current < 2 && (&head[..8] == MAGIC || &head[..8] == LAUNCH_MAGIC) => {
+                let mut body = [0u8; 89];
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|_| "truncated supervisor launch")?;
+                let mut raw = [0u8; 96];
+                raw[0..8].copy_from_slice(&0x4153_424cu64.to_le_bytes());
+                raw[8..16].copy_from_slice(&1u64.to_le_bytes());
+                raw[16..48].copy_from_slice(&body[9..41]);
+                raw[48..88].copy_from_slice(&body[41..81]);
+                raw[88..96].copy_from_slice(&body[81..89]);
+                let launch =
+                    super::replay_marker::decode_launch(&raw, read_u64(&body[1..9]), u64::MAX)?;
+                if body[0] as usize != current
+                    || launch.sequence <= previous[current]
+                    || launch.pid != target.pid
+                {
+                    return Err("invalid supervisor launch order".into());
+                }
+                previous[current] = launch.sequence;
+                let join = &mut marker_joins[current];
+                join.has_launch_format = true;
+                if join.launches == MAX_MARKERS || join.validator.observe_launch(&launch).is_err() {
+                    join.invalid = true;
+                } else {
+                    join.launches += 1;
+                }
+            }
+            8 if current < 2 && &head[..8] == MAGIC => {
+                let mut body = [0u8; 73];
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|_| "truncated supervisor child launch")?;
+                let mut raw = [0u8; 80];
+                raw[0..8].copy_from_slice(&0x4153_4243u64.to_le_bytes());
+                raw[8..16].copy_from_slice(&1u64.to_le_bytes());
+                raw[16..72].copy_from_slice(&body[9..65]);
+                raw[72..80].copy_from_slice(&body[65..73]);
+                let child = super::replay_marker::decode_child_launch(
+                    &raw,
+                    read_u64(&body[1..9]),
+                    u64::MAX,
+                )?;
+                if body[0] as usize != current || child.sequence <= previous[current] {
+                    return Err("invalid supervisor child launch order".into());
+                }
+                previous[current] = child.sequence;
+                let join = &mut marker_joins[current];
+                join.observe_child(&child);
             }
             2 if current < 2 => {
                 let mut body = [0u8; 11];
@@ -1475,11 +1650,27 @@ fn summarize_marker_join(
                     .read_exact(&mut body)
                     .map_err(|_| "truncated supervisor marker")?;
             }
-            6 if current < 2 && &header[..8] == MAGIC => {
+            6 if current < 2
+                && (&header[..8] == MAGIC
+                    || &header[..8] == LAUNCH_MAGIC
+                    || &header[..8] == LIFECYCLE_MAGIC) =>
+            {
                 let mut body = [0u8; 66];
                 reader
                     .read_exact(&mut body)
                     .map_err(|_| "truncated supervisor lifecycle")?;
+            }
+            7 if current < 2 && (&header[..8] == MAGIC || &header[..8] == LAUNCH_MAGIC) => {
+                let mut body = [0u8; 89];
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|_| "truncated supervisor launch")?;
+            }
+            8 if current < 2 && &header[..8] == MAGIC => {
+                let mut body = [0u8; 73];
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|_| "truncated supervisor child launch")?;
             }
             2 if current < 2 => {
                 let mut body = [0u8; 11];
@@ -1524,6 +1715,11 @@ fn summarize_marker_join(
                 "status":"partial", "scope":"observed supervisor apply intervals; temporal association is not causality",
                 "marker_quality":match quality[i] {0=>"unqualified-live-attach",1=>"recorded-loss",_=>"not-recorded"},
                 "observed":counts[i].observed, "assigned":assigned, "unmatched":counts[i].unmatched,
+                "preexec_launch": {
+                    "status": "unavailable",
+                    "observed": serde_json::Value::Null,
+                    "scope":"child pre-exec markers require further independent qualification and a loss-free collector stream; counts are not yet published",
+                },
                 "direct_child_temporal": {
                     "status": if !joins[i].has_lifecycle_format || joins[i].lifecycle_invalid || quality[i] != 0 || hook_loss[i] || joins[i].invalid || !joins[i].active.is_empty() { "unavailable" } else { "partial" },
                     "scope":"direct observed child born during supervisor apply; temporal relationship is not an operation launch or causal ownership witness",
@@ -1638,6 +1834,104 @@ pub(crate) fn cleanup_bounded<O: Send + 'static>(
 mod tests {
     use super::*;
     use crate::measurements::turns::{self, Turn};
+
+    #[test]
+    fn child_launch_join_requires_exact_unique_parent_fork() {
+        use super::super::replay_marker::{ChildLaunch, Marker};
+        let parent = Marker {
+            sequence: 1,
+            attempt_hi: 1,
+            attempt_lo: 2,
+            ordinal: 3,
+            operation: 4,
+            phase: 1,
+            generation: 100,
+            leader_generation: 100,
+            monotonic_ns: 10,
+            pid: 42,
+            tid: 42,
+        };
+        let fork = super::super::SupervisorLifecycleObservation {
+            sequence: 2,
+            fork: true,
+            parent_pid: 42,
+            parent_tid: 42,
+            parent_generation: 100,
+            parent_leader_generation: 100,
+            child_pid: 99,
+            child_tid: 99,
+            child_generation: 200,
+            child_leader_generation: 200,
+            timestamp_ns: 11,
+        };
+        let child = ChildLaunch {
+            sequence: 3,
+            attempt_hi: 1,
+            attempt_lo: 2,
+            ordinal: 3,
+            operation: 4,
+            generation: 200,
+            leader_generation: 200,
+            monotonic_ns: 12,
+            pid: 99,
+            tid: 99,
+        };
+        let make = || {
+            let mut join = MarkerJoin::default();
+            join.observe(parent.clone(), &JoinBinding::default());
+            join
+        };
+        let mut valid = make();
+        valid.index_fork(&fork);
+        valid.observe_child(&child);
+        assert_eq!(valid.child_launches, 1);
+        assert!(!valid.child_invalid);
+        let mut missing = make();
+        missing.observe_child(&child);
+        assert!(missing.child_invalid);
+        let mut duplicate = make();
+        duplicate.index_fork(&fork);
+        duplicate.index_fork(&fork);
+        duplicate.observe_child(&child);
+        assert!(duplicate.child_invalid);
+        let mut wrong = make();
+        let mut other = fork.clone();
+        other.parent_generation += 1;
+        wrong.index_fork(&other);
+        wrong.observe_child(&child);
+        assert!(wrong.child_invalid);
+        let mut lost = make();
+        lost.index_fork(&fork);
+        lost.lifecycle_invalid = true;
+        lost.observe_child(&child);
+        assert!(lost.child_invalid);
+        let mut overlap = make();
+        let mut other_parent = parent.clone();
+        other_parent.sequence = 2;
+        other_parent.ordinal = 5;
+        other_parent.operation = 6;
+        overlap.observe(other_parent, &JoinBinding::default());
+        let second_fork = super::super::SupervisorLifecycleObservation {
+            sequence: 3,
+            fork: true,
+            parent_pid: 42,
+            parent_tid: 42,
+            parent_generation: 100,
+            parent_leader_generation: 100,
+            child_pid: 99,
+            child_tid: 99,
+            child_generation: 200,
+            child_leader_generation: 200,
+            timestamp_ns: 11,
+        };
+        overlap.index_fork(&second_fork);
+        let mut ambiguous = child.clone();
+        ambiguous.sequence = 4;
+        overlap.observe_child(&ambiguous);
+        // A fork in overlapping operations cannot establish which operation
+        // caused the child merely from timestamps and actor identity.
+        assert!(overlap.child_invalid);
+    }
 
     #[test]
     fn supervisor_capture_quotas_are_bounded_and_independent() {
@@ -2518,9 +2812,12 @@ mod tests {
                     let begin = Marker { sequence:1, attempt_hi:1, attempt_lo:2, ordinal:0, operation:2, phase:1,
                         generation:1, leader_generation:1, monotonic_ns:10, pid:42, tid:42 };
                     marker(output, collector, &begin)?;
-                    event(output, collector, &SupervisorHookObservation { sequence:2, pid:42, tid:42,
+                    launch(output, collector, &super::super::replay_marker::Launch { sequence:2, attempt_hi:1, attempt_lo:2,
+                        ordinal:0, operation:2, child_namespace_pid:9, child_start_ticks:50,
+                        parent_generation:1, parent_leader_generation:1, monotonic_ns:11, pid:42, tid:42 })?;
+                    event(output, collector, &SupervisorHookObservation { sequence:3, pid:42, tid:42,
                         generation:1, leader_generation:1, hook_id:7, entry_ns:11, exit_ns:12 })?;
-                    marker(output, collector, &Marker { sequence:3, phase:2, monotonic_ns:15, ..begin })?;
+                    marker(output, collector, &Marker { sequence:4, phase:2, monotonic_ns:15, ..begin })?;
                     collector_end(output, collector, &serde_json::json!({"hook_totals":{"observed":1},
                         "quality":if marker_loss {"unavailable-recorded-loss"} else {"unqualified-live-attach"},
                         "hook_quality":"unavailable-recorded-loss"}))?;
@@ -2538,6 +2835,7 @@ mod tests {
             )
             .unwrap();
             let joined = &result[0]["replay_apply_observation"];
+            assert_eq!(joined["preexec_launch"]["status"], "unavailable");
             assert_eq!(result[0]["capture_quality"]["recorded_hook_loss"], true);
             if marker_loss {
                 assert_eq!(joined["assigned"], serde_json::json!([]));

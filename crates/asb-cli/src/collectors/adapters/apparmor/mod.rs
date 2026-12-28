@@ -26,6 +26,8 @@ pub(crate) fn supervisor_hook_stream(
     supervisor_mixed_stream(reader, target, |record| match record {
         measurements::SupervisorStreamRecord::Hook(event) => emit(event),
         measurements::SupervisorStreamRecord::Marker(_) => Ok(()),
+        measurements::SupervisorStreamRecord::Launch(_) => Ok(()),
+        measurements::SupervisorStreamRecord::ChildLaunch(_) => Ok(()),
         measurements::SupervisorStreamRecord::Lifecycle(_) => Ok(()),
     })
 }
@@ -101,6 +103,8 @@ pub(crate) fn supervisor_mixed_stream(
                 &observation,
             ))
         },
+        |launch| (emit.borrow_mut())(measurements::SupervisorStreamRecord::Launch(launch)),
+        |child| (emit.borrow_mut())(measurements::SupervisorStreamRecord::ChildLaunch(child)),
     )?;
     if stream.target.is_none_or(|receipt| {
         receipt.pid != target.pid
@@ -151,6 +155,8 @@ pub(crate) fn supervisor_marker_observations(
         },
         |_| Ok(()),
         |_, _, _| Ok(()),
+        |_| Ok(()),
+        |_| Ok(()),
     )?;
     if stream.target.is_none_or(|receipt| {
         receipt.pid != target.pid
@@ -301,10 +307,29 @@ const PROBE_LOSS_SCOPE_PARTIAL: &str = "Kernel kprobe and kretprobe misses are n
 const PROBE_LOSS_SCOPE_REVIEWED: &str = "Kernel probe misses and callback quiescence are not independently accounted; zero transport losses do not establish complete capture.";
 fn probe_mechanism(version: u16) -> Option<(&'static str, &'static str)> {
     match version {
-        15 | 21 | 25 => Some(("sched_prepare_exec", "ordinary-kprobe")),
+        15 | 21 | 25 | 28 | 31 => Some(("sched_prepare_exec", "ordinary-kprobe")),
         16 | 22 => Some(("begin_new_exec", "kprobe-multi")),
-        18 | 23 | 26 => Some(("begin_new_exec", "ordinary-kprobe")),
+        18 | 23 | 26 | 29 | 32 => Some(("begin_new_exec", "ordinary-kprobe")),
         _ => None,
+    }
+}
+
+#[test]
+fn supervisor_wire_versions_report_their_actual_probe_mechanisms() {
+    for version in [25, 28, 31] {
+        assert_eq!(
+            probe_mechanism(version),
+            Some(("sched_prepare_exec", "ordinary-kprobe"))
+        );
+    }
+    for version in [26, 29, 32] {
+        assert_eq!(
+            probe_mechanism(version),
+            Some(("begin_new_exec", "ordinary-kprobe"))
+        );
+    }
+    for version in [24, 27, 30] {
+        assert_eq!(probe_mechanism(version), None);
     }
 }
 const QUOTA_ENV: &str = "ASB_APPARMOR_CAPTURE_MIB";
@@ -1339,7 +1364,7 @@ impl CollectorAdapter for AppArmorCollector {
             .values()
             .filter(|status| **status == 1)
             .count();
-        let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26);
+        let partial = protocol::partial_version(stream.version.into());
         state.audit_events = *stream.hook_counts.get(&0).unwrap_or(&0);
         if !partial && detail.manifest["audit_events"].as_u64() != Some(state.audit_events) {
             return Err(

@@ -11,12 +11,20 @@ import struct
 import subprocess
 import sys
 import time
+import tempfile
 
 root = pathlib.Path(sys.argv[1]).resolve()
 if os.geteuid() != 0:
     raise SystemExit("run this disposable guest fixture as root")
 marker = root / "marker.so"
-library = ctypes.CDLL(str(marker))
+marker_fd = os.memfd_create('asb-marker-fixture', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+os.write(marker_fd, marker.read_bytes())
+import fcntl
+fcntl.fcntl(marker_fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE)
+readonly_fd = os.open('/proc/self/fd/'+str(marker_fd), os.O_RDONLY | os.O_CLOEXEC)
+os.close(marker_fd)
+marker_fd = readonly_fd
+library = ctypes.CDLL('/proc/self/fd/'+str(marker_fd))
 invoke = library.asb_replay_apply_marker
 invoke.argtypes = [ctypes.c_uint64] * 5
 pid = os.getpid()
@@ -49,7 +57,7 @@ try:
         args += ["--attach-existing", str(ticks), "--replay-marker-fd", "--boundary-fd", str(child.fileno())]
         process = subprocess.Popen(args, pass_fds=(child.fileno(),), stdout=output, stderr=error)
         child.close()
-        descriptor = os.open(marker, os.O_RDONLY | os.O_CLOEXEC)
+        descriptor = os.dup(marker_fd)
         try:
             parent.sendmsg([b"M"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [descriptor]))])
         finally:
@@ -74,6 +82,17 @@ try:
             time.sleep(.05)
         else:
             raise RuntimeError(f"{name} startup timed out")
+    assets = pathlib.Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else pathlib.Path(__file__).resolve().parents[2] / 'assets' / 'benchmarks'
+    sys.path.insert(0,str(assets))
+    from asb_replay_kernel_marker import ReplayKernelMarker
+    from asb_snapshot_service import SnapshotApplier, SnapshotReplay
+    with tempfile.TemporaryDirectory(dir=root) as work:
+        work=pathlib.Path(work);store=work/'store';workspace=work/'workspace';workspace.mkdir()
+        (store/'snapshot-00000001').mkdir(parents=True);(store/'snapshot-00000002').mkdir()
+        marker_object=ReplayKernelMarker(marker_fd,(42).to_bytes(8,'big')+(43).to_bytes(8,'big'))
+        applier=SnapshotApplier(store,workspace,[sys.executable,'-c','pass'])
+        replay=SnapshotReplay([('pi-0',2)],applier,kernel_marker=marker_object)
+        replay.marker('end','pi-0');replay.finish();marker_object.close()
     invoke(42, 43, 0, 7, 1)
     with open("/etc/passwd", "rb") as source:
         source.read(1)
@@ -99,11 +118,29 @@ try:
                 hooks.append((hook_id, event_pid, event_tid, generation, leader_generation))
             if kind == 3:
                 final = struct.unpack_from("<6Q" if name == "apparmor" else "<7Q", body)
-        if len(markers) != 2 or [item[0][5] for item in markers] != [1, 2]:
+        if len(markers) != 4 or [item[0][5] for item in markers] != [1, 2, 1, 2]:
             raise RuntimeError(f"{name} marker count or phase mismatch: {markers}")
-        if version not in ((24, 25, 26) if name == "apparmor" else (7,)):
+        if version not in ((30, 31, 32) if name == "apparmor" else (9,)):
             raise RuntimeError(f"{name} unexpected marker protocol version {version}")
-        if any(item[1:5] != (42, 43, 0, 7) or item[9:] != (pid, pid) or item[6] == 0 or item[6] != item[7] or not 0 < item[8] <= timestamp for item, timestamp in markers):
+        child_markers = [item for item in frames(data) if item[1] == (9 if name == "apparmor" else 8)]
+        if len(child_markers) != 1:
+            raise RuntimeError(f"{name} child marker count mismatch: {len(child_markers)}")
+        child_values = struct.unpack('<9Q2I', child_markers[0][4])
+        if child_values[:6] != (0x41534243,1,42,43,0,2) or child_values[9] == pid or child_values[9] != child_values[10]:
+            raise RuntimeError(f"{name} child marker identity mismatch: {child_values}")
+        forks = []
+        for item in frames(data):
+            if name == 'apparmor' and item[1] == 5:
+                parent_pid,parent_tid,child_pid,child_tid,parent_ticks,child_ticks,fork_ns,parent_gen,child_gen = struct.unpack('<4I5Q',item[4])
+            elif name == 'landlock' and item[1] == 5 and struct.unpack_from('<I',item[4])[0] == 1:
+                _,parent_pid,parent_tid,child_pid,child_tid,_,parent_ticks,child_ticks,parent_gen,child_gen,_,_,fork_ns = struct.unpack('<6I7Q',item[4])
+            else:
+                continue
+            if (parent_pid,parent_tid,child_pid,child_tid,parent_gen,child_gen) == (pid,pid,child_values[9],child_values[10],markers[0][0][6],child_values[6]):
+                forks.append((item[2],fork_ns))
+        if len(forks) != 1 or forks[0][0] >= child_markers[0][2] or forks[0][1] > child_values[8]:
+            raise RuntimeError(f'{name} child fork/generation join failed: {forks}')
+        if any(item[1:4] != (42, 43, 0) or item[4] not in (2,7) or item[9:] != (pid, pid) or item[6] == 0 or item[6] != item[7] or not 0 < item[8] <= timestamp for item, timestamp in markers):
             raise RuntimeError(f"{name} marker identity mismatch: {markers}")
         if markers[0][0][6:8] != markers[1][0][6:8] or markers[0][0][8] > markers[1][0][8]:
             raise RuntimeError(f"{name} marker generation or clock mismatch")
@@ -120,3 +157,4 @@ finally:
             process.kill()
             process.wait(timeout=5)
         parent.close(); output.close(); error.close()
+    os.close(marker_fd)
