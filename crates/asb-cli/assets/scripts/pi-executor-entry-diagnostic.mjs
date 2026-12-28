@@ -10,17 +10,20 @@ const ENTRY = '        async execute(_toolCallId, { command, timeout }, signal, 
 const LOCAL_OPS = '    const ops = options?.operations ?? createLocalBashOperations({ shellPath: options?.shellPath });';
 const LOCAL_CALL = 'const result = await ops.exec(spawnContext.command, spawnContext.cwd, {';
 const LOCAL_EXEC = 'exec: (command, cwd, { onData, signal, timeout, env }) => {';
+const SPAWN = '                const child = spawn(shell, [...args, command], {';
 const SPAWN_RETURN = '                if (child.pid)\n                    trackDetachedChildPid(child.pid);';
 const SYMBOL = Symbol.for('asb.pi.executor-entry-diagnostic.v1');
 const GUARD = "try { globalThis[Symbol.for('asb.pi.executor-entry-diagnostic.v1')]?.observe(_toolCallId); } catch {}";
 const LAUNCH_GUARD = "try { if (typeof asbObserveLaunch === 'function') asbObserveLaunch(child.pid); } catch {}";
+const SPAWN_BEGIN = "                let asbLaunchToken;\n                try { asbLaunchToken = globalThis[Symbol.for('asb.pi.executor-entry-diagnostic.v1')]?.beginLaunch(asbCallId); } catch {}";
+const SPAWN_END = "                try { globalThis[Symbol.for('asb.pi.executor-entry-diagnostic.v1')]?.endLaunch(asbLaunchToken, child.pid); } catch {}";
 const MAX_RECORDS = 2048;
 
 export function transformExecutor(source, codingVersion, coreVersion) {
   try {
     if (typeof source !== 'string' || codingVersion !== VERSION || coreVersion !== VERSION ||
         createHash('sha256').update(source, 'utf8').digest('hex') !== SOURCE_SHA256) return source;
-    for (const needle of [ENTRY, LOCAL_OPS, LOCAL_CALL, LOCAL_EXEC, SPAWN_RETURN]) {
+    for (const needle of [ENTRY, LOCAL_OPS, LOCAL_CALL, LOCAL_EXEC, SPAWN, SPAWN_RETURN]) {
       const index = source.indexOf(needle);
       if (index < 0 || index !== source.lastIndexOf(needle)) return source;
     }
@@ -30,7 +33,8 @@ export function transformExecutor(source, codingVersion, coreVersion) {
       .replace(LOCAL_CALL, "const asbExec = asbLocalOps ? (command, cwd, options) => ops.exec(command, cwd, options, _toolCallId) : (command, cwd, options) => ops.exec(command, cwd, options);\n                    const result = await asbExec(spawnContext.command, spawnContext.cwd, {")
       .replace(LOCAL_EXEC,
         "exec: (command, cwd, { onData, signal, timeout, env }, asbCallId = undefined) => {\n            const asbObserveLaunch = (pid) => globalThis[Symbol.for('asb.pi.executor-entry-diagnostic.v1')]?.observeLaunch(asbCallId, pid);")
-      .replace(SPAWN_RETURN, `                ${LAUNCH_GUARD}\n${SPAWN_RETURN}`);
+      .replace(SPAWN, `${SPAWN_BEGIN}\n${SPAWN}`)
+      .replace(SPAWN_RETURN, `${SPAWN_END}\n                ${LAUNCH_GUARD}\n${SPAWN_RETURN}`);
   } catch { return source; }
 }
 
@@ -38,9 +42,10 @@ export function transformExecutor(source, codingVersion, coreVersion) {
 // enter the summary. Saturating counters do not grow with a pathological run.
 export function createExecutorDiagnostic(key) {
   if (!Buffer.isBuffer(key) || key.length !== 32) throw new TypeError('invalid diagnostic key');
-  const secret = Buffer.from(key), records = [], launches = [];
+  const secret = Buffer.from(key), records = [], launches = [], brackets = [], active = new Map();
   let state = 'unsupported', dropped = 0, unknown = 0, errors = 0;
   let launchDropped = 0, launchUnknown = 0, launchErrors = 0;
+  let bracketDropped = 0, bracketUnknown = 0, bracketErrors = 0, nextToken = 0;
   const increment = value => Math.min(Number.MAX_SAFE_INTEGER, value + 1);
   const observer = Object.freeze({
     observe(id) {
@@ -58,6 +63,32 @@ export function createExecutorDiagnostic(key) {
         launches.push(createHmac('sha256', secret).update(id, 'utf8').digest('hex'));
       } catch { launchErrors = increment(launchErrors); }
     },
+    // Keep this channel private and bounded. A bracket and a PID are not a
+    // process-generation witness and are never included in the summary.
+    beginLaunch(id) {
+      try {
+        if (typeof id !== 'string' || !id || Buffer.byteLength(id, 'utf8') > 256) { bracketUnknown = increment(bracketUnknown); return undefined; }
+        if (brackets.length + active.size >= MAX_RECORDS || nextToken >= Number.MAX_SAFE_INTEGER) { bracketDropped = increment(bracketDropped); return undefined; }
+        const digest = createHmac('sha256', secret).update(id, 'utf8').digest('hex');
+        const begin = process.hrtime.bigint();
+        if (begin <= 0n) { bracketUnknown = increment(bracketUnknown); return undefined; }
+        const token = ++nextToken;
+        active.set(token, {digest, begin});
+        return token;
+      } catch { bracketErrors = increment(bracketErrors); return undefined; }
+    },
+    endLaunch(token, pid) {
+      try {
+        const entry = active.get(token);
+        if (!entry) { bracketUnknown = increment(bracketUnknown); return; }
+        active.delete(token);
+        const end = process.hrtime.bigint();
+        if (!Number.isSafeInteger(pid) || pid <= 0 || end <= entry.begin) { bracketUnknown = increment(bracketUnknown); return; }
+        brackets.push({digest:entry.digest, pid, begin:entry.begin, end});
+      } catch { active.delete(token); bracketErrors = increment(bracketErrors); }
+    },
+    bracketSnapshot() { return {state, brackets:brackets.map(entry => ({...entry})),
+      pending:active.size, dropped:bracketDropped, unknown:bracketUnknown, errors:bracketErrors}; },
     snapshot() { return {state, records:records.slice(), dropped, unknown, errors,
       launches:launches.slice(), launchDropped, launchUnknown, launchErrors}; },
   });
