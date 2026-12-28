@@ -1291,14 +1291,22 @@ fn summarize_marker_join(
             let Some(windows) = joins[i].windows.get(&parent) else {
                 continue;
             };
-            if windows.len() != 1 {
-                continue;
-            }
             let Some(begin) = joins[i].validator_for_task_sequence(&parent, fork.sequence) else {
+                continue;
+            };
+            let Some(Association::Associated(turn_at_fork)) =
+                indexes[i].get(&parent).map(|index| {
+                    index.classify(Interval {
+                        start: fork.timestamp_ns,
+                        end: fork.timestamp_ns,
+                    })
+                })
+            else {
                 continue;
             };
             for (window, turn) in windows {
                 if *window == begin
+                    && *turn == turn_at_fork
                     && window.start < fork.timestamp_ns
                     && fork.timestamp_ns < window.end
                 {
@@ -2599,6 +2607,100 @@ mod tests {
                 if case >= 5 {
                     assert_eq!(child["status"], "unavailable");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn supervisor_direct_child_handles_sequential_and_ambiguous_apply_windows() {
+        use super::super::{SupervisorLifecycleObservation, replay_marker::Marker};
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let (boundaries, _, execution) = fixture();
+        let sessions = SessionTimeline::pi_root(&boundaries);
+        let binding = JoinBinding {
+            attempt: Some((1, 2)),
+            assignments: [(0, (1, 2)), (1, (2, 4))].into(),
+        };
+        // Distinct transport order alone is insufficient if the retained
+        // monotonic timestamps overlap or meet at the child's fork.
+        for case in 0..3 {
+            let file = marker_descriptor::sealed_stream(MAX_BYTES, |output| {
+                header(output, target)?;
+                for collector in 0..2 {
+                    for ordinal in 0..2 {
+                        let first = ordinal == 0;
+                        let sequence = ordinal * 5 + 1;
+                        let (start, finish, fork_ns) = if first {
+                            (10, if case == 1 { 24 } else if case == 2 { 21 } else { 15 }, 11)
+                        } else {
+                            (20, 25, 21)
+                        };
+                        let begin = Marker {
+                            sequence,
+                            attempt_hi: 1,
+                            attempt_lo: 2,
+                            ordinal,
+                            operation: 2 + ordinal * 2,
+                            phase: 1,
+                            generation: 1,
+                            leader_generation: 1,
+                            monotonic_ns: start,
+                            pid: 42,
+                            tid: 42,
+                        };
+                        let child = 43 + ordinal as u32;
+                        let generation = 2 + ordinal;
+                        marker(output, collector, &begin)?;
+                        lifecycle(output, collector, &SupervisorLifecycleObservation {
+                            sequence: sequence + 1, fork: true, parent_pid: 42, parent_tid: 42,
+                            parent_generation: 1, parent_leader_generation: 1,
+                            child_pid: child, child_tid: child, child_generation: generation,
+                            child_leader_generation: generation, timestamp_ns: fork_ns,
+                        })?;
+                        event(output, collector, &SupervisorHookObservation {
+                            sequence: sequence + 2, pid: child, tid: child, generation,
+                            leader_generation: generation, hook_id: 7,
+                            entry_ns: fork_ns + 1, exit_ns: fork_ns + 2,
+                        })?;
+                        lifecycle(output, collector, &SupervisorLifecycleObservation {
+                            sequence: sequence + 3, fork: false, parent_pid: 0, parent_tid: 0,
+                            parent_generation: 0, parent_leader_generation: 0,
+                            child_pid: child, child_tid: child, child_generation: generation,
+                            child_leader_generation: generation, timestamp_ns: fork_ns + 3,
+                        })?;
+                        marker(output, collector, &Marker {
+                            sequence: sequence + 4, phase: 2, monotonic_ns: finish, ..begin
+                        })?;
+                    }
+                    collector_end(output, collector, &serde_json::json!({"hook_totals":{"observed":2},
+                        "quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"}))?;
+                }
+                end(output)
+            }).unwrap();
+            let result = summarize_with_binding(
+                &file,
+                target,
+                &boundaries,
+                &sessions,
+                &execution,
+                &binding,
+                StreamIntegrity::Sealed,
+            )
+            .unwrap();
+            for collector in result {
+                let expected = if case == 0 {
+                    serde_json::json!([{"turn":1,"hook":7,"count":1},{"turn":2,"hook":7,"count":1}])
+                } else {
+                    serde_json::json!([{"turn":1,"hook":7,"count":1}])
+                };
+                assert_eq!(
+                    collector["replay_apply_observation"]["direct_child_temporal"]["assigned"],
+                    expected,
+                    "case {case}"
+                );
             }
         }
     }
