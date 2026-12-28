@@ -541,6 +541,7 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
         "landlock-supervisor-session-temporal.json",
         "agent-sessions.json",
         "callback-window-evidence.json",
+        "opencode-tool-hook-diagnostic.json",
     ]
     .map(|name| measurement_dir.join(name));
     let private_document_identities: BTreeSet<_> = private_documents
@@ -2818,6 +2819,7 @@ mod tests {
             "landlock-session-temporal.json",
             "apparmor-supervisor-session-temporal.json",
             "landlock-supervisor-session-temporal.json",
+            "opencode-tool-hook-diagnostic.json",
         ]
         .iter()
         .enumerate()
@@ -2847,6 +2849,7 @@ mod tests {
                     "link-alias",
                     "stale-supervisor-secret",
                     "session-temporal",
+                    "opencode-tool-hook-diagnostic",
                     "private-hard-",
                     "private-link-",
                     "malformed stale private evidence",

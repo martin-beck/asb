@@ -390,6 +390,22 @@ unsupported versions, a missing observation key or an unavailable summary may
 produce no diagnostic. The sorted marker matches do not establish execution
 order. Retained summaries are attempt-owned evidence, not report attribution.
 
+For OpenCode, `ASB_OPENCODE_TOOL_HOOK_DIAGNOSTIC=1` enables bounded,
+best-effort observations of the plugin's tool-before and tool-after callbacks
+in the existing private `opencode-turns.json` summary. After validation, ASB
+retains it as private `measurements/opencode-tool-hook-diagnostic.json`; absent
+measurements, missing summaries or publication errors can leave it unavailable.
+It works independently
+of run, record or replay mode; replay hooks can describe replayed operations,
+not execution of the originally recorded tool. It records local ordinals and
+callback timestamps, never raw IDs, arguments, output or keyed digests. A
+missing key, duplicate/missing ID, missing after callback or overflow remains
+explicitly incomplete. Hook availability depends on the installed OpenCode;
+neither a matching version nor callback observations establish binary source
+provenance, process generation, asynchronous ownership, full coverage or causal
+collector attribution. Run `node crates/asb-cli/tests/opencode_turns.mjs` for
+offline synthetic plugin tests; these do not qualify an installed binary.
+
 For snapshot native replay with Pi or OpenCode, an optional bounded private
 broker receipt can match a replay dispatch ordinal to one completed semantic
 tool operation by an attempt-local keyed call-ID digest. Only one-to-one

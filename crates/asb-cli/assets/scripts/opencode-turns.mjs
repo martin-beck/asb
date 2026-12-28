@@ -52,8 +52,45 @@ function toolKind(name) {
   return 'tool.call';
 }
 
-export function createTurnObserver(destination, clock = clockEvidence, now = () => process.hrtime.bigint(), keyText) {
+export function createTurnObserver(destination, clock = clockEvidence, now = () => process.hrtime.bigint(), keyText, hookDiagnostic = false) {
   const evidence = clock();
+  const hookKey = /^[0-9a-f]{64}$/.test(keyText || '') ? Buffer.from(keyText, 'hex') : undefined;
+  const hookRecords = [], hookActive = new Map(), hookSeen = new Set();
+  let hookObserved = 0, hookDropped = 0, hookInvalid = 0, hookAmbiguous = 0;
+  const hookLimit = 1024, hookIncrement = value => Math.min(Number.MAX_SAFE_INTEGER, value + 1);
+  function observeHook(kind, input) {
+    try {
+      hookObserved = hookIncrement(hookObserved);
+      const session = input?.sessionID, call = input?.callID;
+      if (!hookKey || typeof session !== 'string' || typeof call !== 'string'
+          || !session || !call || Buffer.byteLength(session, 'utf8') > 256 || Buffer.byteLength(call, 'utf8') > 256) {
+        hookInvalid = hookIncrement(hookInvalid); return;
+      }
+      const id = createHmac('sha256', hookKey).update('opencode-hook-v1\0').update(JSON.stringify([session, call])).digest('hex');
+      if (hookRecords.length >= hookLimit) { hookDropped = hookIncrement(hookDropped); return; }
+      let ordinal;
+      if (kind === 'before') {
+        if (hookSeen.has(id)) { hookAmbiguous = hookIncrement(hookAmbiguous); return; }
+        ordinal = hookSeen.size + 1;
+        hookSeen.add(id); hookActive.set(id, ordinal);
+      } else {
+        ordinal = hookActive.get(id);
+        if (ordinal === undefined) { hookAmbiguous = hookIncrement(hookAmbiguous); return; }
+        hookActive.delete(id);
+      }
+      let time = null;
+      try { time = timestamp(); } catch { hookInvalid = hookIncrement(hookInvalid); }
+      hookRecords.push({kind, operation:ordinal, timestamp_ns:time});
+    } catch { hookInvalid = hookIncrement(hookInvalid); }
+  }
+  function hookDocument() {
+    return {schema_version:1, source:'opencode-tool-hook-callback-v1',
+      clock:'CLOCK_MONOTONIC', clock_domain:evidence.clock_domain,
+      timestamp_origin:'adapter-callback-observed', causal_ownership:'unknown',
+      process_generation:'unknown', completeness:'unknown', observed:hookObserved,
+      dropped:hookDropped, invalid:hookInvalid, ambiguous:hookAmbiguous,
+      active:hookActive.size, records:hookRecords};
+  }
   let root, active, valid = true, ended = false, finishes = 0;
   const turns = [], operations = [];
   const sessions = new Map();
@@ -165,6 +202,7 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
       sessions:[...sessions.values()].map(s => ({id:s.id, parent:s.parent, completed:s.id === 1 ? boundaries.completed : sessionValid && s.completed && !s.active,
         turns:s.id === 1 ? boundaries.turns : s.turns}))} : undefined;
     writeFileSync(temporary, JSON.stringify({turn_boundaries:boundaries, semantic_operations:operations, semantic_markers:markerDocument(), semantic_marker_timing:markerTimingDocument(),
+      ...(hookDiagnostic ? {tool_hook_diagnostic:hookDocument()} : {}),
       ...(timeline ? {session_timeline:timeline, delegated_semantic_callbacks:childDocument()} : {})}), {mode:0o600});
     const fd = openSync(temporary, 'r');
     try { fsyncSync(fd); } finally { closeSync(fd); }
@@ -312,7 +350,10 @@ export function createTurnObserver(destination, clock = clockEvidence, now = () 
       write();
     }
   }
-  return {event({event}) {
+  return {...(hookDiagnostic ? {
+    'tool.execute.before': async input => { observeHook('before', input); },
+    'tool.execute.after': async input => { observeHook('after', input); },
+  } : {}), event({event}) {
     const markerWasAmbiguous = markerSessionAmbiguous;
     if (event?.type === 'session.created' && event.properties?.info?.parentID) markerSessionAmbiguous = true;
     if (event?.type === 'message.part.updated' && event.properties?.part?.sessionID
@@ -343,6 +384,8 @@ export default async function () {
   const destination = process.env.ASB_OPENCODE_TURNS_PATH;
   if (!destination) throw new Error('OpenCode turn evidence destination is unavailable');
   const key = process.env.ASB_OPENCODE_CALL_JOIN_KEY;
+  const hookDiagnostic = process.env.ASB_OPENCODE_TOOL_HOOK_DIAGNOSTIC === '1';
   delete process.env.ASB_OPENCODE_CALL_JOIN_KEY;
-  return createTurnObserver(destination, clockEvidence, await monotonicClock(), key);
+  delete process.env.ASB_OPENCODE_TOOL_HOOK_DIAGNOSTIC;
+  return createTurnObserver(destination, clockEvidence, await monotonicClock(), key, hookDiagnostic);
 }

@@ -1709,6 +1709,7 @@ impl<'a> CompletedAttempt<'a> {
         settled.retain_semantic_markers(adapter_artifacts.semantic_markers.clone());
         settled.retain_semantic_marker_timing(adapter_artifacts.semantic_marker_timing.clone());
         settled.retain_delegated_callbacks(adapter_artifacts.delegated_callbacks.clone());
+        settled.retain_tool_hook_diagnostic(adapter_artifacts.tool_hook_diagnostic.as_ref());
         let replay_observation = settled
             .evidence
             .guest

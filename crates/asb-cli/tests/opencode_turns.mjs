@@ -216,6 +216,62 @@ try {
   noKey.part({type:'step-finish', reason:'stop'});
   noKey.emit('session.status', {sessionID:'root', status:{type:'idle'}});
   assert.equal(noKey.read().semantic_operations[2].proxy_call_id_sha256, undefined);
+
+  const hookPath = join(root, 'hook-diagnostic.json');
+  const hooks = createTurnObserver(hookPath, clock, () => time++, key, true);
+  assert.equal(typeof hooks['tool.execute.before'], 'function');
+  const inputA = {sessionID:'private-session', callID:'private-call-a', tool:'bash'};
+  const inputB = {sessionID:'private-session', callID:'private-call-b', tool:'read'};
+  const output = {args:{secret:'private-arguments'}};
+  await Promise.all([hooks['tool.execute.before'](inputA, output), hooks['tool.execute.before'](inputB, output)]);
+  await hooks['tool.execute.after'](inputB, {output:'private-output'});
+  await hooks['tool.execute.after'](inputA, {output:'private-output'});
+  await hooks['tool.execute.before'](inputA, output); // duplicate identity is not reused
+  await hooks['tool.execute.after']({sessionID:'private-session', callID:'missing'}, output);
+  await hooks['tool.execute.before'](Object.defineProperty({}, 'sessionID', {get() { throw Error('private-error'); }}), output);
+  assert.deepEqual(output, {args:{secret:'private-arguments'}});
+  hooks.event({event:{type:'session.created', properties:{info:{id:'root'}}}});
+  hooks.event({event:{type:'message.part.updated', properties:{part:{sessionID:'root', messageID:'m1', type:'step-start'}}}});
+  hooks.event({event:{type:'message.part.updated', properties:{part:{sessionID:'root', messageID:'m1', type:'step-finish', reason:'stop'}}}});
+  hooks.event({event:{type:'session.status', properties:{sessionID:'root', status:{type:'idle'}}}});
+  const hookDocument = JSON.parse(readFileSync(hookPath, 'utf8')).tool_hook_diagnostic;
+  assert.deepEqual(hookDocument.records.map(record => [record.kind, record.operation]),
+    [['before',1], ['before',2], ['after',2], ['after',1]]);
+  assert.equal(hookDocument.ambiguous, 2);
+  assert.equal(hookDocument.invalid, 1);
+  assert.equal(hookDocument.active, 0);
+  assert.equal(hookDocument.completeness, 'unknown');
+  assert.equal(hookDocument.causal_ownership, 'unknown');
+  assert(!JSON.stringify(hookDocument).includes('private'));
+  assert(!JSON.stringify(hookDocument).includes(key));
+
+  const noHookKeyPath = join(root, 'hook-no-key.json');
+  const noHookKey = createTurnObserver(noHookKeyPath, clock, () => time++, undefined, true);
+  await noHookKey['tool.execute.before'](inputA, output);
+  noHookKey.event({event:{type:'session.created', properties:{info:{id:'root'}}}});
+  noHookKey.event({event:{type:'message.part.updated', properties:{part:{sessionID:'root', messageID:'m', type:'step-start'}}}});
+  assert.equal(JSON.parse(readFileSync(noHookKeyPath, 'utf8')).tool_hook_diagnostic.invalid, 1);
+  const disabledHooks = createTurnObserver(join(root, 'hooks-disabled.json'), clock, () => time++, key);
+  assert.equal(disabledHooks['tool.execute.before'], undefined);
+
+  const overflowPath = join(root, 'hook-overflow.json');
+  const overflow = createTurnObserver(overflowPath, clock, () => time++, key, true);
+  for (let index = 0; index < 1025; index++) await overflow['tool.execute.before']({sessionID:'s', callID:`c${index}`}, output);
+  overflow.event({event:{type:'session.created', properties:{info:{id:'root'}}}});
+  overflow.event({event:{type:'message.part.updated', properties:{part:{sessionID:'root', messageID:'m', type:'step-start'}}}});
+  const overflowDocument = JSON.parse(readFileSync(overflowPath, 'utf8')).tool_hook_diagnostic;
+  assert.equal(overflowDocument.records.length, 1024);
+  assert.equal(overflowDocument.dropped, 1);
+
+  // OpenCode composes plugin hooks; the diagnostic never mutates replay inputs.
+  for (const mode of ['record', 'replay']) {
+    const calls = [];
+    const replayHook = async (input, value) => { calls.push([mode, input.callID, value]); };
+    await hooks['tool.execute.before'](inputB, output);
+    await replayHook(inputB, output);
+    assert.equal(calls[0][1], inputB.callID);
+    assert.equal(calls[0][2], output);
+  }
   const incomplete = create('incomplete.json');
   incomplete.part({type:'step-start'});
   incomplete.emit('session.status', {sessionID:'root', status:{type:'idle'}});

@@ -362,7 +362,49 @@ impl ExecutedAttempt {
     }
 }
 
+fn publish_tool_hook_diagnostic(directory: &Path, diagnostic: &serde_json::Value) {
+    if crate::evidence::write_json(
+        &directory.join("opencode-tool-hook-diagnostic.json"),
+        diagnostic,
+    )
+    .is_err()
+    {
+        eprintln!("ASB: optional OpenCode tool hook diagnostic could not be published");
+    }
+}
+
+#[test]
+fn optional_tool_hook_diagnostic_publication_preserves_data_and_fails_open() {
+    let root =
+        crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-tool-hook-publication-")
+            .unwrap();
+    let diagnostic = serde_json::json!({"schema_version":1,"records":[]});
+    publish_tool_hook_diagnostic(&root, &diagnostic);
+    let path = root.join("opencode-tool-hook-diagnostic.json");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap(),
+        diagnostic
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    publish_tool_hook_diagnostic(&root.join("missing"), &diagnostic);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 impl SettledAttempt {
+    pub fn retain_tool_hook_diagnostic(&mut self, diagnostic: Option<&serde_json::Value>) {
+        if let (Some(session), Some(diagnostic)) = (self.prepared.measurements.as_mut(), diagnostic)
+        {
+            publish_tool_hook_diagnostic(&session.dir, diagnostic);
+        }
+    }
+
     pub fn retain_turns(&mut self, turns: Option<measurements::turns::Boundaries>) {
         if let Some(session) = self.prepared.measurements.as_mut() {
             session

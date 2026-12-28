@@ -3229,6 +3229,7 @@ fn load_collectors_inner(
                 Some(
                     "run.json"
                         | "session-temporal-current.json"
+                        | "opencode-tool-hook-diagnostic.json"
                         | "apparmor-complete-event-details.json"
                         | "landlock-raw-verification.json"
                         | "landlock-effective-qualification.json"
