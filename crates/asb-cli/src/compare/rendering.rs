@@ -2724,8 +2724,31 @@ fn render_streamed_apply_observation(value: &Value) -> String {
         for count in unmatched.values() {
             unassigned = unassigned.checked_add(count.as_u64()?)?;
         }
+        let child = match value.get("direct_child_temporal") {
+            None => String::new(),
+            Some(child) if child["status"] == "unavailable" => {
+                "<p>Direct-child temporal observations are unavailable.</p>".into()
+            }
+            Some(child) if child["status"] == "partial" => {
+                let mut child_rows = String::new();
+                for item in child["assigned"].as_array()? {
+                    let (turn, hook, count) = (
+                        item["turn"].as_u64()?,
+                        item["hook"].as_u64()?,
+                        item["count"].as_u64()?,
+                    );
+                    child_rows.push_str(&format!(
+                        "<tr><td>{turn}</td><td>{hook}</td><td>{count}</td></tr>"
+                    ));
+                }
+                format!(
+                    "<h5>Direct-child temporal observations</h5><p>Observed direct children born during an apply interval. This is not a launch or causal-ownership witness, and coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{child_rows}</tbody></table>"
+                )
+            }
+            Some(_) => return None,
+        };
         Some(format!(
-            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}; recorded hook loss: {hook_loss}. Matches are temporal observations, not causal ownership; coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}; recorded hook loss: {hook_loss}. Matches are temporal observations, not causal ownership; coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>{child}"
         ))
     }
     checked(value).unwrap_or_else(|| {

@@ -200,6 +200,7 @@ pub(crate) fn supervisor_hook_stream(
     supervisor_mixed_stream(reader, target, |record| match record {
         measurements::SupervisorStreamRecord::Hook(event) => emit(event),
         measurements::SupervisorStreamRecord::Marker(_) => Ok(()),
+        measurements::SupervisorStreamRecord::Lifecycle(_) => Ok(()),
     })
 }
 
@@ -228,7 +229,24 @@ pub(crate) fn supervisor_mixed_stream(
             counts.observe(&observation)?;
             (emit.borrow_mut())(measurements::SupervisorStreamRecord::Hook(&observation))
         },
-        |_| Ok(()),
+        |record| {
+            let observation = measurements::SupervisorLifecycleObservation {
+                sequence: record.sequence,
+                fork: record.kind == core_protocol::LifecycleKind::Fork,
+                parent_pid: record.parent_tgid,
+                parent_tid: record.parent_tid,
+                parent_generation: record.parent_generation,
+                parent_leader_generation: record.parent_process_generation,
+                child_pid: record.child_tgid,
+                child_tid: record.child_tid,
+                child_generation: record.child_generation,
+                child_leader_generation: record.child_process_generation,
+                timestamp_ns: record.timestamp_ns,
+            };
+            (emit.borrow_mut())(measurements::SupervisorStreamRecord::Lifecycle(
+                &observation,
+            ))
+        },
         |marker| (emit.borrow_mut())(measurements::SupervisorStreamRecord::Marker(&marker)),
     )?;
     if stream.target.is_none_or(|receipt| {

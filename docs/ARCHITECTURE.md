@@ -1,5 +1,14 @@
 # Architecture
 
+Supervisor streams retain collector-ordered fork and exit records alongside
+apply markers and hook intervals. A separate direct-child temporal projection
+requires a unique generation, a matching observed exit, a bound apply window,
+and no reported hook or marker loss. Missing AppArmor thread-leader generations
+remain unknown. This projection does not add events to causal turn counts:
+fork timing does not establish an operation-specific launch, descendant coverage,
+collector completeness, or ownership. Older streams lack lifecycle records and
+leave the projection unavailable.
+
 The private causal-task-attribution module is an unwired, bounded streaming
 prototype, not a collector or report feature. It requires externally qualified,
 attempt- and clock-bound ordered operation/task, explicit launch, and exclusive

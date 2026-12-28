@@ -1,5 +1,11 @@
 # Development
 
+Run the focused `supervisor_direct_child_requires_matching_lifecycle_and_loss_free_capture`,
+`versioned_exit_records_are_bounded_and_generation_qualified`, and
+`lifecycle_round_trips_and_rejects_malformed_or_lossy_streams` tests for the
+supervisor lifecycle handoff. Its direct-child projection is partial temporal
+evidence only, and is unavailable for legacy streams or reported capture loss.
+
 `cargo test --locked --offline -p asb-cli --lib
 causal_task_attribution::tests` exercises the unwired, agent-independent
 operation/task streaming prototype using synthetic records. Exclusive context,

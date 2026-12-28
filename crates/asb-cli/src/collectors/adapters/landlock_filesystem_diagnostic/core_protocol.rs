@@ -2427,6 +2427,25 @@ mod tests {
     #[test]
     fn lifecycle_round_trips_and_rejects_malformed_or_lossy_streams() {
         let (bytes, fork_offset) = lifecycle_stream();
+        let target = crate::measurements::ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 123,
+        };
+        let mut supervisor_lifecycle = Vec::new();
+        let mut attached = bytes.clone();
+        attached[HEADER_BYTES + 4..HEADER_BYTES + 8].copy_from_slice(&1u32.to_le_bytes());
+        super::super::supervisor_mixed_stream(&attached[..], target, |record| {
+            if let crate::measurements::SupervisorStreamRecord::Lifecycle(record) = record {
+                supervisor_lifecycle.push((record.sequence, record.fork, record.child_generation));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(supervisor_lifecycle.len(), 2);
+        assert!(supervisor_lifecycle[0].1);
+        assert!(!supervisor_lifecycle[1].1);
+        assert!(supervisor_lifecycle[0].0 < supervisor_lifecycle[1].0);
+        assert_eq!(supervisor_lifecycle[0].2, supervisor_lifecycle[1].2);
         let decoded = decode(&bytes).unwrap();
         let records = decoded.lifecycle.unwrap();
         assert_eq!(records.len(), 2);
