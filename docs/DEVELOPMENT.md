@@ -14,6 +14,11 @@ loading compares the sample against the retained capture without qualifying
 attempt, boot, namespace or capture ownership. Run
 `apparmor_lifecycle_report_rejects_replaced_or_mutated_capture` and
 `apparmor_lifecycle_capture_to_session_publication` for this path.
+Landlock optionally binds a diagnostic to the captured bytes and target for
+report-time consistency checking; it does not bind attempt, boot, namespace or
+capture ownership. Missing, changed, or old receipts stay unavailable. Run
+`session_temporal_publishes_landlock_lifecycle_evidence` for the focused
+capture-reconciliation positive and negative checks.
 
 Agent-tree AppArmor and Landlock temporal summaries retain bounded process
 generation observations in the existing capture pass. Run the focused

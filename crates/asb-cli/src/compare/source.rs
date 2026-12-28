@@ -698,37 +698,75 @@ mod tests {
     }
 
     #[test]
-    fn apparmor_lifecycle_candidate_requires_matching_publication() {
+    fn lifecycle_candidates_require_matching_publication() {
         let token = "current";
         let (boundaries, timeline, _, _) =
             crate::measurements::callback_windows::tests::report_fixture(token);
         let sample = serde_json::json!({"schema_version":1,"status":"unverified-diagnostic"});
         let summary = serde_json::json!({"publication":token,"incomplete_sessions":true,
             "status":"temporal-observation","by_session_turn":[],"process_lifecycle":sample});
+        for collector in ["apparmor", "landlock"] {
+            let run = serde_json::json!({"agent_temporal_schema":1,
+            "session_temporal_publication":token,"agent_temporal_timeline":timeline,
+            "agent_temporal_observations":{collector:summary}});
+            let documents = BTreeMap::from([
+                ("agent-turns".into(), boundaries.clone()),
+                (
+                    "turn-measurements".into(),
+                    serde_json::json!({"session_temporal_publication":token}),
+                ),
+            ]);
+            let mut valid = documents.clone();
+            assert_eq!(
+                validate_session_temporal_publication(&mut valid, Some(&run)),
+                if collector == "apparmor" {
+                    (Some(sample.clone()), None)
+                } else {
+                    (None, Some(sample.clone()))
+                }
+            );
+            assert_eq!(
+                valid[&format!("{collector}-session-temporal")]["process_lifecycle"]["status"],
+                "unavailable"
+            );
+            if collector == "landlock" {
+                for (bound, matches) in [(false, true), (true, false)] {
+                    let mut denied = valid.clone();
+                    reconcile_landlock_lifecycle(&mut denied, Some(&sample), bound, |_| matches);
+                    assert_eq!(
+                        denied["landlock-session-temporal"]["process_lifecycle"]["status"],
+                        "unavailable"
+                    );
+                }
+                reconcile_landlock_lifecycle(&mut valid, Some(&sample), true, |_| true);
+                let result = &valid["landlock-session-temporal"]["process_lifecycle"];
+                assert_eq!(result["capture_consistency"], "matched-retained-raw");
+                assert_eq!(result["status"], "unverified-diagnostic");
+                assert_eq!(result["attempt_identity"], "unknown");
+                assert_eq!(result["join_qualification"], "unavailable");
+                assert!(result.get("records").is_none());
+            }
+            let mut stale = run.clone();
+            stale["agent_temporal_observations"][collector]["publication"] =
+                serde_json::json!("old");
+            assert_eq!(
+                validate_session_temporal_publication(&mut documents.clone(), Some(&stale)),
+                (None, None)
+            );
+        }
         let run = serde_json::json!({"agent_temporal_schema":1,
             "session_temporal_publication":token,"agent_temporal_timeline":timeline,
-            "agent_temporal_observations":{"apparmor":summary}});
-        let documents = BTreeMap::from([
+            "agent_temporal_observations":{"apparmor":summary,"landlock":summary}});
+        let mut documents = BTreeMap::from([
             ("agent-turns".into(), boundaries),
             (
                 "turn-measurements".into(),
                 serde_json::json!({"session_temporal_publication":token}),
             ),
         ]);
-        let mut valid = documents.clone();
         assert_eq!(
-            validate_session_temporal_publication(&mut valid, Some(&run)),
-            Some(sample)
-        );
-        assert_eq!(
-            valid["apparmor-session-temporal"]["process_lifecycle"]["status"],
-            "unavailable"
-        );
-        let mut stale = run.clone();
-        stale["agent_temporal_observations"]["apparmor"]["publication"] = serde_json::json!("old");
-        assert_eq!(
-            validate_session_temporal_publication(&mut documents.clone(), Some(&stale)),
-            None
+            validate_session_temporal_publication(&mut documents, Some(&run)),
+            (Some(sample.clone()), Some(sample))
         );
     }
 
@@ -2766,11 +2804,31 @@ fn validate_historical_semantic_operations(
     Ok(())
 }
 
+fn reconcile_landlock_lifecycle(
+    documents: &mut BTreeMap<String, Value>,
+    sample: Option<&Value>,
+    raw_capture_bound: bool,
+    matches_capture: impl FnOnce(&Value) -> bool,
+) {
+    if raw_capture_bound
+        && let Some(sample) = sample
+        && matches_capture(sample)
+        && let Some(temporal) = documents.get_mut("landlock-session-temporal")
+    {
+        temporal["process_lifecycle"] = serde_json::json!({"schema_version":1,
+            "status":"unverified-diagnostic", "capture_consistency":"matched-retained-raw",
+            "attempt_identity":"unknown", "boot_identity":"unknown", "pid_namespace":"unknown",
+            "capture_identity":"unknown", "join_qualification":"unavailable",
+            "roles":"unknown", "causal_ownership":"unknown"});
+    }
+}
+
 fn validate_session_temporal_publication(
     documents: &mut BTreeMap<String, Value>,
     run: Option<&Value>,
-) -> Option<Value> {
+) -> (Option<Value>, Option<Value>) {
     let mut apparmor_lifecycle = None;
+    let mut landlock_lifecycle = None;
     let embedded = run
         .and_then(|run| run.get("agent_temporal_observations"))
         .and_then(Value::as_object);
@@ -2870,6 +2928,9 @@ fn validate_session_temporal_publication(
             if name == "apparmor-session-temporal" && value["status"] == "temporal-observation" {
                 apparmor_lifecycle = value.get("process_lifecycle").cloned();
             }
+            if name == "landlock-session-temporal" && value["status"] == "temporal-observation" {
+                landlock_lifecycle = value.get("process_lifecycle").cloned();
+            }
             value["process_lifecycle"] = serde_json::json!({"schema_version":1,
                 "status":"unavailable","reason":"diagnostic sample not reconciled against capture"});
         }
@@ -2903,7 +2964,7 @@ fn validate_session_temporal_publication(
                 serde_json::json!({"schema_version":1,"status":"unavailable"});
         }
     }
-    apparmor_lifecycle
+    (apparmor_lifecycle, landlock_lifecycle)
 }
 
 fn discard_stale_replay_identity(run: &Value, documents: &mut BTreeMap<String, Value>) {
@@ -3332,7 +3393,7 @@ fn load_collectors_inner(
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         });
-    let apparmor_lifecycle =
+    let (apparmor_lifecycle, landlock_lifecycle) =
         validate_session_temporal_publication(&mut documents, temporal_run.as_ref());
     documents.remove("callback-window-evidence");
     validate_recorded_semantic_operations(&mut documents)?;
@@ -3794,12 +3855,19 @@ fn load_collectors_inner(
                 )));
             }
         }
+        let mut lifecycle_capture = open_landlock_capture(measurement_dir).map_err(Error::Input)?;
+        let verification_capture = lifecycle_capture
+            .as_ref()
+            .map(fs::File::try_clone)
+            .transpose()
+            .map_err(|error| Error::Input(error.to_string()))?;
         let verification =
-            crate::collectors::adapters::landlock::verify_report_details_and_qualification(
+            crate::collectors::adapters::landlock::implementation::verify_report_details_with_capture(
                 measurement_dir,
                 &analysis,
                 documents.get("turn-measurements"),
                 &documents,
+                verification_capture,
             )
             .map_err(|error| Error::Input(format!("Landlock report validation failed: {error}")))?;
         let status = verification.status;
@@ -3809,6 +3877,17 @@ fn load_collectors_inner(
         landlock_verified = verification.raw_capture_bound
             && verification.turn_clock_reconciled
             && verification.classification_reconciled;
+        reconcile_landlock_lifecycle(
+            &mut documents,
+            landlock_lifecycle.as_ref(),
+            verification.raw_capture_bound,
+            |sample| {
+                lifecycle_capture.as_mut().is_some_and(|capture|
+                crate::collectors::adapters::landlock::implementation::lifecycle_capture_matches(
+                    measurement_dir, capture, &analysis, sample,
+                ))
+            },
+        );
         if verification.raw_capture_bound {
             for (name, expected) in [
                 ("landlock.captured_events", verification.captured_events),

@@ -10,13 +10,14 @@ AppArmor fork records include it only for leader tasks. Legacy streams lacking
 exit records are unavailable. Neither stream exports individual exec events.
 Loss, reconciliation, live-attach, and drainage qualifications remain attached.
 Attempt, boot, PID namespace and capture identities are not bound: this sample
-must not be used for attribution, ancestry or cross-run joins. Report loading
-discards it because it is not independently reconciled against the raw capture.
-New AppArmor diagnostics include a byte digest and target receipt. Report
-loading may check the bounded sample against the same opened capture used by
-page verification, then report consistency only. This does not authenticate
-capture ownership, attempt, boot or namespace, or establish attribution. The
-checks detect changes during observed reads, not all concurrent mutations.
+must not be used for attribution, ancestry or cross-run joins. New samples from
+both collectors can carry an unverified receipt with the stopped stream digest,
+length and target. Report loading compares the sample with its retained stream
+and reports only consistency; missing, legacy or inconsistent receipts remain
+unavailable. The checks use one opened capture, pathname identity checks and
+matching bounded reads. They detect changes during those reads but do not make
+the file immutable, authenticate its owner, boot, namespace or attempt, prove
+completeness, or permit attribution and joins.
 
 Agent-tree AppArmor and Landlock session summaries group captured hook intervals
 by the observed PID and process-start boottime generation, with per-session-turn,
