@@ -1916,6 +1916,32 @@ mod tests {
     }
 
     #[test]
+    fn opt_in_real_replay_capture_decodes_nonce_observations() {
+        let Some(path) = std::env::var_os("ASB_TEST_APPARMOR_REPLAY_CAPTURE") else {
+            return;
+        };
+        let mut nonces = Vec::new();
+        let stream = decode_supervisor_reader(
+            std::fs::File::open(path).unwrap(),
+            |_| Ok(()),
+            |_| Ok(()),
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+            |_| Ok(()),
+            |item| {
+                nonces.push(item.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!((33..=35).contains(&stream.version));
+        assert_eq!(nonces.len(), 2);
+        assert!(nonces[0].parent && !nonces[1].parent);
+        assert_eq!(nonces[0].nonce, nonces[1].nonce);
+        assert!(nonces[0].sequence < nonces[1].sequence);
+    }
+
+    #[test]
     fn buffered_decoder_handles_short_reads_and_reduces_source_calls() {
         struct Counted<'a> {
             bytes: &'a [u8],
