@@ -568,7 +568,8 @@ impl Drop for StreamPermit {
         ACTIVE_STREAMS.store(false, std::sync::atomic::Ordering::Release);
     }
 }
-const MAGIC: &[u8; 8] = b"ASBSUP02";
+const MAGIC: &[u8; 8] = b"ASBSUP03";
+const PREVIOUS_MAGIC: &[u8; 8] = b"ASBSUP02";
 const LEGACY_MAGIC: &[u8; 8] = b"ASBSUP01";
 const EVENT_BYTES: usize = 51;
 
@@ -619,6 +620,33 @@ pub(crate) fn marker(
     }
     write(output, &marker.pid.to_le_bytes())?;
     write(output, &marker.tid.to_le_bytes())
+}
+
+pub(crate) fn lifecycle(
+    output: &mut dyn Write,
+    collector: u8,
+    record: &super::SupervisorLifecycleObservation,
+) -> Result<(), String> {
+    write(output, &[6, collector, u8::from(record.fork)])?;
+    write(output, &record.sequence.to_le_bytes())?;
+    for value in [
+        record.parent_pid,
+        record.parent_tid,
+        record.child_pid,
+        record.child_tid,
+    ] {
+        write(output, &value.to_le_bytes())?;
+    }
+    for value in [
+        record.parent_generation,
+        record.parent_leader_generation,
+        record.child_generation,
+        record.child_leader_generation,
+        record.timestamp_ns,
+    ] {
+        write(output, &value.to_le_bytes())?;
+    }
+    Ok(())
 }
 
 pub(crate) fn collector_end(
@@ -700,6 +728,13 @@ struct MarkerJoin {
     windows: JoinWindows,
     seen: usize,
     invalid: bool,
+    lifecycle: Vec<super::SupervisorLifecycleObservation>,
+    lifecycle_invalid: bool,
+    has_lifecycle_format: bool,
+    marker_order: std::collections::BTreeMap<
+        super::turn_attribution::Task,
+        Vec<(super::turn_attribution::Interval, u64, u64)>,
+    >,
 }
 
 impl MarkerJoin {
@@ -747,7 +782,69 @@ impl MarkerJoin {
             },
             turn,
         ));
+        self.marker_order.entry(task).or_default().push((
+            super::turn_attribution::Interval {
+                start: begin.monotonic_ns,
+                end: marker.monotonic_ns,
+            },
+            begin.sequence,
+            marker.sequence,
+        ));
     }
+
+    fn validator_for_task_sequence(
+        &self,
+        task: &super::turn_attribution::Task,
+        sequence: u64,
+    ) -> Option<super::turn_attribution::Interval> {
+        let mut matches = self
+            .marker_order
+            .get(task)?
+            .iter()
+            .filter(|(_, start, end)| *start < sequence && sequence < *end);
+        let first = matches.next()?.0;
+        matches.next().is_none().then_some(first)
+    }
+}
+
+fn decode_lifecycle(body: &[u8; 66]) -> Result<super::SupervisorLifecycleObservation, String> {
+    let record = super::SupervisorLifecycleObservation {
+        sequence: read_u64(&body[2..10]),
+        fork: body[1] == 1,
+        parent_pid: read_u32(&body[10..14]),
+        parent_tid: read_u32(&body[14..18]),
+        child_pid: read_u32(&body[18..22]),
+        child_tid: read_u32(&body[22..26]),
+        parent_generation: read_u64(&body[26..34]),
+        parent_leader_generation: read_u64(&body[34..42]),
+        child_generation: read_u64(&body[42..50]),
+        child_leader_generation: read_u64(&body[50..58]),
+        timestamp_ns: read_u64(&body[58..66]),
+    };
+    if body[1] > 1
+        || record.sequence == 0
+        || record.child_pid == 0
+        || record.child_tid == 0
+        || (!record.fork && record.child_generation == 0)
+        || record.timestamp_ns == 0
+        || (record.child_pid == record.child_tid
+            && record.child_leader_generation != record.child_generation)
+        || (record.fork
+            && (record.parent_pid == 0
+                || record.parent_tid == 0
+                || record.parent_tid == record.child_tid
+                || (record.parent_pid == record.parent_tid
+                    && record.parent_leader_generation != record.parent_generation)))
+        || (!record.fork
+            && (record.parent_pid != 0
+                || record.parent_tid != 0
+                || record.parent_generation != 0
+                || record.parent_leader_generation != 0
+                || record.child_leader_generation == 0))
+    {
+        return Err("invalid supervisor lifecycle record".into());
+    }
+    Ok(record)
 }
 
 #[derive(Default)]
@@ -872,7 +969,7 @@ fn summarize_with_binding(
     reader
         .read_exact(&mut head)
         .map_err(|_| "truncated supervisor stream")?;
-    if (&head[..8] != MAGIC && &head[..8] != LEGACY_MAGIC)
+    if (&head[..8] != MAGIC && &head[..8] != PREVIOUS_MAGIC && &head[..8] != LEGACY_MAGIC)
         || read_u32(&head[8..12]) != target.pid
         || read_u64(&head[12..20]) != target.start_time_ticks
     {
@@ -886,6 +983,13 @@ fn summarize_with_binding(
     let mut unavailable = [false; 2];
     let mut marker_quality = [2u8; 2];
     let mut marker_joins = [MarkerJoin::default(), MarkerJoin::default()];
+    let mut lifecycle_last = [
+        std::collections::BTreeMap::<u32, (u64, u64, bool)>::new(),
+        std::collections::BTreeMap::new(),
+    ];
+    for join in &mut marker_joins {
+        join.has_lifecycle_format = &head[..8] == MAGIC;
+    }
     loop {
         let mut tag = [0u8; 1];
         reader
@@ -961,7 +1065,59 @@ fn summarize_with_binding(
                     return Err("invalid supervisor marker".into());
                 }
                 previous[current] = marker.sequence;
+                if lifecycle_last[current].get(&marker.tid).is_some_and(
+                    |(generation, _, exited)| *generation == marker.generation && *exited,
+                ) {
+                    marker_joins[current].lifecycle_invalid = true;
+                }
                 marker_joins[current].observe(marker, binding);
+            }
+            6 if current < 2 && &head[..8] == MAGIC => {
+                let mut body = [0u8; 66];
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|_| "truncated supervisor lifecycle")?;
+                let record = decode_lifecycle(&body)?;
+                if body[0] as usize != current || record.sequence <= previous[current] {
+                    return Err("invalid supervisor lifecycle order".into());
+                }
+                previous[current] = record.sequence;
+                let join = &mut marker_joins[current];
+                let last = &mut lifecycle_last[current];
+                if record.fork && (record.parent_generation == 0 || record.child_generation == 0) {
+                    join.lifecycle_invalid = true;
+                }
+                if join.active.values().any(|marker| {
+                    marker.tid == record.child_tid
+                        && marker.generation == record.child_generation
+                        && !record.fork
+                }) {
+                    join.lifecycle_invalid = true;
+                }
+                if last
+                    .get(&record.child_tid)
+                    .is_some_and(|(generation, timestamp, exited)| {
+                        (*generation == record.child_generation
+                            && (record.fork || *exited || record.timestamp_ns < *timestamp))
+                            || (*generation != record.child_generation
+                                && (!*exited || record.timestamp_ns <= *timestamp))
+                    })
+                {
+                    join.lifecycle_invalid = true;
+                }
+                if !last.contains_key(&record.child_tid) && last.len() == MAX_JOIN_GROUPS {
+                    join.lifecycle_invalid = true;
+                } else {
+                    last.insert(
+                        record.child_tid,
+                        (record.child_generation, record.timestamp_ns, !record.fork),
+                    );
+                }
+                if join.lifecycle.len() == MAX_JOIN_GROUPS {
+                    join.lifecycle_invalid = true;
+                } else if !join.lifecycle_invalid {
+                    join.lifecycle.push(record);
+                }
             }
             2 if current < 2 => {
                 let mut body = [0u8; 11];
@@ -1009,9 +1165,9 @@ fn summarize_with_binding(
     let (joined, second) = summarize_marker_join(
         file,
         target,
-        binding,
         &marker_joins,
         marker_quality,
+        losses,
         unavailable,
         limit,
     )?;
@@ -1046,9 +1202,9 @@ fn summarize_with_binding(
 fn summarize_marker_join(
     file: &std::fs::File,
     target: ProcessIdentity,
-    _binding: &JoinBinding,
     joins: &[MarkerJoin; 2],
     quality: [u8; 2],
+    hook_loss: [bool; 2],
     unavailable: [bool; 2],
     limit: u64,
 ) -> Result<([serde_json::Value; 2], Fingerprint), String> {
@@ -1062,6 +1218,123 @@ fn summarize_marker_join(
             .map(|(task, windows)| (*task, WindowIndex::new(windows.clone())))
             .collect()
     });
+    // A fork in a marker window is an observed temporal relationship, not an
+    // operation-specific launch witness. Preserve it separately from assignments.
+    let child_windows: [JoinWindows; 2] = std::array::from_fn(|i| {
+        let mut children = BTreeMap::<Task, Vec<(Interval, Option<u64>)>>::new();
+        if !joins[i].has_lifecycle_format
+            || joins[i].lifecycle_invalid
+            || quality[i] != 0
+            || hook_loss[i]
+            || joins[i].invalid
+            || !joins[i].active.is_empty()
+        {
+            return children;
+        }
+        let mut forks = BTreeMap::<(u32, u64), usize>::new();
+        let mut exits = BTreeMap::<(u32, u64), Vec<&super::SupervisorLifecycleObservation>>::new();
+        for item in &joins[i].lifecycle {
+            let key = (item.child_tid, item.child_generation);
+            if item.fork {
+                *forks.entry(key).or_default() += 1;
+            } else {
+                exits.entry(key).or_default().push(item);
+            }
+        }
+        let mut last_exit_by_tid = BTreeMap::<u32, u64>::new();
+        let mut ambiguous_tids = std::collections::BTreeSet::new();
+        for item in &joins[i].lifecycle {
+            if item.fork {
+                if last_exit_by_tid
+                    .get(&item.child_tid)
+                    .is_some_and(|end| *end >= item.timestamp_ns)
+                {
+                    ambiguous_tids.insert(item.child_tid);
+                }
+            } else {
+                last_exit_by_tid.insert(item.child_tid, item.timestamp_ns);
+            }
+        }
+        for fork in joins[i].lifecycle.iter().filter(|item| item.fork) {
+            if fork.parent_leader_generation == 0
+                || fork.child_leader_generation == 0
+                || ambiguous_tids.contains(&fork.child_tid)
+            {
+                continue;
+            }
+            let parent = Task {
+                tgid: fork.parent_pid,
+                tid: fork.parent_tid,
+                task_start_boottime_ns: fork.parent_generation,
+                leader_start_boottime_ns: fork.parent_leader_generation,
+            };
+            let child = Task {
+                tgid: fork.child_pid,
+                tid: fork.child_tid,
+                task_start_boottime_ns: fork.child_generation,
+                leader_start_boottime_ns: fork.child_leader_generation,
+            };
+            if forks.get(&(fork.child_tid, fork.child_generation)) != Some(&1) {
+                continue;
+            }
+            let Some(exits) = exits.get(&(fork.child_tid, fork.child_generation)) else {
+                continue;
+            };
+            if exits.len() != 1
+                || exits[0].child_pid != fork.child_pid
+                || exits[0].child_leader_generation != fork.child_leader_generation
+                || exits[0].sequence <= fork.sequence
+                || exits[0].timestamp_ns <= fork.timestamp_ns
+            {
+                continue;
+            }
+            let Some(windows) = joins[i].windows.get(&parent) else {
+                continue;
+            };
+            if windows.len() != 1 {
+                continue;
+            }
+            let Some(begin) = joins[i].validator_for_task_sequence(&parent, fork.sequence) else {
+                continue;
+            };
+            for (window, turn) in windows {
+                if *window == begin
+                    && window.start < fork.timestamp_ns
+                    && fork.timestamp_ns < window.end
+                {
+                    children.entry(child).or_default().push((
+                        Interval {
+                            start: fork.timestamp_ns,
+                            end: window.end.min(exits[0].timestamp_ns),
+                        },
+                        *turn,
+                    ));
+                }
+            }
+        }
+        children
+    });
+    let child_indexes: [BTreeMap<Task, WindowIndex<Option<u64>>>; 2] = std::array::from_fn(|i| {
+        child_windows[i]
+            .iter()
+            .map(|(task, windows)| (*task, WindowIndex::new(windows.clone())))
+            .collect()
+    });
+    let lifecycle_ranges: [BTreeMap<(u32, u64), (u64, u64)>; 2] = std::array::from_fn(|i| {
+        let mut ranges = BTreeMap::<(u32, u64), (u64, u64)>::new();
+        for item in &joins[i].lifecycle {
+            let range = ranges
+                .entry((item.child_tid, item.child_generation))
+                .or_default();
+            if item.fork {
+                range.0 = item.sequence;
+            } else {
+                range.1 = item.sequence;
+            }
+        }
+        ranges
+    });
+    let mut child_counts: [BTreeMap<(u64, u16), u64>; 2] = std::array::from_fn(|_| BTreeMap::new());
     let mut counts = [JoinCounts::default(), JoinCounts::default()];
     let mut reader = checked_reader(file, limit)?;
     let mut header = [0; 20];
@@ -1102,6 +1375,30 @@ fn summarize_marker_join(
                     end: read_u64(&body[43..51]),
                 };
                 let hook = u16::from_le_bytes(body[33..35].try_into().unwrap());
+                let event_sequence = read_u64(&body[1..9]);
+                if quality[current] == 0
+                    && !hook_loss[current]
+                    && !joins[current].lifecycle_invalid
+                    && lifecycle_ranges[current]
+                        .get(&(task.tid, task.task_start_boottime_ns))
+                        .is_some_and(|(fork, exit)| {
+                            *fork < event_sequence && event_sequence < *exit
+                        })
+                    && let Some(Association::Associated(Some(turn))) = child_indexes[current]
+                        .get(&task)
+                        .map(|index| index.classify(interval))
+                {
+                    let counts = &mut child_counts[current];
+                    if counts.contains_key(&(turn, hook)) || counts.len() < MAX_JOIN_GROUPS {
+                        let count = counts.entry((turn, hook)).or_insert(0);
+                        *count = count
+                            .checked_add(1)
+                            .ok_or("supervisor child count overflow")?;
+                    } else {
+                        counts.clear();
+                        return Err("supervisor child group limit exceeded".into());
+                    }
+                }
                 let association = if quality[current] != 0
                     || joins[current].invalid
                     || !joins[current].active.is_empty()
@@ -1146,6 +1443,12 @@ fn summarize_marker_join(
                     .read_exact(&mut body)
                     .map_err(|_| "truncated supervisor marker")?;
             }
+            6 if current < 2 && &header[..8] == MAGIC => {
+                let mut body = [0u8; 66];
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|_| "truncated supervisor lifecycle")?;
+            }
             2 if current < 2 => {
                 let mut body = [0u8; 11];
                 reader
@@ -1189,6 +1492,11 @@ fn summarize_marker_join(
                 "status":"partial", "scope":"observed supervisor apply intervals; temporal association is not causality",
                 "marker_quality":match quality[i] {0=>"unqualified-live-attach",1=>"recorded-loss",_=>"not-recorded"},
                 "observed":counts[i].observed, "assigned":assigned, "unmatched":counts[i].unmatched,
+                "direct_child_temporal": {
+                    "status": if !joins[i].has_lifecycle_format || joins[i].lifecycle_invalid || quality[i] != 0 || hook_loss[i] || joins[i].invalid || !joins[i].active.is_empty() { "unavailable" } else { "partial" },
+                    "scope":"direct observed child born during supervisor apply; temporal relationship is not an operation launch or causal ownership witness",
+                    "assigned":child_counts[i].iter().map(|((turn, hook), count)| serde_json::json!({"turn":turn,"hook":hook,"count":count})).collect::<Vec<_>>(),
+                },
             })
         }),
         fingerprint,
@@ -2223,6 +2531,146 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn supervisor_direct_child_requires_matching_lifecycle_and_loss_free_capture() {
+        use super::super::{SupervisorLifecycleObservation, replay_marker::Marker};
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let (boundaries, _, execution) = fixture();
+        let sessions = SessionTimeline::pi_root(&boundaries);
+        let binding = JoinBinding {
+            attempt: Some((1, 2)),
+            assignments: [(0, (1, 2))].into(),
+        };
+        for case in 0..7 {
+            let file = marker_descriptor::sealed_stream(MAX_BYTES, |output| {
+                header(output, target)?;
+                for collector in 0..2 {
+                    let begin = Marker { sequence:1, attempt_hi:1, attempt_lo:2, ordinal:0, operation:2, phase:1,
+                        generation:1, leader_generation:1, monotonic_ns:10, pid:42, tid:42 };
+                    marker(output, collector, &begin)?;
+                    let fork = SupervisorLifecycleObservation { sequence:2, fork:true, parent_pid:42,
+                        parent_tid:42, parent_generation:1, parent_leader_generation:1,
+                        child_pid:43, child_tid:43, child_generation:2, child_leader_generation:2,
+                        timestamp_ns:11 };
+                    lifecycle(output, collector, &fork)?;
+                    event(output, collector, &SupervisorHookObservation { sequence:3, pid:43, tid:43,
+                        generation:if case == 1 {3} else {2}, leader_generation:if case == 1 {3} else {2},
+                        hook_id:7, entry_ns:if case == 2 {11} else {12}, exit_ns:13 })?;
+                    if case != 3 {
+                        let exit = SupervisorLifecycleObservation { sequence:4, fork:false, parent_pid:0,
+                            parent_tid:0, parent_generation:0, parent_leader_generation:0,
+                            child_pid:43, child_tid:43, child_generation:2, child_leader_generation:2,
+                            timestamp_ns:if case == 4 {12} else {14} };
+                        lifecycle(output, collector, &exit)?;
+                    }
+                    marker(output, collector, &Marker { sequence:5, phase:2, monotonic_ns:15, ..begin })?;
+                    collector_end(output, collector, &serde_json::json!({"hook_totals":{"observed":1},
+                        "quality":if case == 6 {"unavailable-recorded-loss"} else {"unqualified-live-attach"},
+                        "hook_quality":if case == 5 {"unavailable-recorded-loss"} else {"unqualified-live-attach"}}))?;
+                }
+                end(output)
+            }).unwrap();
+            let result = summarize_with_binding(
+                &file,
+                target,
+                &boundaries,
+                &sessions,
+                &execution,
+                &binding,
+                StreamIntegrity::Sealed,
+            )
+            .unwrap();
+            for collector in &result {
+                let child = &collector["replay_apply_observation"]["direct_child_temporal"];
+                assert_eq!(
+                    child["assigned"],
+                    if case == 0 {
+                        serde_json::json!([{"turn":1,"hook":7,"count":1}])
+                    } else {
+                        serde_json::json!([])
+                    },
+                    "case {case}"
+                );
+                if case >= 5 {
+                    assert_eq!(child["status"], "unavailable");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_fork_generations_remain_unknown_without_invalidating_hook_summary() {
+        use super::super::SupervisorLifecycleObservation;
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let (boundaries, _, execution) = fixture();
+        let sessions = SessionTimeline::pi_root(&boundaries);
+        let file = marker_descriptor::sealed_stream(MAX_BYTES, |output| {
+            header(output, target)?;
+            for collector in 0..2 {
+                lifecycle(
+                    output,
+                    collector,
+                    &SupervisorLifecycleObservation {
+                        sequence: 1,
+                        fork: true,
+                        parent_pid: 42,
+                        parent_tid: 42,
+                        parent_generation: 0,
+                        parent_leader_generation: 0,
+                        child_pid: 43,
+                        child_tid: 43,
+                        child_generation: 0,
+                        child_leader_generation: 0,
+                        timestamp_ns: 11,
+                    },
+                )?;
+                event(
+                    output,
+                    collector,
+                    &SupervisorHookObservation {
+                        sequence: 2,
+                        pid: 42,
+                        tid: 42,
+                        generation: 1,
+                        leader_generation: 1,
+                        hook_id: 7,
+                        entry_ns: 12,
+                        exit_ns: 13,
+                    },
+                )?;
+                collector_end(
+                    output,
+                    collector,
+                    &serde_json::json!({"hook_totals":{"observed":1},
+                    "quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"}),
+                )?;
+            }
+            end(output)
+        })
+        .unwrap();
+        let result = summarize_with_binding(
+            &file,
+            target,
+            &boundaries,
+            &sessions,
+            &execution,
+            &JoinBinding::default(),
+            StreamIntegrity::Sealed,
+        )
+        .unwrap();
+        assert_eq!(result[0]["observed"], 1);
+        assert_eq!(
+            result[0]["replay_apply_observation"]["direct_child_temporal"]["status"],
+            "unavailable"
+        );
     }
 
     #[test]

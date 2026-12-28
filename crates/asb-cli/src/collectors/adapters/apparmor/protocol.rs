@@ -465,13 +465,21 @@ pub(super) fn decode_reader_mixed_with_losses(
     observe: impl FnMut(&Event) -> Result<(), String>,
     observe_marker: impl FnMut(&crate::measurements::replay_marker::Marker) -> Result<(), String>,
 ) -> Result<Stream, String> {
-    decode_reader_mixed_with_limit(reader, allow_losses, MAX_BYTES, observe, observe_marker)
+    decode_reader_mixed_with_limit(
+        reader,
+        allow_losses,
+        MAX_BYTES,
+        observe,
+        observe_marker,
+        |_, _, _| Ok(()),
+    )
 }
 
 pub(super) fn decode_supervisor_reader(
     reader: impl Read,
     observe: impl FnMut(&Event) -> Result<(), String>,
     observe_marker: impl FnMut(&crate::measurements::replay_marker::Marker) -> Result<(), String>,
+    observe_lifecycle: impl FnMut(u64, Option<&Fork>, Option<&Exit>) -> Result<(), String>,
 ) -> Result<Stream, String> {
     decode_reader_mixed_with_limit(
         reader,
@@ -479,6 +487,7 @@ pub(super) fn decode_supervisor_reader(
         crate::measurements::supervisor_stream::MAX_DECODED_BYTES,
         observe,
         observe_marker,
+        observe_lifecycle,
     )
 }
 
@@ -488,6 +497,7 @@ fn decode_reader_mixed_with_limit(
     limit: u64,
     mut observe: impl FnMut(&Event) -> Result<(), String>,
     mut observe_marker: impl FnMut(&crate::measurements::replay_marker::Marker) -> Result<(), String>,
+    mut observe_lifecycle: impl FnMut(u64, Option<&Fork>, Option<&Exit>) -> Result<(), String>,
 ) -> Result<Stream, String> {
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, reader);
     let mut consumed = 0u64;
@@ -767,6 +777,7 @@ fn decode_reader_mixed_with_limit(
                 if frame_version >= 19 {
                     lifecycle.fork(&fork);
                 }
+                observe_lifecycle(sequence, Some(&fork), None)?;
                 forks.push(fork);
             }
             6 if sequence > 83 && losses.is_none() => {
@@ -805,6 +816,7 @@ fn decode_reader_mixed_with_limit(
                     exit.exit_ns,
                     true,
                 );
+                observe_lifecycle(sequence, None, Some(&exit))?;
                 if exits.len() < MAX_EXITS {
                     exits.push(exit);
                 } else {
@@ -951,8 +963,15 @@ mod tests {
             decode_reader_mixed_with_losses(&complete()[..], true, |_| Ok(()), |_| Ok(())).is_ok()
         );
         assert!(
-            decode_reader_mixed_with_limit(&complete()[..], true, 0, |_| Ok(()), |_| Ok(()))
-                .is_err()
+            decode_reader_mixed_with_limit(
+                &complete()[..],
+                true,
+                0,
+                |_| Ok(()),
+                |_| Ok(()),
+                |_, _, _| Ok(())
+            )
+            .is_err()
         );
     }
 
@@ -1013,7 +1032,8 @@ mod tests {
                 true,
                 attached.len() as u64,
                 |_| Ok(()),
-                |_| Ok(())
+                |_| Ok(()),
+                |_, _, _| Ok(())
             )
             .is_ok()
         );
@@ -1023,7 +1043,8 @@ mod tests {
                 true,
                 attached.len() as u64 - 1,
                 |_| Ok(()),
-                |_| Ok(())
+                |_| Ok(()),
+                |_, _, _| Ok(())
             )
             .unwrap_err()
             .contains("decoded bound")
@@ -1305,6 +1326,18 @@ mod tests {
             bytes.extend(versioned_frame(version, 6, 84, &exit));
             bytes.extend(versioned_frame(version, 3, 85, &final_body));
             let stream = decode(&bytes).unwrap();
+            let mut supervisor_lifecycle = Vec::new();
+            decode_supervisor_reader(
+                &bytes[..],
+                |_| Ok(()),
+                |_| Ok(()),
+                |sequence, fork, exit| {
+                    supervisor_lifecycle.push((sequence, fork.is_some(), exit.is_some()));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(supervisor_lifecycle, vec![(84, false, true)]);
             assert_eq!(
                 stream.exits,
                 vec![Exit {
@@ -1822,6 +1855,22 @@ mod tests {
         assert_eq!(stream.forks[0].parent_start_boottime_ns, None);
         assert_eq!(stream.forks[0].child_start_boottime_ns, None);
         assert_eq!(stream.forks[0].fork_ns, 150);
+        let mut lifecycle = Vec::new();
+        let result = super::super::supervisor_mixed_stream(
+            &bytes[..],
+            crate::measurements::ProcessIdentity {
+                pid: 10,
+                start_time_ticks: 1,
+            },
+            |record| {
+                if let crate::measurements::SupervisorStreamRecord::Lifecycle(record) = record {
+                    lifecycle.push((record.parent_generation, record.child_generation));
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err(), "legacy v4 has no capture target receipt");
+        assert_eq!(lifecycle, vec![(0, 0)]);
         body[12..16].copy_from_slice(&10u32.to_le_bytes());
         let mut invalid = complete();
         invalid.truncate(invalid.len() - 80);
