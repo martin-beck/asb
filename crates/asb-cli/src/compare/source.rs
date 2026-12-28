@@ -3451,23 +3451,34 @@ pub(super) fn attach_supervisor_run_observation(
                             .is_some_and(|turn| valid_turns.contains(&turn))
                     })
             });
-            let child_valid = join.get("direct_child_temporal").is_none_or(|child| {
-                let Some(rows) = child["assigned"].as_array() else {
-                    return false;
-                };
-                let status = child["status"].as_str();
-                if rows.len() > 16_384
-                    || !matches!(status, Some("partial" | "unavailable"))
-                    || (status == Some("unavailable") && !rows.is_empty())
-                    || (status == Some("partial")
-                        && (hook_loss != Some(false)
-                            || marker_quality != Some("unqualified-live-attach")))
-                {
-                    return false;
-                }
-                let mut seen = std::collections::BTreeSet::new();
-                let mut by_hook = BTreeMap::<u64, u64>::new();
-                let limits = observation["schema_version"]
+            let child_valid = ["direct_child_temporal", "preexec_launch"]
+                .iter()
+                .all(|key| {
+                    join.get(*key).is_none_or(|child| {
+                        // Older reports explicitly marked pre-exec evidence unavailable
+                        // before this bounded projection existed.
+                        if *key == "preexec_launch"
+                            && child["status"] == "unavailable"
+                            && child.get("assigned").is_none()
+                        {
+                            return true;
+                        }
+                        let Some(rows) = child["assigned"].as_array() else {
+                            return false;
+                        };
+                        let status = child["status"].as_str();
+                        if rows.len() > 16_384
+                            || !matches!(status, Some("partial" | "unavailable"))
+                            || (status == Some("unavailable") && !rows.is_empty())
+                            || (status == Some("partial")
+                                && (hook_loss != Some(false)
+                                    || marker_quality != Some("unqualified-live-attach")))
+                        {
+                            return false;
+                        }
+                        let mut seen = std::collections::BTreeSet::new();
+                        let mut by_hook = BTreeMap::<u64, u64>::new();
+                        let limits = observation["schema_version"]
                     .as_u64()
                     .zip(
                         observation["target"]["pid"]
@@ -3480,26 +3491,30 @@ pub(super) fn attach_supervisor_run_observation(
                         )
                     })
                     .map(|(_, limits)| limits);
-                let Some(limits) = limits else { return false };
-                rows.iter().all(|row| {
-                    let (Some(turn), Some(hook), Some(count)) = (
-                        row["turn"].as_u64(),
-                        row["hook"].as_u64(),
-                        row["count"].as_u64(),
-                    ) else {
-                        return false;
-                    };
-                    if !valid_turns.contains(&turn) || count == 0 || !seen.insert((turn, hook)) {
-                        return false;
-                    }
-                    let total = by_hook.entry(hook).or_default();
-                    let Some(next) = total.checked_add(count) else {
-                        return false;
-                    };
-                    *total = next;
-                    limits.get(&hook).is_some_and(|limit| next <= *limit)
-                })
-            });
+                        let Some(limits) = limits else { return false };
+                        rows.iter().all(|row| {
+                            let (Some(turn), Some(hook), Some(count)) = (
+                                row["turn"].as_u64(),
+                                row["hook"].as_u64(),
+                                row["count"].as_u64(),
+                            ) else {
+                                return false;
+                            };
+                            if !valid_turns.contains(&turn)
+                                || count == 0
+                                || !seen.insert((turn, hook))
+                            {
+                                return false;
+                            }
+                            let total = by_hook.entry(hook).or_default();
+                            let Some(next) = total.checked_add(count) else {
+                                return false;
+                            };
+                            *total = next;
+                            limits.get(&hook).is_some_and(|limit| next <= *limit)
+                        })
+                    })
+                });
             if !current_attempt
                 || !collector_valid
                 || !totals_valid
@@ -4681,6 +4696,22 @@ mod landlock_qualification_tests {
                     "unavailable"
                 } else {
                     "partial"
+                }
+            );
+        }
+        for invalid in 0..5 {
+            let mut child = initial.clone();
+            child
+                .get_mut("apparmor-supervisor-session-temporal")
+                .unwrap()["replay_apply_observation"]["preexec_launch"] = serde_json::json!({"status":if invalid == 4 {"unavailable"} else {"partial"},
+                    "assigned":[{"turn":if invalid == 1 {2} else {1},"hook":if invalid == 2 {8} else {7},"count":if invalid == 3 {2} else {1}}]});
+            attach_supervisor_run_observation(&run, &mut child);
+            assert_eq!(
+                child["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],
+                if invalid == 0 {
+                    "partial"
+                } else {
+                    "unavailable"
                 }
             );
         }
