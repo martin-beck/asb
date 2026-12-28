@@ -14,6 +14,132 @@ const MAX_MARKERS: usize = 8_192;
 const MAX_EVENTS: usize = 65_536;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
+/// A separate controller transport can detect inconsistent observed pairs, but
+/// does not authenticate their producer or establish complete capture.
+pub(crate) fn apply_receipt_consistency(receipt: &Value, join: &Value) -> Value {
+    let unavailable = || json!({"status":"unavailable", "scope":"unverified diagnostic; not proof of completeness or causality"});
+    if receipt["schema_version"] != 1
+        || receipt["status"] != "observed-unverified"
+        || receipt["origin"] != "unverified"
+        || receipt["completeness"] != "unverified"
+        || receipt["causal_attribution"] != false
+        || receipt["terminal_received"] != true
+        || receipt["eof"] != true
+        || receipt["dropped"] != 0
+        || receipt["invalid"] != false
+        || receipt["unmatched_begins"] != 0
+        || !valid_streamed_partition(join)
+    {
+        return unavailable();
+    }
+    let Some(events) = receipt["events"]
+        .as_array()
+        .filter(|events| events.len() <= MAX_MARKERS)
+    else {
+        return unavailable();
+    };
+    if receipt["received"].as_u64() != Some(events.len() as u64) {
+        return unavailable();
+    }
+    let mut active = BTreeMap::<u64, Option<u64>>::new();
+    let mut seen = BTreeSet::new();
+    let mut completed = BTreeSet::new();
+    for event in events {
+        if !event.as_object().is_some_and(|object| {
+            object.len() == 4
+                && ["phase", "snapshot_sequence", "ordinal_candidate", "outcome"]
+                    .iter()
+                    .all(|key| object.contains_key(*key))
+        }) {
+            return unavailable();
+        }
+        let Some(sequence) = event["snapshot_sequence"]
+            .as_u64()
+            .filter(|n| (1..=MAX_SAFE_INTEGER).contains(n))
+        else {
+            return unavailable();
+        };
+        let ordinal = match &event["ordinal_candidate"] {
+            Value::Null => None,
+            value => match value.as_u64().filter(|n| *n <= MAX_SAFE_INTEGER) {
+                Some(value) => Some(value),
+                None => return unavailable(),
+            },
+        };
+        match event["phase"].as_str() {
+            Some("begin") if event["outcome"].is_null() && seen.insert(sequence) => {
+                active.insert(sequence, ordinal);
+            }
+            Some("end") if active.remove(&sequence) == Some(ordinal) => {
+                match event["outcome"].as_str() {
+                    Some("completed") => {
+                        if let Some(ordinal) = ordinal {
+                            completed.insert((ordinal, sequence));
+                        }
+                    }
+                    Some("failed") => (),
+                    _ => return unavailable(),
+                }
+            }
+            _ => return unavailable(),
+        }
+    }
+    if !active.is_empty() {
+        return unavailable();
+    }
+    let Some(operations) = join["operations"].as_array() else {
+        return unavailable();
+    };
+    let observed: BTreeSet<_> = operations
+        .iter()
+        .filter_map(|row| {
+            row["ordinal"]
+                .as_u64()
+                .zip(row["snapshot_sequence"].as_u64())
+        })
+        .collect();
+    let matching = observed.intersection(&completed).count();
+    json!({"status":if observed.is_empty() { "no-observed-operations" } else if matching == observed.len() { "consistent-unverified" } else { "inconsistent-unverified" },
+        "scope":"unverified diagnostic; not proof of completeness or causality",
+        "observed_operations":observed.len(), "matching_operations":matching,
+        "unmatched_operations":observed.len() - matching, "receipt_completed_operations":completed.len()})
+}
+
+pub(crate) fn valid_apply_receipt_consistency(value: &Value, join: &Value) -> bool {
+    match value["status"].as_str() {
+        Some("unavailable") => true,
+        Some("no-observed-operations") => join["operations"].as_array().is_some_and(Vec::is_empty),
+        Some(status @ ("consistent-unverified" | "inconsistent-unverified")) => {
+            let Some(rows) = join["operations"].as_array() else {
+                return false;
+            };
+            let observed: BTreeSet<_> = rows
+                .iter()
+                .filter_map(|row| {
+                    row["ordinal"]
+                        .as_u64()
+                        .zip(row["snapshot_sequence"].as_u64())
+                })
+                .collect();
+            let (Some(count), Some(matching), Some(unmatched), Some(receipt)) = (
+                value["observed_operations"].as_u64(),
+                value["matching_operations"].as_u64(),
+                value["unmatched_operations"].as_u64(),
+                value["receipt_completed_operations"].as_u64(),
+            ) else {
+                return false;
+            };
+            count == observed.len() as u64
+                && count > 0
+                && receipt <= MAX_MARKERS as u64
+                && matching <= receipt
+                && matching.checked_add(unmatched) == Some(count)
+                && (status == "consistent-unverified") == (unmatched == 0)
+        }
+        _ => false,
+    }
+}
+
 /// Validate the public bounded partition before retaining or rendering it.
 pub(crate) fn valid_streamed_partition(value: &Value) -> bool {
     let Some(quality) = value["marker_quality"].as_str() else {
@@ -40,6 +166,7 @@ pub(crate) fn valid_streamed_partition(value: &Value) -> bool {
         return false;
     }
     let mut total = 0u64;
+    let mut assigned = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for row in rows {
         let (Some(turn), Some(hook), Some(count)) = (
@@ -60,6 +187,53 @@ pub(crate) fn valid_streamed_partition(value: &Value) -> bool {
             return false;
         };
         total = next;
+        assigned.insert((turn, hook), count);
+    }
+    if let Some(operations) = value.get("operations") {
+        let Some(operations) = operations.as_array().filter(|rows| rows.len() <= 16_384) else {
+            return false;
+        };
+        let mut per_turn = BTreeMap::<(u64, u64), u64>::new();
+        let mut seen = BTreeSet::new();
+        let mut ordinals = BTreeMap::new();
+        let mut sequences = BTreeMap::new();
+        for row in operations {
+            let (Some(turn), Some(ordinal), Some(sequence), Some(hook), Some(count)) = (
+                row["turn"].as_u64(),
+                row["ordinal"].as_u64(),
+                row["snapshot_sequence"].as_u64(),
+                row["hook"].as_u64(),
+                row["count"].as_u64(),
+            ) else {
+                return false;
+            };
+            if turn == 0
+                || !(2..=MAX_SAFE_INTEGER).contains(&sequence)
+                || ordinal > MAX_SAFE_INTEGER
+                || count == 0
+                || hook > super::MAX_SUPERVISOR_HOOK_KIND as u64
+                || !seen.insert((turn, ordinal, sequence, hook))
+            {
+                return false;
+            }
+            if ordinals
+                .insert(ordinal, (turn, sequence))
+                .is_some_and(|previous| previous != (turn, sequence))
+                || sequences
+                    .insert(sequence, (turn, ordinal))
+                    .is_some_and(|previous| previous != (turn, ordinal))
+            {
+                return false;
+            }
+            let entry = per_turn.entry((turn, hook)).or_default();
+            let Some(sum) = entry.checked_add(count) else {
+                return false;
+            };
+            *entry = sum;
+        }
+        if per_turn != assigned {
+            return false;
+        }
     }
     for (reason, count) in unmatched {
         if !matches!(
@@ -573,6 +747,56 @@ fn summarize_collector(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_receipt_reconciliation_is_bounded_and_unverified() {
+        let join = json!({"status":"partial","marker_quality":"unqualified-live-attach",
+            "observed":2,"assigned":[{"turn":1,"hook":7,"count":2}],"unmatched":{},
+            "operations":[{"turn":1,"ordinal":0,"snapshot_sequence":2,"hook":7,"count":2}]});
+        let receipt = json!({"schema_version":1,"status":"observed-unverified","origin":"unverified",
+            "completeness":"unverified","causal_attribution":false,"terminal_received":true,"eof":true,
+            "dropped":0,"invalid":false,"unmatched_begins":0,"received":2,"events":[
+                {"phase":"begin","snapshot_sequence":2,"ordinal_candidate":0,"outcome":null},
+                {"phase":"end","snapshot_sequence":2,"ordinal_candidate":0,"outcome":"completed"}]});
+        let result = apply_receipt_consistency(&receipt, &join);
+        assert_eq!(result["status"], "consistent-unverified");
+        assert_eq!(result["matching_operations"], 1);
+        assert!(valid_apply_receipt_consistency(&result, &join));
+        let mut bad = receipt.clone();
+        bad["events"][1]["outcome"] = json!("failed");
+        let result = apply_receipt_consistency(&bad, &join);
+        assert_eq!(result["status"], "inconsistent-unverified");
+        assert_eq!(result["unmatched_operations"], 1);
+        for field in ["terminal_received", "eof"] {
+            let mut bad = receipt.clone();
+            bad[field] = json!(false);
+            assert_eq!(
+                apply_receipt_consistency(&bad, &join)["status"],
+                "unavailable"
+            );
+        }
+        for (field, value) in [
+            ("dropped", json!(1)),
+            ("received", json!(1)),
+            ("invalid", json!(true)),
+        ] {
+            let mut bad = receipt.clone();
+            bad[field] = value;
+            assert_eq!(
+                apply_receipt_consistency(&bad, &join)["status"],
+                "unavailable"
+            );
+        }
+        let mut bad = receipt.clone();
+        bad["events"][1]["ordinal_candidate"] = json!(1);
+        assert_eq!(
+            apply_receipt_consistency(&bad, &join)["status"],
+            "unavailable"
+        );
+        let mut bad = join.clone();
+        bad["operations"][0]["count"] = json!(1);
+        assert!(!valid_streamed_partition(&bad));
+    }
 
     #[test]
     fn streamed_totals_remain_unassigned_and_preserve_loss() {

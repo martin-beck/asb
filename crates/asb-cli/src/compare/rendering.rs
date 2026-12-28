@@ -2858,6 +2858,46 @@ fn render_streamed_apply_observation(value: &Value) -> String {
         for count in unmatched.values() {
             unassigned = unassigned.checked_add(count.as_u64()?)?;
         }
+        let operations = if let Some(items) = value.get("operations") {
+            let mut rows = String::new();
+            for item in items.as_array()? {
+                rows.push_str(&format!(
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    item["turn"].as_u64()?,
+                    item["ordinal"].as_u64()?,
+                    item["snapshot_sequence"].as_u64()?,
+                    item["hook"].as_u64()?,
+                    item["count"].as_u64()?
+                ));
+            }
+            format!(
+                "<h5>Observed apply operations</h5><table><thead><tr><th>Turn</th><th>Replay ordinal</th><th>Snapshot sequence</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+            )
+        } else {
+            String::new()
+        };
+        let receipt = match value
+            .get("apply_receipt")
+            .and_then(|value| value["status"].as_str())
+        {
+            Some("no-observed-operations") => {
+                "<p>Apply receipt: no observed operations to compare.</p>".into()
+            }
+            Some("consistent-unverified") | Some("inconsistent-unverified") => {
+                let receipt = &value["apply_receipt"];
+                format!(
+                    "<p>Apply receipt: {}; matched {} of {} observed operations. This is an unverified consistency check, not proof of completeness or causality.</p>",
+                    if receipt["status"] == "consistent-unverified" {
+                        "consistent"
+                    } else {
+                        "inconsistent"
+                    },
+                    receipt["matching_operations"].as_u64()?,
+                    receipt["observed_operations"].as_u64()?
+                )
+            }
+            _ => "<p>Apply receipt consistency: unavailable.</p>".into(),
+        };
         let child = match value.get("direct_child_temporal") {
             None => String::new(),
             Some(child) if child["status"] == "unavailable" => {
@@ -2882,7 +2922,7 @@ fn render_streamed_apply_observation(value: &Value) -> String {
             Some(_) => return None,
         };
         Some(format!(
-            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}; recorded hook loss: {hook_loss}. Matches are temporal observations, not causal ownership; coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>{child}"
+            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}; recorded hook loss: {hook_loss}. Matches are temporal observations, not causal ownership; coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>{operations}{receipt}{child}"
         ))
     }
     checked(value).unwrap_or_else(|| {
@@ -6493,6 +6533,18 @@ mod tests {
         assert!(html.contains("Unavailable: not recorded"));
         assert!(html.contains("<td>2</td><td>7</td><td>1</td>"));
         assert!(render_supervisor_observations(None).is_empty());
+    }
+
+    #[test]
+    fn replay_apply_report_renders_operation_counts_and_receipt_as_unverified() {
+        let join = serde_json::json!({"status":"partial","marker_quality":"unqualified-live-attach",
+            "observed":1,"assigned":[{"turn":1,"hook":7,"count":1}],"unmatched":{},
+            "operations":[{"turn":1,"ordinal":0,"snapshot_sequence":2,"hook":7,"count":1}],
+            "apply_receipt":{"status":"consistent-unverified","matching_operations":1,"observed_operations":1}});
+        let html = render_streamed_apply_observation(&join);
+        assert!(html.contains("<td>1</td><td>0</td><td>2</td><td>7</td><td>1</td>"));
+        assert!(html.contains("Apply receipt: consistent; matched 1 of 1"));
+        assert!(html.contains("not proof of completeness or causality"));
     }
 
     #[test]

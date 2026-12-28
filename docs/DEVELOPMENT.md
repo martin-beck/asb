@@ -1,5 +1,12 @@
 # Development
 
+For supervisor apply report changes, run the focused
+`mixed_stream_correlates_only_matching_attempt_and_reports_marker_loss`,
+`apply_receipt_reconciliation_is_bounded_and_unverified`, and
+`supervisor_correspondence_requires_current_native_replay_attempt` tests.
+Receipt consistency and per-operation intervals are unverified diagnostics,
+not evidence of complete capture or causal attribution.
+
 Run the `test_snapshot_sync_preexec` Python tests and the focused
 `launch_requires_live_matching_operation_and_generation` Rust test for the
 optional supervisor sync pre-exec observation. Collector records remain

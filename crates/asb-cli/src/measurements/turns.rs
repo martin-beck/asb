@@ -2281,10 +2281,20 @@ fn unattributed_interval_count(
     (!aggregated).then(|| observed.saturating_sub(accepted))
 }
 
+#[cfg(test)]
 pub(crate) fn publish(
     session: &mut super::Session,
     reported: Option<u64>,
     tool_calls: &[crate::proxy::tool_calls::ToolCall],
+) -> Result<(), String> {
+    publish_with_artifacts(session, reported, tool_calls, &[])
+}
+
+pub(crate) fn publish_with_artifacts(
+    session: &mut super::Session,
+    reported: Option<u64>,
+    tool_calls: &[crate::proxy::tool_calls::ToolCall],
+    workload_artifacts: &[std::path::PathBuf],
 ) -> Result<(), String> {
     let state_cell = session.state::<State>();
     let state = state_cell.borrow();
@@ -2340,11 +2350,22 @@ pub(crate) fn publish(
                     std::time::Instant::now() + summary_budget,
                 )
             });
-        session.supervisor_temporal_observations = Some(result.unwrap_or_else(|_| {
+        let mut results = result.unwrap_or_else(|_| {
             super::unavailable_supervisor_temporal_observations(
                 "supervisor stream or common session clock unavailable",
             )
-        }));
+        });
+        let receipt = read_apply_receipt(workload_artifacts);
+        for result in &mut results {
+            if result["replay_apply_observation"]["status"] == "partial" {
+                result["replay_apply_observation"]["apply_receipt"] =
+                    super::supervisor_observation::apply_receipt_consistency(
+                        receipt.as_ref().unwrap_or(&serde_json::Value::Null),
+                        &result["replay_apply_observation"],
+                    );
+            }
+        }
+        session.supervisor_temporal_observations = Some(results);
     }
     // Keep the last committed result readable until a replacement run record
     // commits. Readers reject summaries whose publication token does not match.
@@ -2806,6 +2827,32 @@ pub(crate) fn publish(
         &mut document,
         replay_identity,
     )
+}
+
+#[cfg(target_os = "linux")]
+fn read_apply_receipt(artifacts: &[std::path::PathBuf]) -> Option<serde_json::Value> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    if artifacts.len() != 1 {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(artifacts[0].join("snapshot-controller-apply-receipt.json"))
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(2 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn publish_operation_document_with_replay_identity(

@@ -1,5 +1,13 @@
 # Architecture
 
+Supervisor apply interval reports include bounded counts by replay ordinal and
+snapshot sequence as well as by turn. After workload cleanup, a bounded local
+controller apply receipt is compared with the operations seen by each collector.
+Consistent, inconsistent, absent and no-observed-operation outcomes remain
+unverified diagnostics: a matching receipt does not establish producer custody,
+collector completeness or causal ownership. Events outside uniquely observed
+apply intervals remain unassigned.
+
 When optional supervisor kernel markers are active, snapshot replay starts its
 sync command through a staged pre-exec child. A bounded Unix-socket rendezvous
 checks the child's kernel credentials, pidfd and `/proc` start ticks; the pidfd
