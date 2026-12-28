@@ -3773,6 +3773,7 @@ pub(super) fn attach_supervisor_run_observation(
                 if let Some(rows) = value["replay_apply_observation"]["operations"].as_array_mut() {
                     for row in rows {
                         if let Some(object) = row.as_object_mut() {
+                            object.remove("semantic_operation");
                             let key = object
                                 .get("turn")
                                 .and_then(Value::as_u64)
@@ -4961,6 +4962,29 @@ mod landlock_qualification_tests {
                 [0]["semantic_operation"],
             "turn-1-tool-1"
         );
+        for invalid in ["missing-identity", "unmatched-operation"] {
+            let mut documents = initial.clone();
+            documents
+                .get_mut("landlock-supervisor-session-temporal")
+                .unwrap()["replay_apply_observation"]["operations"] = serde_json::json!([{
+                "turn":1,"ordinal":if invalid == "unmatched-operation" {1} else {0},
+                "snapshot_sequence":2,"hook":7,"count":1,
+                "semantic_operation":"private-forged-value"
+            }]);
+            if invalid == "missing-identity" {
+                documents
+                    .get_mut("operation-events")
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("native_replay_observation");
+            }
+            attach_supervisor_run_observation(&run, &mut documents);
+            let observation =
+                &documents["landlock-supervisor-session-temporal"]["replay_apply_observation"];
+            assert_eq!(observation["status"], "unavailable", "{invalid}");
+            assert!(!observation.to_string().contains("private-forged-value"));
+        }
         assert_eq!(
             valid["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],
             "partial"
