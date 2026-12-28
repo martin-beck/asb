@@ -763,9 +763,14 @@ pub(crate) fn section(
 const MAX_MARKERS: usize = 8192;
 const MAX_JOIN_GROUPS: usize = 16_384;
 
+type JoinOperation = Option<(u64, u64, u64)>;
 type JoinWindows = std::collections::BTreeMap<
     super::turn_attribution::Task,
-    Vec<(super::turn_attribution::Interval, Option<(u64, u64, u64)>)>,
+    Vec<(super::turn_attribution::Interval, JoinOperation)>,
+>;
+type JoinIndex = std::collections::BTreeMap<
+    super::turn_attribution::Task,
+    super::turn_attribution::WindowIndex<JoinOperation>,
 >;
 
 #[derive(Default)]
@@ -1419,18 +1424,17 @@ fn summarize_marker_join(
     use super::turn_attribution::{Association, Interval, Task, Unattributed, WindowIndex};
     use std::collections::BTreeMap;
 
-    let indexes: [BTreeMap<Task, WindowIndex<Option<(u64, u64, u64)>>>; 2] =
-        std::array::from_fn(|i| {
-            joins[i]
-                .windows
-                .iter()
-                .map(|(task, windows)| (*task, WindowIndex::new(windows.clone())))
-                .collect()
-        });
+    let indexes: [JoinIndex; 2] = std::array::from_fn(|i| {
+        joins[i]
+            .windows
+            .iter()
+            .map(|(task, windows)| (*task, WindowIndex::new(windows.clone())))
+            .collect()
+    });
     // A fork in a marker window is an observed temporal relationship, not an
     // operation-specific launch witness. Preserve it separately from assignments.
     let child_windows: [JoinWindows; 2] = std::array::from_fn(|i| {
-        let mut children = BTreeMap::<Task, Vec<(Interval, Option<(u64, u64, u64)>)>>::new();
+        let mut children = BTreeMap::<Task, Vec<(Interval, JoinOperation)>>::new();
         if !joins[i].has_lifecycle_format
             || joins[i].lifecycle_invalid
             || quality[i] != 0
@@ -1525,13 +1529,12 @@ fn summarize_marker_join(
         }
         children
     });
-    let child_indexes: [BTreeMap<Task, WindowIndex<Option<(u64, u64, u64)>>>; 2] =
-        std::array::from_fn(|i| {
-            child_windows[i]
-                .iter()
-                .map(|(task, windows)| (*task, WindowIndex::new(windows.clone())))
-                .collect()
-        });
+    let child_indexes: [JoinIndex; 2] = std::array::from_fn(|i| {
+        child_windows[i]
+            .iter()
+            .map(|(task, windows)| (*task, WindowIndex::new(windows.clone())))
+            .collect()
+    });
     let lifecycle_ranges: [BTreeMap<(u32, u64), (u64, u64)>; 2] = std::array::from_fn(|i| {
         let mut ranges = BTreeMap::<(u32, u64), (u64, u64)>::new();
         for item in &joins[i].lifecycle {

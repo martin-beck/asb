@@ -3662,6 +3662,34 @@ fn offset_ns(evidence: &MonotonicClockEvidence) -> Option<i128> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apply_receipt_loading_rejects_missing_ambiguous_malformed_and_unsafe_files() {
+        use std::os::unix::fs::symlink;
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-apply-receipt-")
+            .unwrap();
+        let artifact = root.join("artifacts");
+        std::fs::create_dir(&artifact).unwrap();
+        let path = artifact.join("snapshot-controller-apply-receipt.json");
+        assert!(super::read_apply_receipt(std::slice::from_ref(&artifact)).is_none());
+        std::fs::write(&path, b"{").unwrap();
+        assert!(super::read_apply_receipt(std::slice::from_ref(&artifact)).is_none());
+        std::fs::write(&path, br#"{"status":"observed-unverified"}"#).unwrap();
+        assert_eq!(
+            super::read_apply_receipt(std::slice::from_ref(&artifact)).unwrap()["status"],
+            "observed-unverified"
+        );
+        assert!(super::read_apply_receipt(&[artifact.clone(), artifact.clone()]).is_none());
+        std::fs::remove_file(&path).unwrap();
+        symlink(root.join("missing"), &path).unwrap();
+        assert!(super::read_apply_receipt(std::slice::from_ref(&artifact)).is_none());
+        std::fs::remove_file(&path).unwrap();
+        let oversized = std::fs::File::create(&path).unwrap();
+        oversized.set_len(2 * 1024 * 1024 + 1).unwrap();
+        assert!(super::read_apply_receipt(std::slice::from_ref(&artifact)).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn replay_identity_scales_to_sidecar_limit_without_weakening_validation() {
         use super::*;

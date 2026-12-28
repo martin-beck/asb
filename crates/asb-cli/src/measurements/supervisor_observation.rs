@@ -99,17 +99,21 @@ pub(crate) fn apply_receipt_consistency(receipt: &Value, join: &Value) -> Value 
         })
         .collect();
     let matching = observed.intersection(&completed).count();
-    json!({"status":if observed.is_empty() { "no-observed-operations" } else if matching == observed.len() { "consistent-unverified" } else { "inconsistent-unverified" },
+    json!({"status":if observed.is_empty() { "no-observed-operations" } else if matching == observed.len() { "observed-operations-matched-unverified" } else { "observed-operations-unmatched-unverified" },
         "scope":"unverified diagnostic; not proof of completeness or causality",
         "observed_operations":observed.len(), "matching_operations":matching,
-        "unmatched_operations":observed.len() - matching, "receipt_completed_operations":completed.len()})
+        "unmatched_operations":observed.len() - matching, "receipt_completed_operations":completed.len(),
+        "receipt_without_observed_hooks":completed.len() - matching})
 }
 
 pub(crate) fn valid_apply_receipt_consistency(value: &Value, join: &Value) -> bool {
     match value["status"].as_str() {
         Some("unavailable") => true,
-        Some("no-observed-operations") => join["operations"].as_array().is_some_and(Vec::is_empty),
-        Some(status @ ("consistent-unverified" | "inconsistent-unverified")) => {
+        Some(
+            status @ ("no-observed-operations"
+            | "observed-operations-matched-unverified"
+            | "observed-operations-unmatched-unverified"),
+        ) => {
             let Some(rows) = join["operations"].as_array() else {
                 return false;
             };
@@ -121,20 +125,26 @@ pub(crate) fn valid_apply_receipt_consistency(value: &Value, join: &Value) -> bo
                         .zip(row["snapshot_sequence"].as_u64())
                 })
                 .collect();
-            let (Some(count), Some(matching), Some(unmatched), Some(receipt)) = (
+            let (Some(count), Some(matching), Some(unmatched), Some(receipt), Some(without_hooks)) = (
                 value["observed_operations"].as_u64(),
                 value["matching_operations"].as_u64(),
                 value["unmatched_operations"].as_u64(),
                 value["receipt_completed_operations"].as_u64(),
+                value["receipt_without_observed_hooks"].as_u64(),
             ) else {
                 return false;
             };
             count == observed.len() as u64
-                && count > 0
                 && receipt <= MAX_MARKERS as u64
                 && matching <= receipt
                 && matching.checked_add(unmatched) == Some(count)
-                && (status == "consistent-unverified") == (unmatched == 0)
+                && matching.checked_add(without_hooks) == Some(receipt)
+                && match status {
+                    "no-observed-operations" => count == 0,
+                    "observed-operations-matched-unverified" => count > 0 && unmatched == 0,
+                    "observed-operations-unmatched-unverified" => count > 0 && unmatched > 0,
+                    _ => false,
+                }
         }
         _ => false,
     }
@@ -759,14 +769,35 @@ mod tests {
                 {"phase":"begin","snapshot_sequence":2,"ordinal_candidate":0,"outcome":null},
                 {"phase":"end","snapshot_sequence":2,"ordinal_candidate":0,"outcome":"completed"}]});
         let result = apply_receipt_consistency(&receipt, &join);
-        assert_eq!(result["status"], "consistent-unverified");
+        assert_eq!(result["status"], "observed-operations-matched-unverified");
         assert_eq!(result["matching_operations"], 1);
+        assert_eq!(result["receipt_without_observed_hooks"], 0);
         assert!(valid_apply_receipt_consistency(&result, &join));
+        let mut extra = receipt.clone();
+        extra["received"] = json!(4);
+        extra["events"].as_array_mut().unwrap().extend([
+            json!({"phase":"begin","snapshot_sequence":3,"ordinal_candidate":1,"outcome":null}),
+            json!({"phase":"end","snapshot_sequence":3,"ordinal_candidate":1,"outcome":"completed"}),
+        ]);
+        let result = apply_receipt_consistency(&extra, &join);
+        assert_eq!(result["status"], "observed-operations-matched-unverified");
+        assert_eq!(result["receipt_without_observed_hooks"], 1);
+        assert!(valid_apply_receipt_consistency(&result, &join));
+        let mut tampered = result.clone();
+        tampered["receipt_without_observed_hooks"] = json!(0);
+        assert!(!valid_apply_receipt_consistency(&tampered, &join));
+        let empty_join = json!({"status":"partial","marker_quality":"unqualified-live-attach",
+            "observed":0,"assigned":[],"unmatched":{},"operations":[]});
+        let empty_result = apply_receipt_consistency(&extra, &empty_join);
+        assert_eq!(empty_result["status"], "no-observed-operations");
+        assert_eq!(empty_result["receipt_without_observed_hooks"], 2);
+        assert!(valid_apply_receipt_consistency(&empty_result, &empty_join));
         let mut bad = receipt.clone();
         bad["events"][1]["outcome"] = json!("failed");
         let result = apply_receipt_consistency(&bad, &join);
-        assert_eq!(result["status"], "inconsistent-unverified");
+        assert_eq!(result["status"], "observed-operations-unmatched-unverified");
         assert_eq!(result["unmatched_operations"], 1);
+        assert!(valid_apply_receipt_consistency(&result, &join));
         for field in ["terminal_received", "eof"] {
             let mut bad = receipt.clone();
             bad[field] = json!(false);

@@ -2880,20 +2880,15 @@ fn render_streamed_apply_observation(value: &Value) -> String {
             .get("apply_receipt")
             .and_then(|value| value["status"].as_str())
         {
-            Some("no-observed-operations") => {
-                "<p>Apply receipt: no observed operations to compare.</p>".into()
-            }
-            Some("consistent-unverified") | Some("inconsistent-unverified") => {
+            Some("no-observed-operations")
+            | Some("observed-operations-matched-unverified")
+            | Some("observed-operations-unmatched-unverified") => {
                 let receipt = &value["apply_receipt"];
                 format!(
-                    "<p>Apply receipt: {}; matched {} of {} observed operations. This is an unverified consistency check, not proof of completeness or causality.</p>",
-                    if receipt["status"] == "consistent-unverified" {
-                        "consistent"
-                    } else {
-                        "inconsistent"
-                    },
+                    "<p>Apply receipt: matched {} of {} operations with observed hooks; {} completed receipt operations had no observed hooks. This unverified comparison is not proof of completeness or causality.</p>",
                     receipt["matching_operations"].as_u64()?,
-                    receipt["observed_operations"].as_u64()?
+                    receipt["observed_operations"].as_u64()?,
+                    receipt["receipt_without_observed_hooks"].as_u64()?
                 )
             }
             _ => "<p>Apply receipt consistency: unavailable.</p>".into(),
@@ -6540,10 +6535,10 @@ mod tests {
         let join = serde_json::json!({"status":"partial","marker_quality":"unqualified-live-attach",
             "observed":1,"assigned":[{"turn":1,"hook":7,"count":1}],"unmatched":{},
             "operations":[{"turn":1,"ordinal":0,"snapshot_sequence":2,"hook":7,"count":1}],
-            "apply_receipt":{"status":"consistent-unverified","matching_operations":1,"observed_operations":1}});
+            "apply_receipt":{"status":"observed-operations-matched-unverified","matching_operations":1,"observed_operations":1,"receipt_without_observed_hooks":2}});
         let html = render_streamed_apply_observation(&join);
         assert!(html.contains("<td>1</td><td>0</td><td>2</td><td>7</td><td>1</td>"));
-        assert!(html.contains("Apply receipt: consistent; matched 1 of 1"));
+        assert!(html.contains("matched 1 of 1 operations with observed hooks; 2 completed receipt operations had no observed hooks"));
         assert!(html.contains("not proof of completeness or causality"));
     }
 
