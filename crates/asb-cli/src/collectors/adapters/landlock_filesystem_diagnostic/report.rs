@@ -303,6 +303,17 @@ pub(crate) fn verify_report_details_and_qualification(
     turn_document: Option<&Value>,
     documents: &std::collections::BTreeMap<String, Value>,
 ) -> Result<ReportVerification, String> {
+    let raw = crate::compare::open_landlock_capture(directory)?;
+    verify_report_details_with_capture(directory, analysis, turn_document, documents, raw)
+}
+
+pub(crate) fn verify_report_details_with_capture(
+    directory: &Path,
+    analysis: &Value,
+    turn_document: Option<&Value>,
+    documents: &std::collections::BTreeMap<String, Value>,
+    raw: Option<std::fs::File>,
+) -> Result<ReportVerification, String> {
     let turn_document = turn_document.filter(|document| {
         document["status"] == "observed"
             && !matches!(
@@ -326,7 +337,7 @@ pub(crate) fn verify_report_details_and_qualification(
     {
         return Err("Landlock collector cannot publish scalar turn observations".into());
     }
-    let Some(mut raw) = crate::compare::open_landlock_capture(directory)? else {
+    let Some(mut raw) = raw else {
         if analysis.get("candidate_event_pages").is_some()
             || analysis.get("captured_hook_event_pages").is_some()
             || turn_document

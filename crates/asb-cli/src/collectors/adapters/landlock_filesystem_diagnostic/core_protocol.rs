@@ -2267,6 +2267,110 @@ mod tests {
         );
         assert_eq!(evidence["records"][1]["kind"], "exit");
         assert_eq!(evidence["exec_events"], "unavailable");
+        let summary = visit_with_losses(&bytes[..], false, |_| Ok(())).unwrap();
+        let target = summary.target.unwrap();
+        let analysis = serde_json::json!({"raw_capture_sha256":format!("{:x}",
+            sha2::digest::Output::<sha2::Sha256>::from(summary.sha256)),
+            "raw_target":{"pid":target.pid,"start_time_ticks":target.start_ticks,
+                "attach":target.attach,"ticks_per_second":target.ticks_per_second}});
+        let matches = |analysis: &serde_json::Value, evidence: &serde_json::Value| {
+            let Ok(Some(mut raw)) = crate::compare::open_landlock_capture(&root) else {
+                return false;
+            };
+            super::super::lifecycle_capture_matches(&root, &mut raw, analysis, evidence)
+        };
+        assert!(matches(&analysis, evidence));
+        let mut no_receipt = evidence.clone();
+        no_receipt
+            .as_object_mut()
+            .unwrap()
+            .remove("capture_receipt");
+        assert!(!matches(&analysis, &no_receipt));
+        let mut forged_receipt = evidence.clone();
+        forged_receipt["capture_receipt"]["extra"] = serde_json::json!(true);
+        assert!(!matches(&analysis, &forged_receipt));
+        for field in [
+            "raw_sha256",
+            "raw_bytes",
+            "attempt_identity",
+            "boot_identity",
+            "pid_namespace",
+            "capture_identity",
+        ] {
+            let mut changed = evidence.clone();
+            changed["capture_receipt"][field] = serde_json::json!("incorrect");
+            assert!(!matches(&analysis, &changed), "{field}");
+        }
+        for field in [
+            "attempt_identity",
+            "boot_identity",
+            "pid_namespace",
+            "capture_identity",
+            "join_qualification",
+        ] {
+            let mut changed = evidence.clone();
+            changed[field] = serde_json::json!("known");
+            assert!(!matches(&analysis, &changed), "{field}");
+        }
+        let mut changed = evidence.clone();
+        changed["records"][0]["child"]["tid"] = serde_json::json!(999);
+        assert!(!matches(&analysis, &changed));
+        let mut wrong_analysis = analysis.clone();
+        wrong_analysis["raw_target"]["pid"] = serde_json::json!(999);
+        assert!(!matches(&wrong_analysis, evidence));
+        let path = root.join("landlock.stdout");
+        let old = root.join("landlock.previous.stdout");
+        let mut opened = crate::compare::open_landlock_capture(&root)
+            .unwrap()
+            .unwrap();
+        std::fs::rename(&path, &old).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(!super::super::lifecycle_capture_matches(
+            &root,
+            &mut opened,
+            &analysis,
+            evidence
+        ));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&old, &path).unwrap();
+        let mut opened = crate::compare::open_landlock_capture(&root)
+            .unwrap()
+            .unwrap();
+        assert!(!super::super::lifecycle_capture_matches_with_hook(
+            &root,
+            &mut opened,
+            &analysis,
+            evidence,
+            || {
+                std::fs::rename(&path, &old).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+            },
+        ));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&old, &path).unwrap();
+        let mut opened = crate::compare::open_landlock_capture(&root)
+            .unwrap()
+            .unwrap();
+        assert!(!super::super::lifecycle_capture_matches_with_hook(
+            &root,
+            &mut opened,
+            &analysis,
+            evidence,
+            || {
+                let mut changed = bytes.clone();
+                let last = changed.len() - 1;
+                changed[last] ^= 1;
+                std::fs::write(&path, changed).unwrap();
+            },
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(root.join("landlock.stdout"), &bytes[..bytes.len() - 1]).unwrap();
+        assert!(!matches(&analysis, evidence));
+        std::fs::remove_file(root.join("landlock.stdout")).unwrap();
+        assert!(!matches(&analysis, evidence));
+        std::os::unix::fs::symlink("missing", root.join("landlock.stdout")).unwrap();
+        assert!(!matches(&analysis, evidence));
+        std::fs::remove_file(root.join("landlock.stdout")).unwrap();
         drop(session);
         std::fs::remove_dir_all(root).unwrap();
     }
