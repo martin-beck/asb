@@ -44,6 +44,19 @@ matching bounded reads. They detect changes during those reads but do not make
 the file immutable, authenticate its owner, boot, namespace or attempt, prove
 completeness, or permit attribution and joins.
 
+New agent-tree captures can include a separate controller consistency receipt.
+Before handing the owned capture to its producer, the controller records the
+prepared workload attempt, session publication, target generation and optional
+clock and hashed PID-namespace observations in a private admission artifact.
+After confirmed producer custody,
+it associates those observations with the stopped stream digest and target.
+Report loading checks the admission artifact, run and existing raw-lifecycle
+reconciliation without an additional stream pass. A match is consistency among
+controller-recorded artifacts, not
+authentication, proof of stable namespace or complete capture, ancestry, a
+cross-stream join or causal turn ownership. Legacy and inconsistent receipts
+remain unavailable; optional clock and namespace readings are not required.
+
 Agent-tree AppArmor and Landlock session summaries group captured hook intervals
 by the observed PID and process-start boottime generation, with per-session-turn,
 outside-window and other counts. This is a bounded diagnostic observation, not

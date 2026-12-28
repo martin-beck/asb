@@ -387,6 +387,8 @@ struct State {
     events: Vec<protocol::Event>,
     forks: Vec<protocol::Fork>,
     lifecycle_evidence: Option<serde_json::Value>,
+    consistency_admission: Option<measurements::capture_consistency::Admission>,
+    consistency_receipt: Option<serde_json::Value>,
     turn_counts: Vec<turns::Observation>,
     timing_partition: Option<TimingPartition>,
     audit_events: u64,
@@ -1299,6 +1301,16 @@ impl CollectorAdapter for AppArmorCollector {
         }
         let mut lifecycle = lifecycle_document(&stream, state.attach);
         if let Some(receipt) = lifecycle_capture_receipt(&stream) {
+            if context.capture_complete
+                && context.guardian_cleanup_confirmed == Some(true)
+                && context
+                    .retain_stdout()
+                    .is_ok_and(|capture| capture.verify_retained_path().is_ok())
+                && let Some(admission) = state.consistency_admission.take()
+                && let Some(binding) = admission.finish("apparmor", &receipt)
+            {
+                state.consistency_receipt = Some(serde_json::json!(binding));
+            }
             lifecycle["capture_receipt"] = receipt;
         }
         state.lifecycle_evidence = Some(lifecycle);
@@ -1392,6 +1404,8 @@ impl CollectorAdapter for AppArmorCollector {
             state.events.clear();
             state.forks.clear();
             state.lifecycle_evidence = None;
+            state.consistency_receipt = None;
+            state.consistency_admission = None;
             state.turn_counts.clear();
             state.timing_partition = None;
             state.temporal_losses = None;
@@ -1471,6 +1485,7 @@ impl CollectorAdapter for AppArmorCollector {
         let losses = state.temporal_losses;
         let lifecycle = state.temporal_lifecycle;
         let lifecycle_evidence = state.lifecycle_evidence.clone();
+        let consistency_receipt = state.consistency_receipt.clone();
         let root = state.root_identity;
         let hz = session.clock_ticks_per_second();
         Ok(Some(Box::new(move || {
@@ -1499,6 +1514,9 @@ impl CollectorAdapter for AppArmorCollector {
             document["process_generations"] = counter.process_document();
             document["process_lifecycle"] = lifecycle_evidence.unwrap_or_else(||
                 serde_json::json!({"schema_version":1,"status":"unavailable","reason":"lifecycle evidence unavailable"}));
+            if let Some(receipt) = consistency_receipt {
+                document["controller_consistency"] = receipt;
+            }
             document["callback_candidates"] = candidates.map_or_else(
                 || serde_json::json!({"schema_version":1,"status":"unavailable"}),
                 |counter| counter.bounded_document(),
@@ -1787,6 +1805,14 @@ impl measurements::Session {
             crate::evidence::Capture::create(&self.dir.join("apparmor.stdout"))?,
             crate::evidence::Capture::create(&self.dir.join("apparmor.stderr"))?,
         ];
+        self.state::<State>().borrow_mut().consistency_admission =
+            measurements::capture_consistency::Admission::observe_and_publish(
+                self.capture_attempt.as_deref(),
+                &self.session_temporal_publication,
+                target,
+                &self.dir,
+                "apparmor",
+            );
         #[cfg(target_os = "linux")]
         let supervisor_compressed = self.state::<State>().borrow().supervisor_capture;
         #[cfg(target_os = "linux")]
@@ -2289,6 +2315,12 @@ mod tests {
                 state.root_identity = Some(target);
                 state.root_clock = Some(clock.clone());
                 state.profile_verified = true;
+                state.consistency_admission =
+                    Some(measurements::capture_consistency::Admission::fixture(
+                        target,
+                        "attempt-1",
+                        "fixture",
+                    ));
             }
             let mut identity = [0u8; 24];
             identity[0..4]
@@ -2326,7 +2358,14 @@ mod tests {
             stdout.freeze().unwrap();
             stderr.freeze().unwrap();
             let status = std::process::ExitStatus::from_raw(0);
-            let context = ProcessContext::new("apparmor", &status, ["", ""], [&stdout, &stderr]);
+            let mut completion = measurements::ProducerCompletion::test_completed(status);
+            completion.guardian_cleanup_confirmed = Some(true);
+            let context = ProcessContext::from_completion(
+                "apparmor",
+                &completion,
+                ["", ""],
+                [&stdout, &stderr],
+            );
             let result = AppArmorCollector.process(&mut session, &context);
             if wrong_target {
                 assert!(result.is_err());
@@ -2352,6 +2391,126 @@ mod tests {
                     .unwrap();
                 let output = job().unwrap();
                 let evidence = &output["process_lifecycle"];
+                let run = serde_json::json!({"task":{"attempt_id":"attempt-1"},
+                    "session_temporal_publication":"fixture"});
+                assert!(measurements::capture_consistency::matches(
+                    &output["controller_consistency"],
+                    "apparmor",
+                    &evidence["capture_receipt"],
+                    &run
+                ));
+                std::fs::copy(dir.join("raw.stdout"), dir.join("apparmor.stdout")).unwrap();
+                measurements::capture_consistency::Admission::fixture(
+                    target,
+                    "attempt-1",
+                    "fixture",
+                )
+                .publish(&dir, "apparmor")
+                .unwrap();
+                let mut timeline = serde_json::to_value(&sessions).unwrap();
+                timeline["publication"] = serde_json::json!("fixture");
+                let run = serde_json::json!({"task":{"attempt_id":"attempt-1"},
+                    "agent_temporal_schema":1,"session_temporal_publication":"fixture",
+                    "agent_temporal_timeline":timeline,
+                    "agent_temporal_observations":{"apparmor":output}});
+                measurements::write_json(&dir.join("agent-turns.json"), &boundaries).unwrap();
+                measurements::write_json(
+                    &dir.join("turn-measurements.json"),
+                    &serde_json::json!({"session_temporal_publication":"fixture",
+                        "clock_domain":boundaries.clock_domain,
+                        "collectors":{"apparmor":{"status":"unavailable",
+                            "observations":[],"source_evidence":{"clock_domain":boundaries.clock_domain}}}}),
+                )
+                .unwrap();
+                let (documents, html) =
+                    crate::compare::test_capture_consistency_report(&dir, &run).unwrap();
+                assert_eq!(
+                    documents["apparmor-session-temporal"]["controller_consistency"]["status"],
+                    "matched-retained-raw-and-run"
+                );
+                assert!(html.contains("Controller capture receipt matches this run"));
+                for replacement in [false, true] {
+                    let path = dir.join("apparmor-capture-admission.json");
+                    let original = std::fs::read(&path).unwrap();
+                    let documents = crate::compare::test_capture_consistency_report_with_hook(
+                        &dir,
+                        &run,
+                        || {
+                            if replacement {
+                                std::fs::rename(&path, dir.join("apparmor-admission-old")).unwrap();
+                                std::fs::write(&path, &original).unwrap();
+                            } else {
+                                let mut changed = original.clone();
+                                changed[0] ^= 1;
+                                std::fs::write(&path, changed).unwrap();
+                            }
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        documents["apparmor-session-temporal"]["controller_consistency"]["status"],
+                        "unavailable"
+                    );
+                    std::fs::remove_file(&path).unwrap();
+                    if replacement {
+                        std::fs::rename(dir.join("apparmor-admission-old"), &path).unwrap();
+                    } else {
+                        std::fs::write(&path, original).unwrap();
+                    }
+                }
+                let mut legacy = run.clone();
+                legacy["agent_temporal_observations"]["apparmor"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("controller_consistency");
+                let (documents, html) =
+                    crate::compare::test_capture_consistency_report(&dir, &legacy).unwrap();
+                assert!(
+                    documents["apparmor-session-temporal"]
+                        .get("controller_consistency")
+                        .is_none()
+                );
+                assert!(!html.contains("Controller capture receipt matches this run"));
+                let mut stale = run.clone();
+                stale["task"]["attempt_id"] = serde_json::json!("other");
+                let (documents, html) =
+                    crate::compare::test_capture_consistency_report(&dir, &stale).unwrap();
+                assert_eq!(
+                    documents["apparmor-session-temporal"]["controller_consistency"]["status"],
+                    "unavailable"
+                );
+                assert!(!html.contains("Controller capture receipt matches this run"));
+                std::fs::remove_file(dir.join("apparmor-capture-admission.json")).unwrap();
+                let (documents, _) =
+                    crate::compare::test_capture_consistency_report(&dir, &run).unwrap();
+                assert_eq!(
+                    documents["apparmor-session-temporal"]["controller_consistency"]["status"],
+                    "unavailable"
+                );
+                std::fs::write(dir.join("apparmor-capture-admission.json"), b"malformed").unwrap();
+                let (documents, _) =
+                    crate::compare::test_capture_consistency_report(&dir, &run).unwrap();
+                assert_eq!(
+                    documents["apparmor-session-temporal"]["controller_consistency"]["status"],
+                    "unavailable"
+                );
+                std::fs::remove_file(dir.join("apparmor-capture-admission.json")).unwrap();
+                measurements::capture_consistency::Admission::fixture(
+                    target,
+                    "attempt-1",
+                    "fixture",
+                )
+                .publish(&dir, "apparmor")
+                .unwrap();
+                let mut changed = run.clone();
+                changed["agent_temporal_observations"]["apparmor"]["process_lifecycle"]["capture_receipt"]
+                    ["raw_sha256"] = serde_json::json!("c".repeat(64));
+                let (documents, _) =
+                    crate::compare::test_capture_consistency_report(&dir, &changed).unwrap();
+                assert_eq!(
+                    documents["apparmor-session-temporal"]["controller_consistency"]["status"],
+                    "unavailable"
+                );
                 assert_eq!(evidence["status"], "unverified-diagnostic");
                 assert_eq!(evidence["records"][0]["kind"], "fork");
                 assert_eq!(evidence["records"][0]["child"]["tid"], 44);
