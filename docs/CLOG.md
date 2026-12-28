@@ -207,6 +207,22 @@ shutdown does not distinguish a missed exit observation from a shutdown race,
 and a zero BPF count does not prove complete tracking.
 Inspect the retained capture and retry with a fresh output directory if useful;
 do not treat a later successful capture as repairing the earlier one.
+For a Landlock lifecycle-gap failure, preserve the affected root's
+`measurements/landlock.stdout`, `landlock.stderr`, and any
+`landlock-analysis.json`. When analysis and the final receipt were processed
+successfully, `coverage.integrity.lifecycle_gaps` is the aggregate gap count.
+The helper's stderr can include bounded `residual_task` diagnostics for
+admitted task slots that could not be confirmed live at shutdown, followed by
+an observation summary; map lookup failures can leave identity fields
+unavailable. When `exit_link_destroy_call` reports `attempted=1`, its
+timestamps bracket the userspace detach call; `result` reports whether that
+call succeeded. Neither timestamp proves callback quiescence. Following a
+successful detach, a task absent from `/proc` can reflect either an exit after
+tracing stopped or an earlier missed exit; these diagnostics cannot distinguish
+them. They are best effort and may be incomplete or absent, so a
+missing line or a later successful retry does not establish that the earlier
+capture was complete. The raw binary receipt remains authoritative for its
+reported integrity counters.
 Clog requests all root sessions to stop before processing reports; individual
 collectors stop asynchronously, so this is not an exact shared capture cutoff.
 The common stop-request time is recorded in each `attach-session.json`;
