@@ -393,12 +393,15 @@ class SnapshotApplier:
                 parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
                 challenge = os.urandom(16)
                 error_read, error_write = os.pipe2(os.O_CLOEXEC)
+                helper = Path(__file__).with_name('asb_snapshot_launch.py')
+                if not helper.is_file() or not os.access(helper, os.R_OK):
+                    raise OSError('snapshot launch helper unavailable')
             except OSError:
                 subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return
             parent.settimeout(2)
-            wrapper = [snapshot_python_command(), '-B', '-S', str(Path(__file__).with_name('asb_snapshot_launch.py')),
+            wrapper = [snapshot_python_command(), '-B', '-S', str(helper),
                        str(child.fileno()), str(error_write), *command]
             try:
                 process = subprocess.Popen(wrapper, pass_fds=(child.fileno(), error_write), stdin=subprocess.DEVNULL,
@@ -421,7 +424,10 @@ class SnapshotApplier:
                         finally:os.close(pidfd)
                 finally:
                     parent.close()
-                error = os.read(error_read, 32)
+                # The wrapper should close this descriptor on exec. A broken or
+                # replaced wrapper must not make the observer wait indefinitely.
+                ready, _, _ = select.select([error_read], [], [], 2)
+                error = os.read(error_read, 32) if ready else b''
                 if error:
                     process.wait()
                     try:code = int(error)

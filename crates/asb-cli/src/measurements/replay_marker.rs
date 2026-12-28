@@ -16,8 +16,8 @@ pub(crate) struct Marker {
     pub tid: u32,
 }
 
-/// A pre-exec child observation. Namespace PID translation and collector loss
-/// must be resolved separately before relating this to a lifecycle generation.
+/// A supervisor-reported child candidate. The child may have passed its
+/// deadline before this marker; it is not proof of pre-exec ordering.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Launch {
     pub sequence: u64,

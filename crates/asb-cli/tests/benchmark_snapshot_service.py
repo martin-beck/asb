@@ -2650,6 +2650,20 @@ class SnapshotServiceTest(unittest.TestCase):
             self.assertTrue(output.exists())
 
     @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
+    def test_snapshot_sync_unreadable_helper_falls_back(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace';output=root/'executed'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir()
+            applier=SnapshotApplier(store,workspace,[sys.executable,'-c',
+                'from pathlib import Path; Path('+repr(str(output))+').touch()'])
+            applier.launch_context='pi-1';applier.launch_marker=lambda *_:None
+            access=os.access
+            with patch('asb_snapshot_service.os.access',side_effect=lambda path,mode:False if str(path).endswith('asb_snapshot_launch.py') else access(path,mode)):
+                applier(2)
+            self.assertTrue(output.exists())
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
     def test_snapshot_sync_observer_preserves_permission_errno(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
             root=Path(directory);store=root/'store';workspace=root/'workspace';program=root/'no-exec'
@@ -2659,6 +2673,19 @@ class SnapshotServiceTest(unittest.TestCase):
             applier.launch_context='pi-1';applier.launch_marker=lambda *_:None
             with self.assertRaisesRegex(RuntimeError,'could not start \\(errno 13\\)'):
                 applier(2)
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
+    def test_snapshot_sync_observer_error_pipe_timeout_is_bounded(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir()
+            applier=SnapshotApplier(store,workspace,[sys.executable,'-c','pass'])
+            applier.launch_context='pi-1';applier.launch_marker=lambda *_:None
+            original=asb_snapshot_service.select.select
+            with patch('asb_snapshot_service.select.select',side_effect=lambda r,w,x,t:([],[],[]) if t==2 else original(r,w,x,t)):
+                applier(2)
+            self.assertEqual(applier.previous,2)
 
     def test_replay_apply_witness_orders_overlapping_markers(self):
         witness=ReplayApplyWitness();waiting=threading.Event()
