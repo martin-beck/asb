@@ -3753,7 +3753,7 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         ),
         1,
     );
-    html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Agent turn measurements</h1><p>Same-clock records inside raw lifecycle turns provide temporal evidence, not causal ownership. AppArmor and Landlock shutdown completeness is unproven; their counts describe retained observations only, and zero does not establish absence of activity. Raw lifecycle turns are never rewritten. Shared temporal accounting may allocate inter-turn observations to the previous turn and startup or teardown observations to an adjacent turn when an execution envelope is validated; these are accounting conventions, not evidence of ownership. Boundary-crossing observations remain unallocated; missing values are unavailable.</p></header>");
+    html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Agent turn measurements</h1><p>Same-clock records inside raw lifecycle turns provide temporal evidence, not causal ownership. AppArmor and Landlock shutdown completeness is unproven; their counts describe retained observations only, and zero does not establish absence of activity. Raw lifecycle turns are never rewritten. Shared temporal accounting may allocate inter-turn observations to the previous turn without an execution envelope. Startup or teardown observations may be allocated to an adjacent turn only when an execution envelope is validated. These are accounting conventions, not evidence of ownership. Boundary-crossing observations remain unallocated; missing values are unavailable.</p></header>");
     if prepared.data.rows.iter().any(|row| row.agent == "opencode") {
         html.push_str("<p>OpenCode recorded turns are observed step-start to step-finish windows, not complete execution cycles. Work can occur before step-start or after step-finish, including snapshot and background activity. Inter-turn timing alone cannot determine which step caused an observation.</p>");
     }
@@ -5079,6 +5079,8 @@ mod tests {
         write_turn_report(&root, &prepared).unwrap();
         let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
         assert!(html.contains("allocate inter-turn observations to the previous turn"));
+        assert!(html.contains("previous turn without an execution envelope"));
+        assert!(html.contains("only when an execution envelope is validated"));
         assert!(html.contains("accounting conventions, not evidence of ownership"));
         assert!(
             html.contains("OpenCode recorded turns are observed step-start to step-finish windows")
