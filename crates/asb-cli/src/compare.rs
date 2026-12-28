@@ -532,19 +532,40 @@ fn collect_private_artifacts(
     Ok(())
 }
 
-fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(String, PathBuf)> {
-    let mut files = Vec::new();
-    let mut private_identity_paths = BTreeSet::new();
+struct PrivateArtifactIdentities {
+    paths: BTreeSet<PathBuf>,
     #[cfg(unix)]
-    let mut private_identity_inodes = BTreeSet::new();
+    inodes: BTreeSet<(u64, u64)>,
+}
+
+impl PrivateArtifactIdentities {
+    fn contains(&self, path: &Path) -> std::io::Result<bool> {
+        let physical = path.canonicalize()?;
+        if self.paths.contains(&physical) {
+            return Ok(true);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = fs::metadata(physical)?;
+            if self.inodes.contains(&(metadata.dev(), metadata.ino())) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn private_artifact_identities(
+    measurement_dir: &Path,
+) -> std::io::Result<PrivateArtifactIdentities> {
+    let mut private_identity_paths = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut remaining = 4096;
     {
-        let Ok(entries) = fs::read_dir(measurement_dir) else {
-            return Vec::new();
-        };
+        let entries = fs::read_dir(measurement_dir)?;
         for entry in entries {
-            let Ok(entry) = entry else { return Vec::new() };
+            let entry = entry?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let private_directory = name.trim_start_matches('.');
@@ -553,29 +574,37 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
             {
                 continue;
             }
-            if collect_private_artifacts(
+            collect_private_artifacts(
                 &entry.path(),
                 0,
                 &mut seen,
                 &mut private_identity_paths,
                 &mut remaining,
-            )
-            .is_err()
-            {
-                return Vec::new();
-            }
+            )?;
         }
     }
     #[cfg(unix)]
-    {
+    let private_identity_inodes = {
         use std::os::unix::fs::MetadataExt;
+        let mut inodes = BTreeSet::new();
         for path in &private_identity_paths {
-            let Ok(metadata) = fs::metadata(path) else {
-                return Vec::new();
-            };
-            private_identity_inodes.insert((metadata.dev(), metadata.ino()));
+            let metadata = fs::metadata(path)?;
+            inodes.insert((metadata.dev(), metadata.ino()));
         }
-    }
+        inodes
+    };
+    Ok(PrivateArtifactIdentities {
+        paths: private_identity_paths,
+        #[cfg(unix)]
+        inodes: private_identity_inodes,
+    })
+}
+
+fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut files = Vec::new();
+    let Ok(private_identities) = private_artifact_identities(measurement_dir) else {
+        return Vec::new();
+    };
     // Older operation documents and standalone supervisor receipts may retain
     // private identities. Keep the evidence but do not publish aliases either.
     let private_documents = [
@@ -646,7 +675,7 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
         .filter_map(|path| {
             let physical = path.canonicalize().ok()?;
             if private_document_identities.contains(&physical)
-                || private_identity_paths.contains(&physical)
+                || private_identities.contains(&physical).unwrap_or(true)
             {
                 return None;
             }
@@ -655,11 +684,6 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
                 use std::os::unix::fs::MetadataExt;
                 if fs::metadata(&physical).ok().is_some_and(|metadata| {
                     private_document_inodes.contains(&(metadata.dev(), metadata.ino()))
-                }) {
-                    return None;
-                }
-                if fs::metadata(&physical).ok().is_some_and(|metadata| {
-                    private_identity_inodes.contains(&(metadata.dev(), metadata.ino()))
                 }) {
                     return None;
                 }

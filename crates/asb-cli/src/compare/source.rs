@@ -3215,6 +3215,17 @@ fn load_collectors_inner(
     } else {
         None
     };
+    let private_identities = if measured {
+        Some(
+            super::private_artifact_identities(measurement_dir).map_err(|error| {
+                Error::Input(format!(
+                    "cannot inspect private measurement artifacts: {error}"
+                ))
+            })?,
+        )
+    } else {
+        None
+    };
     let mut pending_apparmor_analysis = None;
     let mut apparmor_metrics = BTreeMap::new();
     let mut landlock_metrics = BTreeMap::new();
@@ -3238,6 +3249,16 @@ fn load_collectors_inner(
                         | "landlock-candidate-events.json"
                 )
             )
+        {
+            continue;
+        }
+        if private_identities
+            .as_ref()
+            .expect("measured collector files have private identities")
+            .contains(&file)
+            .map_err(|error| {
+                Error::Input(format!("cannot inspect measurement identity: {error}"))
+            })?
         {
             continue;
         }
