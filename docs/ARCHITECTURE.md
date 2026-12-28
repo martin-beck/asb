@@ -32,7 +32,8 @@ is retained while the parent emits a distinct versioned candidate marker into
 each collector stream. Each parser requires a matching active apply operation
 and parent generation. The child can time out independently before the parent
 marker, so that marker alone does not prove pre-exec ordering. A separate child
-marker runs immediately before the exec attempt and carries its kernel task
+marker is emitted only after the parent acknowledges its pinned rendezvous and
+runs immediately before the exec attempt; it carries its kernel task
 generation; an ordered, unique fork record can link that generation to the
 active supervisor operation. Missing or lossy records remain unknown, and the
 report field remains unavailable pending independent qualification. This is a
