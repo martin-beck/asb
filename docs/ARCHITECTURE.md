@@ -15,6 +15,16 @@ ambiguous or oversized artifacts leave this comparison unavailable.
 The saved comparison is not revalidated against the receipt when reports are
 regenerated and is identified as a previously recorded, unverified snapshot.
 
+Supervisor apply reports can include bounded child-origin and descendant
+diagnostic projections. A child-origin marker matches a collector-local fork
+generation and an operation-correlated parent receipt, but the receipt's
+namespace PID and start ticks are not reconciled with that generation. The
+launch identity therefore remains unverified, including for all descendant
+observations derived from it. These observations do not establish original
+agent-tool execution, successful exec, causal ownership or complete coverage.
+The diagnostic projections can overlap one another and the primary assigned
+ or unmatched interval counts; they are not additive.
+
 When optional supervisor kernel markers are active, snapshot replay starts its
 sync command through a staged pre-exec child. A bounded Unix-socket rendezvous
 checks the child's kernel credentials, pidfd and `/proc` start ticks; the pidfd
