@@ -441,12 +441,17 @@ class SnapshotApplier:
                 # replaced wrapper must not make the observer wait indefinitely.
                 ready, _, _ = select.select([error_read], [], [], 2)
                 error = os.read(error_read, 32) if ready else b''
+                # If exec or the marker was delayed beyond the observation
+                # deadline, retain the pipe until the owned child has exited.
+                # A descendant retaining a writer must not block this read.
+                status = process.wait()
+                if not ready:
+                    ready, _, _ = select.select([error_read], [], [], 0)
+                    if ready:error = os.read(error_read, 32)
                 if error:
-                    process.wait()
                     try:code = int(error)
                     except ValueError:code = 0
                     raise OSError(code, 'snapshot sync executable could not start')
-                status = process.wait()
                 if status:raise subprocess.CalledProcessError(status, command)
         finally:
             if error_read is not None:os.close(error_read)

@@ -2626,6 +2626,29 @@ class SnapshotServiceTest(unittest.TestCase):
             self.assertEqual(applier.previous,1)
 
     @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
+    def test_snapshot_sync_late_exec_error_retains_errno(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir()
+            applier=SnapshotApplier(store,workspace,[str(root/'missing')])
+            applier.launch_context='pi-1';applier.launch_marker=lambda *_:time.sleep(2.5)
+            with self.assertRaisesRegex(RuntimeError,'could not start \\(errno 2\\)'):
+                applier(2)
+            self.assertEqual(applier.previous,1)
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
+    def test_snapshot_sync_late_permission_error_retains_errno(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace';program=root/'no-exec'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir();program.write_text('#!/bin/sh\nexit 0\n');program.chmod(0o600)
+            applier=SnapshotApplier(store,workspace,[str(program)])
+            applier.launch_context='pi-1';applier.launch_marker=lambda *_:time.sleep(2.5)
+            with self.assertRaisesRegex(RuntimeError,'could not start \\(errno 13\\)'):
+                applier(2)
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
     def test_snapshot_sync_observer_setup_failure_falls_back(self):
         with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
             root=Path(directory);store=root/'store';workspace=root/'workspace';output=root/'executed'
