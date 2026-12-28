@@ -805,6 +805,36 @@ impl MarkerJoin {
         let first = matches.next()?.0;
         matches.next().is_none().then_some(first)
     }
+
+    // Older AppArmor fork records omit the parent leader generation for a
+    // worker thread. Recover it only from this capture's uniquely matching
+    // marker identity, not from a PID-only or timestamp-only match.
+    fn marker_task_for_fork(
+        &self,
+        fork: &super::SupervisorLifecycleObservation,
+    ) -> Option<super::turn_attribution::Task> {
+        use super::turn_attribution::Task;
+        if fork.parent_generation == 0 {
+            return None;
+        }
+        let parent = Task {
+            tgid: fork.parent_pid,
+            tid: fork.parent_tid,
+            task_start_boottime_ns: fork.parent_generation,
+            leader_start_boottime_ns: fork.parent_leader_generation,
+        };
+        if parent.leader_start_boottime_ns != 0 {
+            return Some(parent);
+        }
+        let mut candidates = self.marker_order.keys().filter(|task| {
+            task.tgid == parent.tgid
+                && task.tid == parent.tid
+                && task.task_start_boottime_ns == parent.task_start_boottime_ns
+                && task.leader_start_boottime_ns != 0
+        });
+        let candidate = *candidates.next()?;
+        candidates.next().is_none().then_some(candidate)
+    }
 }
 
 fn decode_lifecycle(body: &[u8; 66]) -> Result<super::SupervisorLifecycleObservation, String> {
@@ -1256,17 +1286,11 @@ fn summarize_marker_join(
             }
         }
         for fork in joins[i].lifecycle.iter().filter(|item| item.fork) {
-            if fork.parent_leader_generation == 0
-                || fork.child_leader_generation == 0
-                || ambiguous_tids.contains(&fork.child_tid)
-            {
+            if fork.child_leader_generation == 0 || ambiguous_tids.contains(&fork.child_tid) {
                 continue;
             }
-            let parent = Task {
-                tgid: fork.parent_pid,
-                tid: fork.parent_tid,
-                task_start_boottime_ns: fork.parent_generation,
-                leader_start_boottime_ns: fork.parent_leader_generation,
+            let Some(parent) = joins[i].marker_task_for_fork(fork) else {
+                continue;
             };
             let child = Task {
                 tgid: fork.child_pid,
@@ -2695,6 +2719,77 @@ mod tests {
                     serde_json::json!([{"turn":1,"hook":7,"count":1},{"turn":2,"hook":7,"count":1}])
                 } else {
                     serde_json::json!([{"turn":1,"hook":7,"count":1}])
+                };
+                assert_eq!(
+                    collector["replay_apply_observation"]["direct_child_temporal"]["assigned"],
+                    expected,
+                    "case {case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn supervisor_thread_fork_can_use_unique_same_stream_marker_generation() {
+        use super::super::{SupervisorLifecycleObservation, replay_marker::Marker};
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let (boundaries, _, execution) = fixture();
+        let sessions = SessionTimeline::pi_root(&boundaries);
+        let binding = JoinBinding {
+            attempt: Some((1, 2)),
+            assignments: [(0, (1, 2))].into(),
+        };
+        // A missing generation can be recovered only for the exact marked
+        // worker thread; a different generation remains unavailable.
+        for case in 0..3 {
+            let file = marker_descriptor::sealed_stream(MAX_BYTES, |output| {
+                header(output, target)?;
+                for collector in 0..2 {
+                    let begin = Marker { sequence: 1, attempt_hi: 1, attempt_lo: 2, ordinal: 0,
+                        operation: 2, phase: 1, generation: 5, leader_generation: 1,
+                        monotonic_ns: 10, pid: 42, tid: 44 };
+                    marker(output, collector, &begin)?;
+                    lifecycle(output, collector, &SupervisorLifecycleObservation {
+                        sequence: 2, fork: true, parent_pid: 42, parent_tid: 44,
+                        parent_generation: if case == 1 { 6 } else { 5 },
+                        parent_leader_generation: if case == 2 { 3 } else { 0 },
+                        child_pid: 43, child_tid: 43, child_generation: 2,
+                        child_leader_generation: 2, timestamp_ns: 11,
+                    })?;
+                    event(output, collector, &SupervisorHookObservation {
+                        sequence: 3, pid: 43, tid: 43, generation: 2, leader_generation: 2,
+                        hook_id: 7, entry_ns: 12, exit_ns: 13,
+                    })?;
+                    lifecycle(output, collector, &SupervisorLifecycleObservation {
+                        sequence: 4, fork: false, parent_pid: 0, parent_tid: 0,
+                        parent_generation: 0, parent_leader_generation: 0,
+                        child_pid: 43, child_tid: 43, child_generation: 2,
+                        child_leader_generation: 2, timestamp_ns: 14,
+                    })?;
+                    marker(output, collector, &Marker { sequence: 5, phase: 2, monotonic_ns: 15, ..begin })?;
+                    collector_end(output, collector, &serde_json::json!({"hook_totals":{"observed":1},
+                        "quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"}))?;
+                }
+                end(output)
+            }).unwrap();
+            let result = summarize_with_binding(
+                &file,
+                target,
+                &boundaries,
+                &sessions,
+                &execution,
+                &binding,
+                StreamIntegrity::Sealed,
+            )
+            .unwrap();
+            for collector in result {
+                let expected = if case == 0 {
+                    serde_json::json!([{"turn":1,"hook":7,"count":1}])
+                } else {
+                    serde_json::json!([])
                 };
                 assert_eq!(
                     collector["replay_apply_observation"]["direct_child_temporal"]["assigned"],

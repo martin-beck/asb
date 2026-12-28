@@ -241,6 +241,13 @@ collector receipt supplies hook-loss quality when an older session summary
 omitted it; an explicitly contradictory or malformed recorded flag makes the
 join unavailable. Recorded hook loss does not discard captured intervals with
 intact markers, but their counts remain partial temporal observations.
+For a fork from a supervisor worker thread, historical AppArmor records omit
+the parent's process-leader generation. The temporal child projection can use
+the leader generation from a uniquely matching marker in the same collector
+stream only when the parent process, thread, and full thread generation match.
+Missing or conflicting marker identities remain unassigned. This recovers an
+identity field; it does not prove which operation launched the child or make
+the live-attached capture complete.
 Small supervisor captures retain individual marker and hook records in the
 receipt. Larger captures fall back to bounded per-hook totals, without
 individual interval detail. The raw collector capture remains subject to its
