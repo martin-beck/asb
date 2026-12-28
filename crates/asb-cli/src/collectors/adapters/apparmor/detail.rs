@@ -109,8 +109,7 @@ fn verify_analysis_receipts(
     inventory: &[String],
     stream: &protocol::Stream,
 ) -> Result<(), String> {
-    let partial =
-        matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29);
+    let partial = protocol::partial_version(stream.version.into());
     let modern = partial
         || ["portability_scope", "hook_receipts", "inventory_release"]
             .iter()
@@ -1294,7 +1293,7 @@ pub(super) fn publish(
         "audit_attribution":{"inside":audit_counts[0],"crossing":audit_counts[1],"outside":audit_counts[2],"clock_unavailable":audit_counts[3]},
         "limitations":"Captured hook events only; temporal turn membership does not establish causal ownership, syscall outcomes, or complete policy requirements."
     });
-    if matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29) {
+    if protocol::partial_version(stream.version.into()) {
         manifest.as_object_mut().unwrap().remove("audit_events");
         manifest
             .as_object_mut()
@@ -1579,7 +1578,7 @@ mod tests {
     }
 
     fn receipt_test_stream(version: u16) -> Vec<u8> {
-        let partial = matches!(version, 8 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29);
+        let partial = protocol::partial_version(version.into());
         let mut target = [0u8; 24];
         target[..4].copy_from_slice(&12u32.to_le_bytes());
         target[8..16].copy_from_slice(&3u64.to_le_bytes());
@@ -1615,14 +1614,21 @@ mod tests {
         event[80..88].copy_from_slice(&birth.to_le_bytes());
         event[88..96].copy_from_slice(&leader_birth.to_le_bytes());
         bytes.extend(versioned_frame(version, 2, 84, &event));
-        let mut terminal = vec![0u8; if version >= 13 { 104 } else { 48 }];
+        let terminal_size = if version >= 13 {
+            104
+        } else if version >= 11 {
+            64
+        } else {
+            48
+        };
+        let mut terminal = vec![0u8; terminal_size];
         terminal[40] = 1;
         bytes.extend(versioned_frame(version, 3, 85, &terminal));
         bytes
     }
 
     fn receipt_test_analysis(version: u16, inventory: &[String], manifest: &Value) -> Value {
-        let partial = matches!(version, 8 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29);
+        let partial = protocol::partial_version(version.into());
         let receipts: Vec<_> = (0..82usize)
             .map(|id| {
                 json!({
@@ -2280,7 +2286,9 @@ mod tests {
     #[test]
     fn report_reconciles_hook_receipts_and_qualifications() {
         let inventory = super::super::hooks().unwrap();
-        for version in [7, 8, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26] {
+        for version in [
+            7, 8, 10, 12, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        ] {
             let root =
                 crate::fixture_namespace::allocate(&std::env::temp_dir(), "apparmor-receipts-")
                     .unwrap();
@@ -2312,7 +2320,10 @@ mod tests {
                 forged["coverage"]["task_exit_records_retained"] = json!(1);
                 assert!(verify(&forged, &published.manifest).is_err());
             }
-            if matches!(version, 15 | 16 | 18 | 21 | 22 | 23 | 25 | 26) {
+            if matches!(
+                version,
+                15 | 16 | 18 | 21 | 22 | 23 | 25 | 26 | 28 | 29 | 31 | 32
+            ) {
                 for field in [
                     "probe_mechanism",
                     "exec_lifecycle_scope",
@@ -2397,10 +2408,17 @@ mod tests {
             } else {
                 assert!(verify_report(&root, &published.manifest, &inventory).is_err());
             }
-            if version == 8 {
+            if protocol::partial_version(version.into()) {
                 let mut value = analysis.clone();
                 value["candidate_rules"] = json!([]);
                 assert!(verify(&value, &published.manifest).is_err());
+                assert_eq!(
+                    published.manifest["audit_availability"],
+                    "unavailable-unqualified-kernel"
+                );
+                assert!(published.manifest.get("audit_events").is_none());
+                assert_eq!(analysis["audit_events"], Value::Null);
+                assert_eq!(analysis["retained_audit_events"], Value::Null);
                 for field in ["audit_events", "audit_attribution"] {
                     let mut manifest = published.manifest.clone();
                     manifest[field] = json!(0);
@@ -2602,7 +2620,9 @@ mod tests {
     fn standalone_events_verifies_raw_capture_and_analysis_before_visiting() {
         use crate::collectors::CollectorAdapter;
         let inventory = super::super::hooks().unwrap();
-        for version in [7, 8, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26] {
+        for version in [
+            7, 8, 10, 12, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        ] {
             let root = crate::fixture_namespace::allocate(
                 &std::env::temp_dir(),
                 "apparmor-standalone-receipts-",

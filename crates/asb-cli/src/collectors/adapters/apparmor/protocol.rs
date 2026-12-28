@@ -351,6 +351,10 @@ fn audit_text(bytes: &[u8], flagged: bool) -> Result<AuditText, String> {
     })
 }
 
+pub(super) fn partial_version(version: u64) -> bool {
+    matches!(version, 8 | 10 | 12 | 14..=16 | 18 | 20..=23 | 25..=26 | 28..=29 | 31..=32)
+}
+
 pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
     if prefix.len() < HEADER {
         return Ok(false);
@@ -385,21 +389,18 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
             || number(frame, 16, 8) != (i + 2) as u64
             || number(frame, 24, 8) == 0
             || number(frame, HEADER, 2) != i as u64
-            || if matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29 | 31..=32)
-            {
+            || if partial_version(version) {
                 !matches!(frame[HEADER + 2], 1..=3)
             } else {
                 frame[HEADER + 2] != 1
             }
-            || (matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29 | 31..=32)
-                && i == 0
-                && frame[HEADER + 2] != 2)
+            || (partial_version(version) && i == 0 && frame[HEADER + 2] != 2)
             || frame[HEADER + 3..HEADER + 8] != [0; 5]
         {
             return Err(format!("AppArmor hook/audit receipt {i} is not attached"));
         }
     }
-    if matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29 | 31..=32)
+    if partial_version(version)
         && !(1..82).any(|i| prefix[ready_bytes + i * (HEADER + 8) + HEADER + 2] == 1)
     {
         return Err("no compatible AppArmor hooks were attached".into());
@@ -623,15 +624,12 @@ fn decode_reader_mixed_with_limit(
                 let id = number(body, 0, 2) as u16;
                 if id > HOOKS
                     || id as u64 != sequence - 2
-                    || if matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29 | 31..=32)
-                    {
+                    || if partial_version(frame_version) {
                         !matches!(body[2], 1..=3)
                     } else {
                         body[2] != 1
                     }
-                    || (matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29 | 31..=32)
-                        && id == 0
-                        && body[2] != 2)
+                    || (partial_version(frame_version) && id == 0 && body[2] != 2)
                     || body[3..8] != [0; 5]
                     || receipts.insert(id, body[2]).is_some()
                 {
@@ -657,8 +655,7 @@ fn decode_reader_mixed_with_limit(
                     || (id != 0 && frame_version == 5 && length != 120)
                     || (id != 0 && frame_version >= 6 && length != 128)
                     || receipts.get(&id) != Some(&1)
-                    || (matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29 | 31..=32)
-                        && (id == 0 || flags & 4 == 0))
+                    || (partial_version(frame_version) && (id == 0 || flags & 4 == 0))
                     || operation != u16::from(id == 0)
                     || flags & !63 != 0
                     || (id != 0 && flags & 51 != 0)
@@ -739,10 +736,7 @@ fn decode_reader_mixed_with_limit(
                     exit_ns,
                     operation,
                     flags,
-                    unqualified_return: matches!(
-                        frame_version,
-                        8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29 | 31..=32
-                    ),
+                    unqualified_return: partial_version(frame_version),
                     values: std::array::from_fn(|i| number(body, 48 + i * 8, 8)),
                     audit_op,
                     audit_name,
@@ -955,10 +949,8 @@ fn decode_reader_mixed_with_limit(
     }
     if receipts.len() != 82
         || losses.is_none()
-        || (matches!(
-            version,
-            Some(8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29 | 31..=32)
-        ) && !receipts.iter().any(|(id, status)| *id != 0 && *status == 1))
+        || (version.is_some_and(partial_version)
+            && !receipts.iter().any(|(id, status)| *id != 0 && *status == 1))
     {
         return Err("AppArmor stream lacks complete receipts/final integrity".into());
     }
