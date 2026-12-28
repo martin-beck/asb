@@ -1,5 +1,17 @@
 # Architecture
 
+When optional supervisor kernel markers are active, snapshot replay starts its
+sync command through a staged pre-exec child. A bounded Unix-socket rendezvous
+checks the child's kernel credentials, pidfd and `/proc` start ticks before
+releasing it. The parent emits a distinct versioned launch marker into each
+collector stream; each parser requires a matching active apply operation and
+parent generation. Missing observations, recorded loss, or incomplete marker
+sequences remain unavailable. This is a partial supervisor sync observation:
+namespace-local child PID and tick identity are not reconciled with the full
+kernel lifecycle generation, and do not establish original agent-tool or
+per-turn causal ownership. The helper adds a bounded rendezvous and an extra
+exec when enabled; the ordinary uninstrumented sync path is unchanged.
+
 Supervisor streams retain collector-ordered fork and exit records alongside
 apply markers and hook intervals. A separate direct-child temporal projection
 requires a unique generation, a matching observed exit, a bound apply window,

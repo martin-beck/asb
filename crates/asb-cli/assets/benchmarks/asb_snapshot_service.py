@@ -4,12 +4,15 @@ This service does not capture paths outside the supplied workspace and does
 not itself replay tools, transport the snapshot image, or control child lifetime.
 """
 import json
+import array
 import os
 from pathlib import Path
 import re
 import shutil
 import socket
 import socketserver
+import select
+import struct
 import subprocess
 import sys
 import threading
@@ -29,6 +32,46 @@ MAX_REPLAY_WITNESS_EVENTS = 8192
 MAX_REPLAY_WITNESS_DROPPED = 4294967295
 REPLAY_WITNESS_NAME = 'snapshot-replay-apply-witness.json'
 _NATIVE_OPERATION = re.compile(r'([a-z][a-z0-9-]{0,31})-(0|[1-9][0-9]{0,15})')
+
+
+def _launch_rendezvous(channel, pid, challenge):
+    """Pin the child which sent its pidfd before releasing its executable."""
+    fds = []
+    try:
+        channel.settimeout(2)
+        channel.sendall(challenge)
+        data, ancillary, flags, _ = channel.recvmsg(
+            20, socket.CMSG_SPACE(8 * array.array('i').itemsize) + socket.CMSG_SPACE(struct.calcsize('3i')),
+            socket.MSG_CMSG_CLOEXEC)
+        credentials = []
+        malformed = bool(flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC))
+        for level, kind, value in ancillary:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                received = array.array('i')
+                malformed |= len(value) % received.itemsize != 0
+                received.frombytes(value[:len(value)-len(value)%received.itemsize])
+                fds.extend(received)
+            elif level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS and len(value) == struct.calcsize('3i'):
+                credentials.append(struct.unpack('3i', value))
+            else:malformed = True
+        if malformed or data != b'ASL1'+challenge or len(fds) != 1 or len(credentials) != 1:
+            return None
+        if credentials[0][0] != pid:return None
+        with open(f'/proc/self/fdinfo/{fds[0]}', encoding='ascii') as info:
+            fields = dict(line.rstrip('\n').split(':',1) for line in info if ':' in line)
+        if int(fields['Pid'].strip()) != pid:return None
+        poll = select.poll();poll.register(fds[0], select.POLLIN | select.POLLHUP | select.POLLERR)
+        if poll.poll(0):return None
+        with open(f'/proc/{pid}/stat', encoding='ascii') as stat:
+            raw = stat.read(8193)
+        end = raw.rfind(')');fields = raw[end+2:].split() if end >= 0 and len(raw) <= 8192 else []
+        if len(fields) <= 19 or not fields[19].isdigit() or int(fields[19]) == 0:return None
+        if poll.poll(0):return None
+        return int(fields[19])
+    except (OSError, ValueError, KeyError, OverflowError):
+        return None
+    finally:
+        for fd in fds:os.close(fd)
 
 
 def _replay_progress(position, phase, elapsed_ns=None):
@@ -268,6 +311,8 @@ class SnapshotApplier:
         self.command = list(rsync_command)
         self.previous = 1
         self.previous_inventory = None
+        self.launch_marker = None
+        self.launch_context = None
         if not self.command or not self.workspace.is_dir():
             raise ValueError('snapshot replay workspace or sync command is unavailable')
 
@@ -316,10 +361,13 @@ class SnapshotApplier:
                                      {key:value for key,value in replica_dirs.items() if key not in extra_dirs})
         apply_tree_transitions(self.workspace, plan)
         try:
-            subprocess.run(self.command + ['-aHAX', '--inplace', '--checksum', '--delete',
-                                           str(after)+'/', str(self.workspace)+'/'],
-                           check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL)
+            command = self.command + ['-aHAX', '--inplace', '--checksum', '--delete',
+                                      str(after)+'/', str(self.workspace)+'/']
+            if self.launch_marker is None or self.launch_context is None:
+                subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                self._run_observed(command, sequence)
         except OSError as error:
             code = error.errno if isinstance(error.errno, int) and error.errno >= 0 else 0
             raise RuntimeError('snapshot replay sync command could not start (errno '+str(code)+
@@ -331,6 +379,31 @@ class SnapshotApplier:
             raise RuntimeError('snapshot replay sync command did not complete; workspace may be partially updated') from error
         self.previous = sequence
         self.previous_inventory = (after_files, after_dirs)
+
+    def _run_observed(self, command, sequence):
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        try:
+            parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            challenge = os.urandom(16)
+            parent.settimeout(2)
+            wrapper = [snapshot_python_command(), '-B', '-S', str(Path(__file__).with_name('asb_snapshot_launch.py')),
+                       str(child.fileno()), *command]
+            with subprocess.Popen(wrapper, pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+                child.close()
+                try:
+                    ticks = _launch_rendezvous(parent, process.pid, challenge)
+                    if ticks is not None:
+                        try:self.launch_marker(self.launch_context, sequence, process.pid, ticks)
+                        except Exception:pass
+                        try:parent.send(b'OK')
+                        except OSError:pass
+                finally:
+                    parent.close()
+                status = process.wait()
+                if status:raise subprocess.CalledProcessError(status, command)
+        finally:
+            child.close();parent.close()
 
     def apply_final(self):
         """Apply the recorded post-agent snapshot after all tool boundaries."""
@@ -459,6 +532,15 @@ class SnapshotReplay:
             except Exception:pass
             self.kernel_marker = None
 
+    def _kernel_launch(self, alias, sequence, pid, ticks):
+        if self.kernel_marker is None:return
+        try:self.kernel_marker.observe_launch(alias, sequence, pid, ticks)
+        except Exception:
+            self.kernel_marker_failures += 1
+            try:self.kernel_marker.close()
+            except Exception:pass
+            self.kernel_marker = None
+
     def _apply_receipt(self, phase, alias, sequence, outcome=None):
         if self.apply_receipt is not None:
             try:self.apply_receipt.observe(phase,alias,sequence,outcome)
@@ -501,12 +583,18 @@ class SnapshotReplay:
                         self._kernel_marker('begin', alias, sequence)
                         self._apply_receipt('begin', alias, sequence)
                         try:
+                            if self.kernel_marker is not None and isinstance(self.apply, SnapshotApplier):
+                                self.apply.launch_context = alias
+                                self.apply.launch_marker = self._kernel_launch
                             self.apply(sequence)
                         except BaseException:
                             self._apply_receipt('end', alias, sequence, 'failed')
                             self._kernel_marker('end', alias, sequence, 'failed')
                             self._witness('end', alias, sequence, 'failed')
                             raise
+                        finally:
+                            if isinstance(self.apply, SnapshotApplier):
+                                self.apply.launch_marker = self.apply.launch_context = None
                         self._kernel_marker('end', alias, sequence, 'completed')
                         self._witness('end', alias, sequence, 'completed')
                         self._apply_receipt('end', alias, sequence, 'completed')

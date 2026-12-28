@@ -26,6 +26,7 @@ pub(crate) fn supervisor_hook_stream(
     supervisor_mixed_stream(reader, target, |record| match record {
         measurements::SupervisorStreamRecord::Hook(event) => emit(event),
         measurements::SupervisorStreamRecord::Marker(_) => Ok(()),
+        measurements::SupervisorStreamRecord::Launch(_) => Ok(()),
         measurements::SupervisorStreamRecord::Lifecycle(_) => Ok(()),
     })
 }
@@ -101,6 +102,7 @@ pub(crate) fn supervisor_mixed_stream(
                 &observation,
             ))
         },
+        |launch| (emit.borrow_mut())(measurements::SupervisorStreamRecord::Launch(launch)),
     )?;
     if stream.target.is_none_or(|receipt| {
         receipt.pid != target.pid
@@ -151,6 +153,7 @@ pub(crate) fn supervisor_marker_observations(
         },
         |_| Ok(()),
         |_, _, _| Ok(()),
+        |_| Ok(()),
     )?;
     if stream.target.is_none_or(|receipt| {
         receipt.pid != target.pid
@@ -1339,7 +1342,8 @@ impl CollectorAdapter for AppArmorCollector {
             .values()
             .filter(|status| **status == 1)
             .count();
-        let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26);
+        let partial =
+            matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29);
         state.audit_events = *stream.hook_counts.get(&0).unwrap_or(&0);
         if !partial && detail.manifest["audit_events"].as_u64() != Some(state.audit_events) {
             return Err(

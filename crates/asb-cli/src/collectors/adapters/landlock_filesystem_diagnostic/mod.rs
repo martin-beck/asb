@@ -200,6 +200,7 @@ pub(crate) fn supervisor_hook_stream(
     supervisor_mixed_stream(reader, target, |record| match record {
         measurements::SupervisorStreamRecord::Hook(event) => emit(event),
         measurements::SupervisorStreamRecord::Marker(_) => Ok(()),
+        measurements::SupervisorStreamRecord::Launch(_) => Ok(()),
         measurements::SupervisorStreamRecord::Lifecycle(_) => Ok(()),
     })
 }
@@ -248,6 +249,7 @@ pub(crate) fn supervisor_mixed_stream(
             ))
         },
         |marker| (emit.borrow_mut())(measurements::SupervisorStreamRecord::Marker(&marker)),
+        |launch| (emit.borrow_mut())(measurements::SupervisorStreamRecord::Launch(&launch)),
     )?;
     if stream.target.is_none_or(|receipt| {
         receipt.pid != target.pid
@@ -325,6 +327,7 @@ pub(crate) fn supervisor_marker_observations(
             markers.push(marker);
             Ok(())
         },
+        |_| Ok(()),
     )?;
     if stream.target.is_none_or(|receipt| {
         receipt.pid != target.pid

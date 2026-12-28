@@ -568,7 +568,8 @@ impl Drop for StreamPermit {
         ACTIVE_STREAMS.store(false, std::sync::atomic::Ordering::Release);
     }
 }
-const MAGIC: &[u8; 8] = b"ASBSUP03";
+const MAGIC: &[u8; 8] = b"ASBSUP04";
+const LIFECYCLE_MAGIC: &[u8; 8] = b"ASBSUP03";
 const PREVIOUS_MAGIC: &[u8; 8] = b"ASBSUP02";
 const LEGACY_MAGIC: &[u8; 8] = b"ASBSUP01";
 const EVENT_BYTES: usize = 51;
@@ -620,6 +621,30 @@ pub(crate) fn marker(
     }
     write(output, &marker.pid.to_le_bytes())?;
     write(output, &marker.tid.to_le_bytes())
+}
+
+pub(crate) fn launch(
+    output: &mut dyn Write,
+    collector: u8,
+    launch: &super::replay_marker::Launch,
+) -> Result<(), String> {
+    write(output, &[7, collector])?;
+    for value in [
+        launch.sequence,
+        launch.attempt_hi,
+        launch.attempt_lo,
+        launch.ordinal,
+        launch.operation,
+        u64::from(launch.child_namespace_pid),
+        launch.child_start_ticks,
+        launch.parent_generation,
+        launch.parent_leader_generation,
+        launch.monotonic_ns,
+    ] {
+        write(output, &value.to_le_bytes())?;
+    }
+    write(output, &launch.pid.to_le_bytes())?;
+    write(output, &launch.tid.to_le_bytes())
 }
 
 pub(crate) fn lifecycle(
@@ -727,6 +752,8 @@ struct MarkerJoin {
     ordinals: std::collections::BTreeSet<u64>,
     windows: JoinWindows,
     seen: usize,
+    launches: usize,
+    has_launch_format: bool,
     invalid: bool,
     lifecycle: Vec<super::SupervisorLifecycleObservation>,
     lifecycle_invalid: bool,
@@ -999,7 +1026,10 @@ fn summarize_with_binding(
     reader
         .read_exact(&mut head)
         .map_err(|_| "truncated supervisor stream")?;
-    if (&head[..8] != MAGIC && &head[..8] != PREVIOUS_MAGIC && &head[..8] != LEGACY_MAGIC)
+    if (&head[..8] != MAGIC
+        && &head[..8] != LIFECYCLE_MAGIC
+        && &head[..8] != PREVIOUS_MAGIC
+        && &head[..8] != LEGACY_MAGIC)
         || read_u32(&head[8..12]) != target.pid
         || read_u64(&head[12..20]) != target.start_time_ticks
     {
@@ -1018,7 +1048,7 @@ fn summarize_with_binding(
         std::collections::BTreeMap::new(),
     ];
     for join in &mut marker_joins {
-        join.has_lifecycle_format = &head[..8] == MAGIC;
+        join.has_lifecycle_format = &head[..8] == MAGIC || &head[..8] == LIFECYCLE_MAGIC;
     }
     loop {
         let mut tag = [0u8; 1];
@@ -1102,7 +1132,7 @@ fn summarize_with_binding(
                 }
                 marker_joins[current].observe(marker, binding);
             }
-            6 if current < 2 && &head[..8] == MAGIC => {
+            6 if current < 2 && (&head[..8] == MAGIC || &head[..8] == LIFECYCLE_MAGIC) => {
                 let mut body = [0u8; 66];
                 reader
                     .read_exact(&mut body)
@@ -1147,6 +1177,34 @@ fn summarize_with_binding(
                     join.lifecycle_invalid = true;
                 } else if !join.lifecycle_invalid {
                     join.lifecycle.push(record);
+                }
+            }
+            7 if current < 2 && &head[..8] == MAGIC => {
+                let mut body = [0u8; 89];
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|_| "truncated supervisor launch")?;
+                let mut raw = [0u8; 96];
+                raw[0..8].copy_from_slice(&0x4153_424cu64.to_le_bytes());
+                raw[8..16].copy_from_slice(&1u64.to_le_bytes());
+                raw[16..48].copy_from_slice(&body[9..41]);
+                raw[48..88].copy_from_slice(&body[41..81]);
+                raw[88..96].copy_from_slice(&body[81..89]);
+                let launch =
+                    super::replay_marker::decode_launch(&raw, read_u64(&body[1..9]), u64::MAX)?;
+                if body[0] as usize != current
+                    || launch.sequence <= previous[current]
+                    || launch.pid != target.pid
+                {
+                    return Err("invalid supervisor launch order".into());
+                }
+                previous[current] = launch.sequence;
+                let join = &mut marker_joins[current];
+                join.has_launch_format = true;
+                if join.launches == MAX_MARKERS || join.validator.observe_launch(&launch).is_err() {
+                    join.invalid = true;
+                } else {
+                    join.launches += 1;
                 }
             }
             2 if current < 2 => {
@@ -1475,11 +1533,17 @@ fn summarize_marker_join(
                     .read_exact(&mut body)
                     .map_err(|_| "truncated supervisor marker")?;
             }
-            6 if current < 2 && &header[..8] == MAGIC => {
+            6 if current < 2 && (&header[..8] == MAGIC || &header[..8] == LIFECYCLE_MAGIC) => {
                 let mut body = [0u8; 66];
                 reader
                     .read_exact(&mut body)
                     .map_err(|_| "truncated supervisor lifecycle")?;
+            }
+            7 if current < 2 && &header[..8] == MAGIC => {
+                let mut body = [0u8; 89];
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|_| "truncated supervisor launch")?;
             }
             2 if current < 2 => {
                 let mut body = [0u8; 11];
@@ -1524,6 +1588,11 @@ fn summarize_marker_join(
                 "status":"partial", "scope":"observed supervisor apply intervals; temporal association is not causality",
                 "marker_quality":match quality[i] {0=>"unqualified-live-attach",1=>"recorded-loss",_=>"not-recorded"},
                 "observed":counts[i].observed, "assigned":assigned, "unmatched":counts[i].unmatched,
+                "preexec_launch": {
+                    "status": if !joins[i].has_launch_format || quality[i] != 0 || hook_loss[i] || joins[i].invalid || !joins[i].active.is_empty() { "unavailable" } else { "partial" },
+                    "observed": if !joins[i].has_launch_format || quality[i] != 0 || hook_loss[i] || joins[i].invalid || !joins[i].active.is_empty() { None } else { Some(joins[i].launches) },
+                    "scope":"collector-observed supervisor apply launches; origin, child namespace and full generation are not yet reconciled",
+                },
                 "direct_child_temporal": {
                     "status": if !joins[i].has_lifecycle_format || joins[i].lifecycle_invalid || quality[i] != 0 || hook_loss[i] || joins[i].invalid || !joins[i].active.is_empty() { "unavailable" } else { "partial" },
                     "scope":"direct observed child born during supervisor apply; temporal relationship is not an operation launch or causal ownership witness",
@@ -2518,9 +2587,12 @@ mod tests {
                     let begin = Marker { sequence:1, attempt_hi:1, attempt_lo:2, ordinal:0, operation:2, phase:1,
                         generation:1, leader_generation:1, monotonic_ns:10, pid:42, tid:42 };
                     marker(output, collector, &begin)?;
-                    event(output, collector, &SupervisorHookObservation { sequence:2, pid:42, tid:42,
+                    launch(output, collector, &super::super::replay_marker::Launch { sequence:2, attempt_hi:1, attempt_lo:2,
+                        ordinal:0, operation:2, child_namespace_pid:9, child_start_ticks:50,
+                        parent_generation:1, parent_leader_generation:1, monotonic_ns:11, pid:42, tid:42 })?;
+                    event(output, collector, &SupervisorHookObservation { sequence:3, pid:42, tid:42,
                         generation:1, leader_generation:1, hook_id:7, entry_ns:11, exit_ns:12 })?;
-                    marker(output, collector, &Marker { sequence:3, phase:2, monotonic_ns:15, ..begin })?;
+                    marker(output, collector, &Marker { sequence:4, phase:2, monotonic_ns:15, ..begin })?;
                     collector_end(output, collector, &serde_json::json!({"hook_totals":{"observed":1},
                         "quality":if marker_loss {"unavailable-recorded-loss"} else {"unqualified-live-attach"},
                         "hook_quality":"unavailable-recorded-loss"}))?;
@@ -2538,6 +2610,7 @@ mod tests {
             )
             .unwrap();
             let joined = &result[0]["replay_apply_observation"];
+            assert_eq!(joined["preexec_launch"]["status"], "unavailable");
             assert_eq!(result[0]["capture_quality"]["recorded_hook_loss"], true);
             if marker_loss {
                 assert_eq!(joined["assigned"], serde_json::json!([]));

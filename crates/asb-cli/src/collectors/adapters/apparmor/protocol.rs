@@ -357,7 +357,7 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
     }
     let version = number(prefix, 4, 2);
     if number(prefix, 0, 4) != 0x4153_4c4c
-        || !matches!(version, 4..=16 | 18..=26)
+        || !matches!(version, 4..=16 | 18..=29)
         || number(prefix, 6, 2) != 1
         || number(prefix, 8, 4) != (HEADER + if version >= 9 { 24 } else { 0 }) as u64
         || number(prefix, 12, 4) != 0
@@ -385,12 +385,12 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
             || number(frame, 16, 8) != (i + 2) as u64
             || number(frame, 24, 8) == 0
             || number(frame, HEADER, 2) != i as u64
-            || if matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26) {
+            || if matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29) {
                 !matches!(frame[HEADER + 2], 1..=3)
             } else {
                 frame[HEADER + 2] != 1
             }
-            || (matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26)
+            || (matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29)
                 && i == 0
                 && frame[HEADER + 2] != 2)
             || frame[HEADER + 3..HEADER + 8] != [0; 5]
@@ -398,7 +398,7 @@ pub(super) fn ready(prefix: &[u8]) -> Result<bool, String> {
             return Err(format!("AppArmor hook/audit receipt {i} is not attached"));
         }
     }
-    if matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26)
+    if matches!(version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29)
         && !(1..82).any(|i| prefix[ready_bytes + i * (HEADER + 8) + HEADER + 2] == 1)
     {
         return Err("no compatible AppArmor hooks were attached".into());
@@ -472,6 +472,7 @@ pub(super) fn decode_reader_mixed_with_losses(
         observe,
         observe_marker,
         |_, _, _| Ok(()),
+        |_| Ok(()),
     )
 }
 
@@ -480,6 +481,7 @@ pub(super) fn decode_supervisor_reader(
     observe: impl FnMut(&Event) -> Result<(), String>,
     observe_marker: impl FnMut(&crate::measurements::replay_marker::Marker) -> Result<(), String>,
     observe_lifecycle: impl FnMut(u64, Option<&Fork>, Option<&Exit>) -> Result<(), String>,
+    observe_launch: impl FnMut(&crate::measurements::replay_marker::Launch) -> Result<(), String>,
 ) -> Result<Stream, String> {
     decode_reader_mixed_with_limit(
         reader,
@@ -488,6 +490,7 @@ pub(super) fn decode_supervisor_reader(
         observe,
         observe_marker,
         observe_lifecycle,
+        observe_launch,
     )
 }
 
@@ -498,6 +501,7 @@ fn decode_reader_mixed_with_limit(
     mut observe: impl FnMut(&Event) -> Result<(), String>,
     mut observe_marker: impl FnMut(&crate::measurements::replay_marker::Marker) -> Result<(), String>,
     mut observe_lifecycle: impl FnMut(u64, Option<&Fork>, Option<&Exit>) -> Result<(), String>,
+    mut observe_launch: impl FnMut(&crate::measurements::replay_marker::Launch) -> Result<(), String>,
 ) -> Result<Stream, String> {
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, reader);
     let mut consumed = 0u64;
@@ -560,11 +564,12 @@ fn decode_reader_mixed_with_limit(
                 (kind, length),
                 (1, 56) | (2, 128) | (2, 680) | (3, 136) | (4, 40) | (5, 88)
             ),
-            19..=26 => {
+            19..=29 => {
                 matches!(
                     (kind, length),
                     (1, 56) | (2, 128) | (2, 680) | (3, 136) | (4, 40) | (5, 88) | (6, 72)
                 ) || (frame_version >= 24 && kind == 7 && length == 112)
+                    || (frame_version >= 27 && kind == 8 && length == 128)
             }
             _ => false,
         };
@@ -609,13 +614,13 @@ fn decode_reader_mixed_with_limit(
                 let id = number(body, 0, 2) as u16;
                 if id > HOOKS
                     || id as u64 != sequence - 2
-                    || if matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26)
+                    || if matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29)
                     {
                         !matches!(body[2], 1..=3)
                     } else {
                         body[2] != 1
                     }
-                    || (matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26)
+                    || (matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29)
                         && id == 0
                         && body[2] != 2)
                     || body[3..8] != [0; 5]
@@ -636,14 +641,14 @@ fn decode_reader_mixed_with_limit(
                     || (id == 0
                         && length
                             != match frame_version {
-                                6..=16 | 18..=26 => 680,
+                                6..=16 | 18..=29 => 680,
                                 5 => 672,
                                 _ => 664,
                             })
                     || (id != 0 && frame_version == 5 && length != 120)
                     || (id != 0 && frame_version >= 6 && length != 128)
                     || receipts.get(&id) != Some(&1)
-                    || (matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26)
+                    || (matches!(frame_version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29)
                         && (id == 0 || flags & 4 == 0))
                     || operation != u16::from(id == 0)
                     || flags & !63 != 0
@@ -727,7 +732,7 @@ fn decode_reader_mixed_with_limit(
                     flags,
                     unqualified_return: matches!(
                         frame_version,
-                        8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26
+                        8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29
                     ),
                     values: std::array::from_fn(|i| number(body, 48 + i * 8, 8)),
                     audit_op,
@@ -849,11 +854,36 @@ fn decode_reader_mixed_with_limit(
                 observe_marker(&marker)?;
                 replay_markers.push(marker);
             }
+            8 if frame_version >= 27 && sequence > 83 && losses.is_none() => {
+                let launch = crate::measurements::replay_marker::decode_launch(
+                    body,
+                    sequence,
+                    number(&h, 24, 8),
+                )?;
+                let expected = target.ok_or("replay launch lacks target receipt")?;
+                if launch.pid != expected.pid
+                    || u128::from(launch.parent_leader_generation)
+                        * u128::from(expected.ticks_per_second)
+                        / 1_000_000_000
+                        != u128::from(expected.start_ticks)
+                {
+                    return Err("replay launch differs from target receipt".into());
+                }
+                if marker_uncertainty.is_none()
+                    && let Err(error) = marker_validator.observe_launch(&launch)
+                {
+                    if !allow_losses {
+                        return Err(error);
+                    }
+                    marker_uncertainty = Some(error);
+                }
+                observe_launch(&launch)?;
+            }
             3 if sequence > 83 && losses.is_none() => {
                 terminal_ring_poll_zero = match (frame_version, number(body, 40, 8)) {
                     (4..=6, 0) => None,
-                    (7..=16 | 18..=26, 1) => Some(true),
-                    (7..=16 | 18..=26, 2) => Some(false),
+                    (7..=16 | 18..=29, 1) => Some(true),
+                    (7..=16 | 18..=29, 2) => Some(false),
                     _ => return Err("invalid AppArmor terminal ring poll receipt".into()),
                 };
                 let counters: [u64; 5] = std::array::from_fn(|i| number(body, i * 8, 8));
@@ -902,7 +932,7 @@ fn decode_reader_mixed_with_limit(
         || losses.is_none()
         || (matches!(
             version,
-            Some(8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26)
+            Some(8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29)
         ) && !receipts.iter().any(|(id, status)| *id != 0 && *status == 1))
     {
         return Err("AppArmor stream lacks complete receipts/final integrity".into());
@@ -969,7 +999,8 @@ mod tests {
                 0,
                 |_| Ok(()),
                 |_| Ok(()),
-                |_, _, _| Ok(())
+                |_, _, _| Ok(()),
+                |_| Ok(())
             )
             .is_err()
         );
@@ -1033,7 +1064,8 @@ mod tests {
                 attached.len() as u64,
                 |_| Ok(()),
                 |_| Ok(()),
-                |_, _, _| Ok(())
+                |_, _, _| Ok(()),
+                |_| Ok(())
             )
             .is_ok()
         );
@@ -1044,7 +1076,8 @@ mod tests {
                 attached.len() as u64 - 1,
                 |_| Ok(()),
                 |_| Ok(()),
-                |_, _, _| Ok(())
+                |_, _, _| Ok(()),
+                |_| Ok(())
             )
             .unwrap_err()
             .contains("decoded bound")
@@ -1176,6 +1209,85 @@ mod tests {
         let partial = decode_reader_with_losses(&missing[..], true, |_, _, _| Ok(())).unwrap();
         assert_eq!(partial.replay_marker_status, "unavailable-recorded-loss");
     }
+
+    #[test]
+    fn replay_launch_v27_requires_matching_active_operation() {
+        let version = 27;
+        let mut identity = [0u8; 24];
+        identity[0..4].copy_from_slice(&42u32.to_le_bytes());
+        identity[8..16].copy_from_slice(&123u64.to_le_bytes());
+        identity[16..24].copy_from_slice(&100u64.to_le_bytes());
+        let mut bytes = versioned_frame(version, 1, 1, &identity);
+        for id in 0..82u16 {
+            let mut receipt = [0u8; 8];
+            receipt[0..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(versioned_frame(version, 4, u64::from(id) + 2, &receipt));
+        }
+        let mut marker = [0u8; 80];
+        for (index, value) in [
+            0x4153_4252u64,
+            1,
+            2,
+            3,
+            4,
+            1,
+            1_230_000_000,
+            1_230_000_000,
+            20,
+        ]
+        .iter()
+        .enumerate()
+        {
+            marker[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        marker[72..76].copy_from_slice(&42u32.to_le_bytes());
+        marker[76..80].copy_from_slice(&42u32.to_le_bytes());
+        bytes.extend(versioned_frame(version, 7, 84, &marker));
+        let mut launch = [0u8; 96];
+        for (index, value) in [
+            0x4153_424cu64,
+            1,
+            1,
+            2,
+            3,
+            4,
+            99,
+            100,
+            1_230_000_000,
+            1_230_000_000,
+            21,
+        ]
+        .iter()
+        .enumerate()
+        {
+            launch[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        launch[88..92].copy_from_slice(&42u32.to_le_bytes());
+        launch[92..96].copy_from_slice(&42u32.to_le_bytes());
+        bytes.extend(versioned_frame(version, 8, 85, &launch));
+        marker[40..48].copy_from_slice(&2u64.to_le_bytes());
+        bytes.extend(versioned_frame(version, 7, 86, &marker));
+        let mut final_body = [0u8; 104];
+        final_body[40] = 1;
+        bytes.extend(versioned_frame(version, 3, 87, &final_body));
+        let mut launches = Vec::new();
+        decode_supervisor_reader(
+            &bytes[..],
+            |_| Ok(()),
+            |_| Ok(()),
+            |_, _, _| Ok(()),
+            |item| {
+                launches.push(item.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(launches.len(), 1);
+        let start = HEADER + 24 + 82 * (HEADER + 8) + (HEADER + 80) + HEADER;
+        bytes[start + 32..start + 40].copy_from_slice(&8u64.to_le_bytes());
+        assert!(decode(&bytes).is_err());
+    }
     fn frame(kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
         versioned_frame(4, kind, sequence, body)
     }
@@ -1217,7 +1329,7 @@ mod tests {
             for id in 0..82u16 {
                 let mut receipt = [0u8; 8];
                 receipt[0..2].copy_from_slice(&id.to_le_bytes());
-                receipt[2] = if matches!(version, 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26)
+                receipt[2] = if matches!(version, 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29)
                     && id == 0
                 {
                     2
@@ -1307,7 +1419,7 @@ mod tests {
             for id in 0..82u16 {
                 let mut receipt = [0u8; 8];
                 receipt[0..2].copy_from_slice(&id.to_le_bytes());
-                receipt[2] = if matches!(version, 20..=23 | 25..=26) && id == 0 {
+                receipt[2] = if matches!(version, 20..=23 | 25..=26 | 28..=29) && id == 0 {
                     2
                 } else {
                     1
@@ -1335,6 +1447,7 @@ mod tests {
                     supervisor_lifecycle.push((sequence, fork.is_some(), exit.is_some()));
                     Ok(())
                 },
+                |_| Ok(()),
             )
             .unwrap();
             assert_eq!(supervisor_lifecycle, vec![(84, false, true)]);

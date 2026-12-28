@@ -580,6 +580,9 @@ class ReplayKernelMarker:
             raise ValueError('invalid replay kernel marker descriptor or attempt')
         owned, library, marker = open_library(fd)
         self._fd, self._library, self._marker = owned, library, marker
+        self._launch_marker = library.asb_replay_launch_marker
+        self._launch_marker.argtypes = (ctypes.c_uint64,)*6
+        self._launch_marker.restype = None
         self._attempt = (int.from_bytes(attempt[:8], 'big'), int.from_bytes(attempt[8:], 'big'))
 
     def observe(self, phase, alias, sequence, outcome=None):
@@ -597,6 +600,15 @@ class ReplayKernelMarker:
         # A failed apply is explicit, never indistinguishable from completion.
         marker_phase = 1 if phase == 'begin' else 2 if outcome == 'completed' else 3
         self._marker(*self._attempt, ordinal, sequence, marker_phase)
+
+    def observe_launch(self, alias, sequence, pid, ticks):
+        match = _ALIAS.fullmatch(alias) if isinstance(alias,str) else None
+        if (self._fd is None or match is None or int(match.group(2)) > _MAX_SAFE_INTEGER
+                or type(sequence) is not int or not 1 <= sequence <= _MAX_SAFE_INTEGER
+                or type(pid) is not int or not 1 <= pid <= 0xffffffff
+                or type(ticks) is not int or not 1 <= ticks <= 0xffffffffffffffff):
+            raise ValueError('invalid replay launch marker')
+        self._launch_marker(*self._attempt, int(match.group(2)), sequence, pid, ticks)
 
     def close(self):
         if self._fd is not None:

@@ -1,5 +1,11 @@
 # Development
 
+Run the `test_snapshot_sync_preexec` Python tests and the focused
+`launch_requires_live_matching_operation_and_generation` Rust test for the
+optional supervisor sync pre-exec observation. Collector records remain
+provisional until stream settlement; their child namespace is not yet joined
+to full kernel lifecycle generations.
+
 When an OpenCode tool-hook diagnostic is retained, report downloads are copied
 from checked open descriptors into the report generation before rendering.
 Each copy is limited to 64 MiB and the report to 512 MiB; larger downloads are

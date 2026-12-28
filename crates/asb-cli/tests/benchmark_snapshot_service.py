@@ -437,6 +437,11 @@ class SnapshotServiceTest(unittest.TestCase):
             self.assertEqual(calls,[(0x0123456789abcdef,0x123456789abcdef0,4,2,1),
                                     (0x0123456789abcdef,0x123456789abcdef0,3,5,2),
                                     (0x0123456789abcdef,0x123456789abcdef0,0,6,3)])
+            launches=[];marker._launch_marker=lambda *args:launches.append(args)
+            marker.observe_launch('opencode-3',5,42,123)
+            self.assertEqual(launches,[(0x0123456789abcdef,0x123456789abcdef0,3,5,42,123)])
+            for args in [('pi-1',0,42,123),('pi-1',2,0,123),('pi-1',2,42,0),('bad',2,42,123)]:
+                with self.assertRaises(ValueError):marker.observe_launch(*args)
             for args in [('begin','pi-01',2,None),('begin','other-1',2,None),
                          ('begin','pi-1',0,None),('end','pi-1',2,None),
                          ('begin','pi-9007199254740992',2,None)]:
@@ -2495,6 +2500,76 @@ class SnapshotServiceTest(unittest.TestCase):
         self.assertTrue(all(event['identity_source']=='userspace-unverified' for event in receipt['events']))
         self.assertTrue(all(event['clock_domain']=='supervisor-monotonic-unverified' for event in receipt['events']))
         self.assertNotIn('legacy',json.dumps(receipt))
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
+    def test_snapshot_sync_preexec_rendezvous_identifies_live_child(self):
+        observations=[]
+        class Marker:
+            def observe(self,*args):observations.append(('apply',args))
+            def observe_launch(self,alias,sequence,pid,ticks):
+                self.assert_live(pid,ticks)
+                observations.append(('launch',(alias,sequence,pid,ticks)))
+            def assert_live(self,pid,ticks):
+                with open(f'/proc/{pid}/stat',encoding='ascii') as stream:
+                    self_ticks=int(stream.read().rsplit(')',1)[1].split()[19])
+                if self_ticks != ticks:raise AssertionError('generation changed')
+            def close(self):pass
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir()
+            applier=SnapshotApplier(store,workspace,[sys.executable,'-c','pass'])
+            service=SnapshotReplay([('pi-7',2)],applier,kernel_marker=Marker())
+            service.marker('end','pi-7');service.finish()
+            self.assertEqual([kind for kind,_ in observations],['apply','launch','apply'])
+            self.assertEqual(observations[1][1][:2],('pi-7',2))
+            self.assertEqual(service.kernel_marker_failures,0)
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
+    def test_snapshot_sync_preexec_missing_receipt_releases_child(self):
+        class Marker:
+            def observe(self,*_args):pass
+            def observe_launch(self,*_args):raise AssertionError('unexpected launch')
+            def close(self):pass
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir()
+            applier=SnapshotApplier(store,workspace,[sys.executable,'-c','pass'])
+            service=SnapshotReplay([('opencode-1',2)],applier,kernel_marker=Marker())
+            with patch('asb_snapshot_service._launch_rendezvous',return_value=None):
+                self.assertEqual(service.marker('end','opencode-1'),2)
+            service.finish()
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
+    def test_snapshot_sync_preexec_rejects_wrong_child_and_closes_pidfd(self):
+        parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+        parent.setsockopt(socket.SOL_SOCKET,socket.SO_PASSCRED,1)
+        process=subprocess.Popen([sys.executable,'-B','-S',str(ROOT/'assets/benchmarks/asb_snapshot_launch.py'),
+                                  str(child.fileno()),sys.executable,'-c','pass'],pass_fds=(child.fileno(),),
+                                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        child.close()
+        try:
+            self.assertIsNone(asb_snapshot_service._launch_rendezvous(parent,process.pid+1,os.urandom(16)))
+        finally:
+            parent.close()
+        self.assertEqual(process.wait(timeout=5),0)
+
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
+    def test_snapshot_sync_preexec_preserves_command_failure(self):
+        class Marker:
+            def observe(self,*_args):pass
+            def observe_launch(self,*_args):pass
+            def close(self):pass
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir()
+            applier=SnapshotApplier(store,workspace,[sys.executable,'-c','exit(9)'])
+            service=SnapshotReplay([('pi-1',2)],applier,kernel_marker=Marker())
+            with self.assertRaisesRegex(RuntimeError,'exited with status 9'):
+                service.marker('end','pi-1')
+            self.assertEqual(applier.previous,1)
 
     def test_replay_apply_witness_orders_overlapping_markers(self):
         witness=ReplayApplyWitness();waiting=threading.Event()

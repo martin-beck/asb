@@ -1474,7 +1474,7 @@ class IsolatedSnapshot:
             if not self.sidecar.put_archive('/opt/asb-private',archive):
                 raise ExecutionError('snapshot runtime transfer failed')
         files=[]
-        for name in ('asb_snapshot_guest.py','asb_snapshot_service.py','asb_replay_kernel_marker.py','asb_snapshot_send.py','asb_snapshot_handoff.py',
+        for name in ('asb_snapshot_guest.py','asb_snapshot_service.py','asb_snapshot_launch.py','asb_replay_kernel_marker.py','asb_snapshot_send.py','asb_snapshot_handoff.py',
                      'asb_snapshot_workspace.py','asb_snapshot_topology.py'):
             files.append((name,(Path(__file__).parent/name).read_bytes(),0o600))
         upload(self.sidecar,'/opt/asb-private',files,temporary_dir=self.task.artifacts,owner=(0,0))
@@ -1794,7 +1794,7 @@ class GuestSnapshot:
         self.runtime_identity_witness=None
         self.log=(task.artifacts/'snapshot-supervisor.log').open('wb')
         files=[]
-        for name in ('asb_snapshot_guest.py','asb_snapshot_service.py','asb_replay_kernel_marker.py','asb_snapshot_send.py','asb_snapshot_handoff.py',
+        for name in ('asb_snapshot_guest.py','asb_snapshot_service.py','asb_snapshot_launch.py','asb_replay_kernel_marker.py','asb_snapshot_send.py','asb_snapshot_handoff.py',
                      'asb_snapshot_workspace.py','asb_snapshot_topology.py'):
             files.append((name,(Path(__file__).parent/name).read_bytes(),0o600))
         upload(task.workspace.container,'/opt/asb-private',files,temporary_dir=task.artifacts,owner=owner)

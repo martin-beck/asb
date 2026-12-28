@@ -109,7 +109,8 @@ fn verify_analysis_receipts(
     inventory: &[String],
     stream: &protocol::Stream,
 ) -> Result<(), String> {
-    let partial = matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26);
+    let partial =
+        matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29);
     let modern = partial
         || ["portability_scope", "hook_receipts", "inventory_release"]
             .iter()
@@ -1293,7 +1294,7 @@ pub(super) fn publish(
         "audit_attribution":{"inside":audit_counts[0],"crossing":audit_counts[1],"outside":audit_counts[2],"clock_unavailable":audit_counts[3]},
         "limitations":"Captured hook events only; temporal turn membership does not establish causal ownership, syscall outcomes, or complete policy requirements."
     });
-    if matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26) {
+    if matches!(stream.version, 8 | 10 | 12 | 14 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29) {
         manifest.as_object_mut().unwrap().remove("audit_events");
         manifest
             .as_object_mut()
@@ -1578,7 +1579,7 @@ mod tests {
     }
 
     fn receipt_test_stream(version: u16) -> Vec<u8> {
-        let partial = matches!(version, 8 | 15 | 16 | 18 | 20..=23 | 25..=26);
+        let partial = matches!(version, 8 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29);
         let mut target = [0u8; 24];
         target[..4].copy_from_slice(&12u32.to_le_bytes());
         target[8..16].copy_from_slice(&3u64.to_le_bytes());
@@ -1621,7 +1622,7 @@ mod tests {
     }
 
     fn receipt_test_analysis(version: u16, inventory: &[String], manifest: &Value) -> Value {
-        let partial = matches!(version, 8 | 15 | 16 | 18 | 20..=23 | 25..=26);
+        let partial = matches!(version, 8 | 15 | 16 | 18 | 20..=23 | 25..=26 | 28..=29);
         let receipts: Vec<_> = (0..82usize)
             .map(|id| {
                 json!({
