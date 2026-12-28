@@ -539,7 +539,10 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
     let mut private_identity_inodes = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut remaining = 4096;
-    if let Ok(entries) = fs::read_dir(measurement_dir) {
+    {
+        let Ok(entries) = fs::read_dir(measurement_dir) else {
+            return Vec::new();
+        };
         for entry in entries {
             let Ok(entry) = entry else { return Vec::new() };
             let name = entry.file_name();
@@ -2967,6 +2970,7 @@ mod tests {
         let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-private-limit-")
             .unwrap();
         let private = root.join("opencode-tool-hook-diagnostic-test");
+        assert!(super::artifact_inventory(&root, &root.join("missing")).is_empty());
         let deep = private.join("a/b/c/d/e");
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::write(deep.join("secret.json"), "secret").unwrap();
