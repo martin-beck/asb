@@ -29,6 +29,123 @@ mod program;
 pub(crate) mod replay_observer;
 mod report;
 
+fn lifecycle_observation(
+    event: core_protocol::LifecycleEvent,
+) -> measurements::turn_attribution::LifecycleRecord {
+    use measurements::turn_attribution::{LifecycleRecord, LifecycleTask};
+    let task = |tgid, tid, ticks, generation, process_generation| LifecycleTask {
+        tgid,
+        tid,
+        start_ticks: ticks,
+        task_start_boottime_ns: Some(generation),
+        process_start_boottime_ns: Some(process_generation),
+    };
+    let child = task(
+        event.child_tgid,
+        event.child_tid,
+        event.child_start_ticks,
+        event.child_generation,
+        event.child_process_generation,
+    );
+    match event.kind {
+        core_protocol::LifecycleKind::Fork => LifecycleRecord::Fork {
+            parent: task(
+                event.parent_tgid,
+                event.parent_tid,
+                event.parent_start_ticks,
+                event.parent_generation,
+                event.parent_process_generation,
+            ),
+            child,
+            timestamp_kernel_monotonic_ns: event.timestamp_ns,
+        },
+        core_protocol::LifecycleKind::Exit => LifecycleRecord::Exit {
+            task: child,
+            timestamp_kernel_monotonic_ns: event.timestamp_ns,
+        },
+    }
+}
+
+fn lifecycle_capture_receipt(
+    summary: &core_protocol::StreamSummary,
+    length: u64,
+) -> Option<serde_json::Value> {
+    let target = summary.target?;
+    summary.lifecycle?;
+    Some(
+        serde_json::json!({"schema_version":1,"collector":"landlock",
+        "scope":"agent-tree","raw_bytes":length,
+        "raw_sha256":format!("{:x}", sha2::digest::Output::<sha2::Sha256>::from(summary.sha256)),
+        "target":{"pid":target.pid,"start_time_ticks":target.start_ticks,
+            "attach":target.attach,"ticks_per_second":target.ticks_per_second},
+        "attempt_identity":"unknown","boot_identity":"unknown","pid_namespace":"unknown",
+        "capture_identity":"unknown"}),
+    )
+}
+
+fn lifecycle_diagnostic(
+    summary: &core_protocol::StreamSummary,
+    attach: bool,
+    evidence: &measurements::turn_attribution::LifecycleEvidence,
+) -> serde_json::Value {
+    evidence.document(
+        serde_json::json!({"reconciliation":summary.lifecycle_reconciliation,
+        "live_attach":attach,"integrity":summary.integrity,"reader_drained":false,
+        "probe_loss":"unknown"}),
+    )
+}
+
+/// A report-only consistency check. It does not establish capture ownership,
+/// attempt identity, boot identity, namespace identity, or event completeness.
+pub(crate) fn lifecycle_capture_matches(
+    directory: &Path,
+    analysis: &serde_json::Value,
+    sample: &serde_json::Value,
+) -> bool {
+    use std::io::{BufReader, Seek};
+    let check = || -> Result<bool, String> {
+        let Some(mut raw) = crate::compare::open_landlock_capture(directory)? else {
+            return Ok(false);
+        };
+        let before = raw.metadata().map_err(|error| error.to_string())?;
+        let mut observations = measurements::turn_attribution::LifecycleEvidence::default();
+        let attach = sample["capture_receipt"]["target"]["attach"]
+            .as_bool()
+            .ok_or("lifecycle capture mode unavailable")?;
+        let summary = core_protocol::visit_lifecycle_with_losses(
+            BufReader::new(&mut raw),
+            attach,
+            |_| Ok(()),
+            |event| {
+                observations.observe(lifecycle_observation(event));
+                Ok(())
+            },
+        )?;
+        let Some(receipt) = lifecycle_capture_receipt(&summary, before.len()) else {
+            return Ok(false);
+        };
+        if sample["capture_receipt"] != receipt
+            || analysis["raw_capture_sha256"] != receipt["raw_sha256"]
+            || analysis["raw_target"] != receipt["target"]
+        {
+            return Ok(false);
+        }
+        let mut expected = lifecycle_diagnostic(&summary, attach, &observations);
+        expected["capture_receipt"] = receipt;
+        if *sample != expected {
+            return Ok(false);
+        }
+        raw.rewind().map_err(|error| error.to_string())?;
+        let replayed =
+            core_protocol::visit_with_losses(BufReader::new(&mut raw), attach, |_| Ok(()))?;
+        let after = raw.metadata().map_err(|error| error.to_string())?;
+        Ok(summary == replayed
+            && before.len() == after.len()
+            && before.modified().ok() == after.modified().ok())
+    };
+    check().unwrap_or(false)
+}
+
 pub(crate) fn supervisor_hook_totals(
     reader: impl std::io::Read,
     target: measurements::ProcessIdentity,
@@ -1033,44 +1150,7 @@ impl CollectorAdapter for LandlockCoreCollector {
                     Ok(())
                 },
                 |event| {
-                    let task = |tgid, tid, ticks, generation, process_generation| {
-                        measurements::turn_attribution::LifecycleTask {
-                            tgid,
-                            tid,
-                            start_ticks: ticks,
-                            task_start_boottime_ns: Some(generation),
-                            process_start_boottime_ns: Some(process_generation),
-                        }
-                    };
-                    let child = task(
-                        event.child_tgid,
-                        event.child_tid,
-                        event.child_start_ticks,
-                        event.child_generation,
-                        event.child_process_generation,
-                    );
-                    let record = match event.kind {
-                        core_protocol::LifecycleKind::Fork => {
-                            measurements::turn_attribution::LifecycleRecord::Fork {
-                                parent: task(
-                                    event.parent_tgid,
-                                    event.parent_tid,
-                                    event.parent_start_ticks,
-                                    event.parent_generation,
-                                    event.parent_process_generation,
-                                ),
-                                child,
-                                timestamp_kernel_monotonic_ns: event.timestamp_ns,
-                            }
-                        }
-                        core_protocol::LifecycleKind::Exit => {
-                            measurements::turn_attribution::LifecycleRecord::Exit {
-                                task: child,
-                                timestamp_kernel_monotonic_ns: event.timestamp_ns,
-                            }
-                        }
-                    };
-                    lifecycle_evidence.observe(record);
+                    lifecycle_evidence.observe(lifecycle_observation(event));
                     Ok(())
                 },
             )?;
@@ -1081,11 +1161,14 @@ impl CollectorAdapter for LandlockCoreCollector {
             let mut document = counter.document("landlock");
             document["process_generations"] = counter.process_document();
             document["process_lifecycle"] = if summary.lifecycle.is_some() {
-                lifecycle_evidence.document(
-                    serde_json::json!({"reconciliation":summary.lifecycle_reconciliation,
-                    "live_attach":attach,"integrity":summary.integrity,"reader_drained":false,
-                    "probe_loss":"unknown"}),
-                )
+                let mut diagnostic = lifecycle_diagnostic(&summary, attach, &lifecycle_evidence);
+                if let Some(receipt) = capture
+                    .stopped_len()
+                    .and_then(|length| lifecycle_capture_receipt(&summary, length))
+                {
+                    diagnostic["capture_receipt"] = receipt;
+                }
+                diagnostic
             } else {
                 serde_json::json!({"schema_version":1,"status":"unavailable","reason":"legacy capture has no lifecycle records"})
             };

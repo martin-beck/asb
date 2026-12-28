@@ -12,6 +12,12 @@ Loss, reconciliation, live-attach, and drainage qualifications remain attached.
 Attempt, boot, PID namespace and capture identities are not bound: this sample
 must not be used for attribution, ancestry or cross-run joins. Report loading
 discards it because it is not independently reconciled against the raw capture.
+New Landlock samples carry an unverified capture receipt with the stopped
+stream digest, length and target. Report loading can independently compare the
+sample with the retained stream and reports only a consistency status. This
+does not identify the capture owner, boot, namespace or attempt, authenticate
+the receipt, prove completeness, or permit attribution and joins. Missing or
+inconsistent receipts remain unavailable; AppArmor is unchanged.
 
 Agent-tree AppArmor and Landlock session summaries group captured hook intervals
 by the observed PID and process-start boottime generation, with per-session-turn,

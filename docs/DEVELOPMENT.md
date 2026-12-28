@@ -9,6 +9,11 @@ For shared security-collector lifecycle evidence, run the focused
 `session_temporal_publication_consumes_the_validated_capture`, and
 `oversized_process_summary_preserves_existing_temporal_evidence` tests.
 The v1 records are unverified diagnostics, not attribution or join evidence.
+Landlock optionally binds a diagnostic to the captured bytes and target for
+report-time consistency checking; it does not bind attempt, boot, namespace or
+capture ownership. Missing, changed, or old receipts stay unavailable. Run
+`session_temporal_publishes_landlock_lifecycle_evidence` for the focused
+capture-reconciliation positive and negative checks.
 
 Agent-tree AppArmor and Landlock temporal summaries retain bounded process
 generation observations in the existing capture pass. Run the focused
