@@ -2,6 +2,91 @@ use super::writer::{GROUP_ROWS, MAX_ROW_BYTES, Record};
 use super::*;
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::record::RowAccessor;
+
+#[cfg(unix)]
+#[test]
+fn private_opencode_diagnostic_aliases_never_enter_report_or_columnar() {
+    use std::os::unix::fs::symlink;
+    let root =
+        crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-private-alias-").unwrap();
+    fs::write(root.join("sweep.toml"), "configs=['one.toml']\n").unwrap();
+    fs::write(
+        root.join("one.toml"),
+        "agent='opencode'\nworkload='bug-fix'\nprovider='local'\nmodel='fixture'\n",
+    )
+    .unwrap();
+    let measured = root.join("sweep-results/000-one/measurements");
+    let private = measured.join("opencode-tool-hook-diagnostic-owned");
+    fs::create_dir_all(&private).unwrap();
+    fs::write(
+        measured.join("run.json"),
+        r#"{"status":"completed","elapsed_ms":12}"#,
+    )
+    .unwrap();
+    let diagnostic = private.join("diagnostic.json");
+    let marker = "feedface".repeat(8);
+    fs::write(&diagnostic, json!({"schema_version":1,"clock_domain":marker,"records":[{"timestamp_ns":7654321987654u64}]}).to_string()).unwrap();
+    let legacy_source = root.join("legacy-diagnostic.json");
+    fs::copy(&diagnostic, &legacy_source).unwrap();
+    for (private_name, hard) in [
+        (None, false),
+        (None, true),
+        (Some("opencode-tool-hook-diagnostic.json"), false),
+        (Some("opencode-tool-hook-diagnostic.json"), true),
+        (Some("apparmor-capture-admission.json"), false),
+        (Some("apparmor-capture-admission.json"), true),
+        (Some("landlock-capture-admission.json"), false),
+        (Some("landlock-capture-admission.json"), true),
+    ] {
+        let current = if let Some(name) = private_name {
+            let path = measured.join(name);
+            fs::rename(&legacy_source, &path).unwrap();
+            path
+        } else {
+            diagnostic.clone()
+        };
+        let alias = measured.join("arm-platform.json");
+        if hard {
+            fs::hard_link(&current, &alias).unwrap();
+        } else {
+            symlink(&current, &alias).unwrap();
+        }
+        generate_with_links(
+            root.join("sweep.toml").to_str().unwrap(),
+            &mut Vec::new(),
+            true,
+        )
+        .unwrap();
+        let report = root.join("results/sweep-comparison");
+        for name in ["report.html", "comparison.json"] {
+            let text = fs::read_to_string(report.join(name)).unwrap();
+            assert!(!text.contains(&marker), "private clock leaked in {name}");
+            assert!(
+                !text.contains("7654321987654"),
+                "private time leaked in {name}"
+            );
+        }
+        let reader =
+            SerializedFileReader::new(fs::File::open(report.join("observations.parquet")).unwrap())
+                .unwrap();
+        for row in reader.get_row_iter(None).unwrap() {
+            let text = format!("{:?}", row.unwrap());
+            assert!(
+                !text.contains(&marker),
+                "private clock leaked in columnar output"
+            );
+            assert!(
+                !text.contains("7654321987654"),
+                "private time leaked in columnar output"
+            );
+        }
+        fs::remove_file(alias).unwrap();
+        if private_name.is_some() {
+            fs::rename(current, &legacy_source).unwrap();
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
 #[test]
 fn optional_export_uses_regenerated_evidence_and_preserves_report_on_failure() {
     let root =

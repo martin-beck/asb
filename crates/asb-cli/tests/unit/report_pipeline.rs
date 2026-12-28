@@ -4,7 +4,12 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 type ReadHook = Box<dyn FnOnce(&fs::File, &Path)>;
+type PathHook = Box<dyn FnOnce(&Path)>;
 thread_local! { static READ_HOOK: std::cell::RefCell<Option<ReadHook>>=const {std::cell::RefCell::new(None)}; }
+thread_local! { static BEFORE_COLLECTOR_OPEN: std::cell::RefCell<Option<PathHook>> = const {std::cell::RefCell::new(None)}; }
+thread_local! { static AFTER_PRIVATE_OPEN: std::cell::RefCell<Option<PathHook>> = const {std::cell::RefCell::new(None)}; }
+thread_local! { static AFTER_ARTIFACT_CHECK: std::cell::RefCell<Option<PathHook>> = const {std::cell::RefCell::new(None)}; }
+thread_local! { static AFTER_SOURCES_LOADED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {std::cell::RefCell::new(None)}; }
 thread_local! {static FAIL_SYNC: std::cell::Cell<bool>=const {std::cell::Cell::new(false)};}
 pub(super) fn fail_post_commit_sync() -> bool {
     FAIL_SYNC.get()
@@ -13,6 +18,376 @@ pub(super) fn after_open(file: &fs::File, path: &Path) {
     if let Some(hook) = READ_HOOK.take() {
         hook(file, path);
     }
+}
+pub(super) fn before_collector_open(path: &Path) {
+    if let Some(hook) = BEFORE_COLLECTOR_OPEN.take() {
+        hook(path);
+    }
+}
+pub(super) fn after_private_artifact_open(path: &Path) {
+    if let Some(hook) = AFTER_PRIVATE_OPEN.take() {
+        hook(path);
+    }
+}
+pub(super) fn after_artifact_identity_check(path: &Path) {
+    if let Some(hook) = AFTER_ARTIFACT_CHECK.take() {
+        hook(path);
+    }
+}
+pub(super) fn after_sources_loaded() {
+    if let Some(hook) = AFTER_SOURCES_LOADED.take() {
+        hook();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn private_report_rejects_replaced_links_and_aggregate_sources() {
+    use std::os::unix::fs::symlink;
+    for (name, hard) in [
+        ("public.txt", false),
+        ("flamegraph.folded", true),
+        ("flamegraph.svg", false),
+    ] {
+        let fixture = Fixture::new();
+        let manifest = fixture.write("sweep.toml", "configs=['one.toml']\n");
+        fixture.write(
+            "one.toml",
+            "agent='opencode'\nworkload='bug-fix'\nprovider='local'\nmodel='fixture'\n",
+        );
+        let directory = "sweep-results/000-one/measurements";
+        fixture.write(
+            &format!("{directory}/run.json"),
+            r#"{"status":"completed","elapsed_ms":12}"#,
+        );
+        fixture.write(&format!("{directory}/flamegraph.folded"), "root;public 1\n");
+        fixture.write(&format!("{directory}/flamegraph.svg"), "<svg>public</svg>");
+        let private = fixture.write(
+            &format!("{directory}/opencode-tool-hook-diagnostic-owned/diagnostic.json"),
+            "private-clock 1\n",
+        );
+        let target = fixture.write(
+            &format!("{directory}/{name}"),
+            if name.ends_with(".svg") {
+                "<svg>public</svg>"
+            } else {
+                "root;public 1\n"
+            },
+        );
+        AFTER_SOURCES_LOADED.set(Some(Box::new(move || {
+            fs::remove_file(&target).unwrap();
+            if hard {
+                fs::hard_link(&private, &target).unwrap();
+            } else {
+                symlink(&private, &target).unwrap();
+            }
+        })));
+        let error = generate(manifest.to_str().unwrap(), &mut Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("private") || error.contains("Too many levels of symbolic links"),
+            "{name}: {error}"
+        );
+        assert!(
+            !fixture
+                .0
+                .join("results/sweep-comparison/report.html")
+                .exists()
+        );
+    }
+}
+
+#[test]
+fn private_report_snapshots_links_and_aggregate_inputs_and_preserves_originals() {
+    let fixture = Fixture::new();
+    let manifest = fixture.write("sweep.toml", "configs=['one.toml']\n");
+    fixture.write(
+        "one.toml",
+        "agent='opencode'\nworkload='bug-fix'\nprovider='local'\nmodel='fixture'\n",
+    );
+    let directory = "sweep-results/000-one/measurements";
+    fixture.write(
+        &format!("{directory}/run.json"),
+        r#"{"status":"completed","elapsed_ms":12}"#,
+    );
+    fixture.write(&format!("{directory}/flamegraph.folded"), "root;public 1\n");
+    fixture.write(&format!("{directory}/flamegraph.svg"), "<svg>public</svg>");
+    fixture.write(
+        &format!("{directory}/opencode-tool-hook-diagnostic-owned/diagnostic.json"),
+        "private-clock",
+    );
+    let report = generate(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let comparison: Value =
+        serde_json::from_slice(&fs::read(report.with_file_name("comparison.json")).unwrap())
+            .unwrap();
+    let serialized = serde_json::to_string(&comparison).unwrap();
+    assert!(!serialized.contains("private-clock"));
+    let html = fs::read_to_string(&report).unwrap();
+    assert!(!html.contains("private-clock"));
+    let generated = fs::read_dir(report.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    let aggregate = generated
+        .iter()
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("concurrency-flamegraph-")
+                && path.extension().is_some_and(|ext| ext == "folded")
+        })
+        .unwrap();
+    assert_eq!(fs::read_to_string(aggregate).unwrap(), "root;public 1\n");
+    let snapshots = generated
+        .iter()
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("artifact-")
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        snapshots
+            .iter()
+            .any(|path| path.join("flamegraph.folded").is_file())
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.0.join(format!("{directory}/flamegraph.folded"))).unwrap(),
+        "root;public 1\n"
+    );
+}
+
+#[test]
+fn mixed_private_and_ordinary_rows_keep_their_own_flamegraph_previews() {
+    let fixture = Fixture::new();
+    let manifest = fixture.write("sweep.toml", "configs=['one.toml','two.toml']\n");
+    for (index, name) in ["one", "two"].into_iter().enumerate() {
+        fixture.write(
+            &format!("{name}.toml"),
+            format!("agent='{name}'\nworkload='bug-fix'\nprovider='local'\nmodel='fixture'\n"),
+        );
+        let directory = format!("sweep-results/{index:03}-{name}/measurements");
+        fixture.write(
+            &format!("{directory}/run.json"),
+            r#"{"status":"completed","elapsed_ms":12}"#,
+        );
+        fixture.write(
+            &format!("{directory}/flamegraph.folded"),
+            format!("root;{name} 1\n"),
+        );
+        fixture.write(
+            &format!("{directory}/flamegraph.svg"),
+            format!("<svg>{name}-visible</svg>"),
+        );
+        if index == 0 {
+            fixture.write(
+                &format!("{directory}/opencode-tool-hook-diagnostic-owned/diagnostic.json"),
+                "private-clock",
+            );
+        }
+    }
+    let report = generate(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let html = fs::read_to_string(report).unwrap();
+    assert!(html.contains(&super::flamegraph_data_uri("<svg>one-visible</svg>")));
+    assert!(html.contains(&super::flamegraph_data_uri("<svg>two-visible</svg>")));
+    assert!(!html.contains("private-clock"));
+}
+
+#[test]
+fn shared_private_artifact_href_across_distinct_rows_fails_closed() {
+    let fixture = Fixture::new();
+    let manifest = fixture.write("sweep.toml", "configs=['one.toml','two.toml']\n");
+    for (index, name) in ["one", "two"].into_iter().enumerate() {
+        fixture.write(
+            &format!("{name}.toml"),
+            format!("agent='{name}'\nworkload='bug-fix'\nprovider='local'\nmodel='fixture'\n"),
+        );
+        let directory = format!("sweep-results/{index:03}-{name}/measurements");
+        fixture.write(
+            &format!("{directory}/run.json"),
+            r#"{"status":"completed","elapsed_ms":12}"#,
+        );
+        fixture.write(
+            &format!("{directory}/opencode-tool-hook-diagnostic-owned/diagnostic.json"),
+            "private-clock",
+        );
+    }
+    let mut report =
+        ValidatedReport::validate(source::load(manifest.to_str().unwrap()).unwrap()).unwrap();
+    let shared = "../../shared-output.txt".to_owned();
+    for row in &mut report.rows {
+        row.artifact_sources
+            .insert(shared.clone(), fixture.0.join("shared-output.txt"));
+    }
+    let mut publisher = publication::Publisher::begin(&fixture.0.join("report"), vec![]).unwrap();
+    let error = super::snapshot_report_artifacts(&mut report, &mut publisher)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("shared by multiple benchmark rows"),
+        "{error}"
+    );
+}
+
+#[test]
+fn unpublished_artifact_directories_are_cleaned_without_touching_previous_report() {
+    let fixture = Fixture::new();
+    let destination = fixture.0.join("report");
+    fixture.write("report/report.html", "previous");
+    let mut publisher =
+        publication::Publisher::begin(&destination, vec!["report.html".into()]).unwrap();
+    let stage = publisher.stage().to_path_buf();
+    let mut artifact = publisher.create_artifact("artifact-1/sample.txt").unwrap();
+    std::io::Write::write_all(&mut artifact, b"sample").unwrap();
+    drop(artifact);
+    // Missing report.html causes publication to fail before the rename.
+    assert!(publisher.commit().is_err());
+    assert!(!stage.exists());
+    assert_eq!(
+        fs::read_to_string(destination.join("report.html")).unwrap(),
+        "previous"
+    );
+}
+
+#[test]
+fn private_report_omits_oversized_flamegraph_without_reserving_missing_outputs() {
+    let fixture = Fixture::new();
+    let manifest = fixture.write("sweep.toml", "configs=['one.toml']\n");
+    fixture.write(
+        "one.toml",
+        "agent='opencode'\nworkload='bug-fix'\nprovider='local'\nmodel='fixture'\n",
+    );
+    let directory = "sweep-results/000-one/measurements";
+    fixture.write(
+        &format!("{directory}/run.json"),
+        r#"{"status":"completed","elapsed_ms":12}"#,
+    );
+    let folded = fixture.write(&format!("{directory}/flamegraph.folded"), "root;public 1\n");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&folded)
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    fixture.write(&format!("{directory}/flamegraph.svg"), "<svg>public</svg>");
+    fixture.write(
+        &format!("{directory}/opencode-tool-hook-diagnostic-owned/diagnostic.json"),
+        "private-clock",
+    );
+    let report = generate(manifest.to_str().unwrap(), &mut Vec::new()).unwrap();
+    let html = fs::read_to_string(&report).unwrap();
+    assert!(html.contains("report downloads were omitted"));
+    assert!(!html.contains("private-clock"));
+    assert!(folded.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn artifact_link_does_not_reresolve_swapped_path_during_publication() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let private = fixture.write(
+        "measurements/opencode-tool-hook-diagnostic-owned/diagnostic.json",
+        "private-clock",
+    );
+    let public = fixture.write("outside/public.txt", "public");
+    let alias = fixture.0.join("measurements/public-alias.txt");
+    symlink(&public, &alias).unwrap();
+    let replacement = public.clone();
+    AFTER_ARTIFACT_CHECK.set(Some(Box::new(move |path| {
+        assert_eq!(path, replacement);
+        fs::remove_file(path).unwrap();
+        symlink(private, path).unwrap();
+    })));
+    let artifacts = super::artifact_inventory(&fixture.0, &fixture.0.join("measurements"));
+    assert!(
+        artifacts
+            .iter()
+            .all(|(link, _)| !link.contains("opencode-tool-hook-diagnostic"))
+    );
+    assert!(
+        artifacts
+            .iter()
+            .any(|(link, _)| link.ends_with("outside/public.txt"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn private_tree_replacement_during_scan_is_rejected() {
+    let fixture = Fixture::new();
+    let private = fixture.write(
+        "measurements/opencode-tool-hook-diagnostic-owned/diagnostic.json",
+        r#"{"clock_domain":"private-clock"}"#,
+    );
+    let alias = fixture.0.join("measurements/arm-platform.json");
+    fs::hard_link(&private, alias).unwrap();
+    AFTER_PRIVATE_OPEN.set(Some(Box::new(move |path| {
+        assert_eq!(path, private);
+        fs::remove_file(path).unwrap();
+        fs::write(path, r#"{"status":"replacement"}"#).unwrap();
+    })));
+    let error =
+        source::load_collectors(&fixture.0.join("measurements"), true, &mut BTreeMap::new())
+            .unwrap_err()
+            .to_string();
+    assert!(
+        error.contains("private artifact directory changed during scan"),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn private_tree_replacement_after_scan_is_rejected() {
+    let fixture = Fixture::new();
+    let private = fixture.write(
+        "measurements/opencode-tool-hook-diagnostic-owned/diagnostic.json",
+        r#"{"clock_domain":"private-clock"}"#,
+    );
+    let public = fixture.write("measurements/arm-platform.json", "{}");
+    BEFORE_COLLECTOR_OPEN.set(Some(Box::new(move |path| {
+        assert_eq!(path, public);
+        fs::remove_file(&private).unwrap();
+        fs::write(&private, r#"{"clock_domain":"replacement"}"#).unwrap();
+    })));
+    let error =
+        source::load_collectors(&fixture.0.join("measurements"), true, &mut BTreeMap::new())
+            .unwrap_err()
+            .to_string();
+    assert!(
+        error.contains("private artifact directory changed after scan"),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn private_collector_replacement_between_check_and_open_is_rejected() {
+    let fixture = Fixture::new();
+    let private = fixture.write(
+        "measurements/opencode-tool-hook-diagnostic-owned/diagnostic.json",
+        r#"{"clock_domain":"private-clock"}"#,
+    );
+    let public = fixture.write("measurements/arm-platform.json", r#"{"status":"public"}"#);
+    BEFORE_COLLECTOR_OPEN.set(Some(Box::new(move |path| {
+        assert_eq!(path, public);
+        fs::remove_file(path).unwrap();
+        fs::hard_link(private, path).unwrap();
+    })));
+    let mut documents = BTreeMap::new();
+    let error = source::load_collectors(&fixture.0.join("measurements"), true, &mut documents)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("private artifact directory changed after scan")
+            || error.contains("private measurement artifact cannot be parsed"),
+        "{error}"
+    );
+    assert!(!format!("{documents:?}").contains("private-clock"));
 }
 struct Fixture(PathBuf);
 impl Fixture {

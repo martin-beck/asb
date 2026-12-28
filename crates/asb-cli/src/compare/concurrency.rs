@@ -1390,6 +1390,7 @@ mod tests {
             status: None,
             artifacts: Vec::new(),
             artifact_sources: BTreeMap::new(),
+            preview_measurement_dir: None,
         }
     }
 

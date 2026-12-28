@@ -266,6 +266,15 @@ fn read_text_limit_with_policy(
     limit: u64,
     nofollow: bool,
 ) -> Result<String, Error> {
+    read_text_checked(path, kind, limit, nofollow, None)
+}
+fn read_text_checked(
+    path: &Path,
+    kind: &str,
+    limit: u64,
+    nofollow: bool,
+    private: Option<&super::PrivateArtifactIdentities>,
+) -> Result<String, Error> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -278,6 +287,15 @@ fn read_text_limit_with_policy(
     let file = options
         .open(path)
         .map_err(|error| Error::Input(format!("cannot read {kind} {}: {error}", path.display())))?;
+    if let Some(private) = private
+        && private.contains_opened(&file).map_err(|error| {
+            Error::Input(format!("cannot inspect measurement identity: {error}"))
+        })?
+    {
+        return Err(Error::Input(
+            "private measurement artifact cannot be parsed".into(),
+        ));
+    }
     let metadata = file.metadata().map_err(|error| {
         Error::Input(format!("cannot inspect {kind} {}: {error}", path.display()))
     })?;
@@ -300,6 +318,11 @@ fn read_text_limit_with_policy(
     file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| Error::Input(format!("cannot read {kind} {}: {error}", path.display())))?;
+    if let Some(private) = private {
+        private.validate_directories().map_err(|error| {
+            Error::Input(format!("cannot inspect measurement identity: {error}"))
+        })?;
+    }
     if bytes.len() as u64 > limit {
         return Err(Error::Input(format!(
             "{kind} {} exceeds {}",
@@ -446,7 +469,7 @@ pub(crate) fn read_detail_page_bounded(
     }
 }
 pub(super) fn read_svg(path: &Path, artifact: &str) -> Result<String, Error> {
-    read_svg_limit(path, artifact, MAX_BYTES)
+    read_svg_limit(path, artifact, MAX_BYTES, None)
 }
 
 /// Load a flamegraph only when it is small enough to inline safely. Larger
@@ -456,6 +479,14 @@ pub(super) fn read_flamegraph_preview(
     path: &Path,
     artifact: &str,
 ) -> Result<Option<String>, Error> {
+    read_flamegraph_preview_checked(path, artifact, None)
+}
+
+fn read_flamegraph_preview_checked(
+    path: &Path,
+    artifact: &str,
+    private: Option<&super::PrivateArtifactIdentities>,
+) -> Result<Option<String>, Error> {
     const MAX_INLINE_FLAMEGRAPH_BYTES: u64 = 64 * 1024 * 1024;
     let metadata = fs::metadata(path).map_err(|error| {
         Error::Run(format!(
@@ -463,18 +494,25 @@ pub(super) fn read_flamegraph_preview(
         ))
     })?;
     if metadata.len() > MAX_INLINE_FLAMEGRAPH_BYTES {
-        validate_external_svg(path, artifact)?;
+        validate_external_svg_checked(path, artifact, private)?;
         return Ok(None);
     }
-    read_svg_limit(path, artifact, MAX_INLINE_FLAMEGRAPH_BYTES).map(Some)
+    read_svg_limit(path, artifact, MAX_INLINE_FLAMEGRAPH_BYTES, private).map(Some)
 }
 
-fn read_svg_limit(path: &Path, artifact: &str, limit: u64) -> Result<String, Error> {
-    let svg = read_text_limit(path, "embedded SVG artifact", limit).map_err(|error| {
-        Error::Run(format!(
-            "cannot read embedded SVG artifact {artifact}: {error}"
-        ))
-    })?;
+fn read_svg_limit(
+    path: &Path,
+    artifact: &str,
+    limit: u64,
+    private: Option<&super::PrivateArtifactIdentities>,
+) -> Result<String, Error> {
+    let svg = read_text_checked(path, "embedded SVG artifact", limit, true, private).map_err(
+        |error| {
+            Error::Run(format!(
+                "cannot read embedded SVG artifact {artifact}: {error}"
+            ))
+        },
+    )?;
     let trimmed = svg.trim_start();
     if !trimmed.starts_with("<svg") && !trimmed.starts_with("<?xml") {
         return Err(Error::Run(format!(
@@ -491,6 +529,14 @@ fn read_svg_limit(path: &Path, artifact: &str, limit: u64) -> Result<String, Err
 /// their regular-file shape and SVG prefix without retaining the whole document
 /// in memory.
 pub(super) fn validate_external_svg(path: &Path, artifact: &str) -> Result<(), Error> {
+    validate_external_svg_checked(path, artifact, None)
+}
+
+fn validate_external_svg_checked(
+    path: &Path,
+    artifact: &str,
+    private: Option<&super::PrivateArtifactIdentities>,
+) -> Result<(), Error> {
     // Derived aggregate flamegraphs can legitimately exceed 512 MiB at high
     // replay concurrency. Keep a finite 4 GiB bound while allowing the largest
     // supported aggregate to remain an external, sandboxed asset; files above
@@ -508,6 +554,15 @@ pub(super) fn validate_external_svg(path: &Path, artifact: &str) -> Result<(), E
             "cannot read external SVG artifact {artifact}: {error}"
         ))
     })?;
+    if let Some(private) = private
+        && private.contains_opened(&file).map_err(|error| {
+            Error::Input(format!("cannot inspect measurement identity: {error}"))
+        })?
+    {
+        return Err(Error::Input(
+            "private measurement artifact cannot be parsed".into(),
+        ));
+    }
     let metadata = file.metadata().map_err(|error| {
         Error::Run(format!(
             "cannot inspect external SVG artifact {artifact}: {error}"
@@ -524,6 +579,11 @@ pub(super) fn validate_external_svg(path: &Path, artifact: &str) -> Result<(), E
             "cannot read external SVG artifact {artifact}: {error}"
         ))
     })?;
+    if let Some(private) = private {
+        private.validate_directories().map_err(|error| {
+            Error::Input(format!("cannot inspect measurement identity: {error}"))
+        })?;
+    }
     let prefix = std::str::from_utf8(&prefix[..count]).map_err(|error| {
         Error::Run(format!(
             "cannot read external SVG artifact {artifact}: {error}"
@@ -540,6 +600,44 @@ pub(super) fn validate_external_svg(path: &Path, artifact: &str) -> Result<(), E
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn preview_open_rejects_private_hardlink_and_symlink_replacement() {
+        use std::os::unix::fs::symlink;
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-preview-private-")
+                .unwrap();
+        let measurements = root.join("measurements");
+        let owned = measurements.join("opencode-tool-hook-diagnostic-owned");
+        std::fs::create_dir_all(&owned).unwrap();
+        let private = owned.join("diagnostic.json");
+        std::fs::write(&private, "<svg>private-clock</svg>").unwrap();
+        let candidate = root.join("flamegraph.svg");
+        for hard in [true, false] {
+            std::fs::write(&candidate, "<svg>public</svg>").unwrap();
+            let identities = super::super::private_artifact_identities(&measurements).unwrap();
+            std::fs::remove_file(&candidate).unwrap();
+            if hard {
+                std::fs::hard_link(&private, &candidate).unwrap();
+            } else {
+                symlink(&private, &candidate).unwrap();
+            }
+            assert!(
+                super::read_svg_limit(&candidate, "flamegraph.svg", 1024, Some(&identities))
+                    .is_err()
+            );
+            assert!(
+                super::read_flamegraph_preview_checked(
+                    &candidate,
+                    "flamegraph.svg",
+                    Some(&identities)
+                )
+                .is_err()
+            );
+            std::fs::remove_file(&candidate).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
     use super::*;
 
     #[test]
@@ -1694,6 +1792,19 @@ pub(super) fn load_at(
         if row.result_source == ResultSource::RecoveredOfficialGrade {
             continue;
         }
+        let private = if row.artifact_sources.is_empty() {
+            None
+        } else {
+            row.preview_measurement_dir
+                .as_deref()
+                .map(super::private_artifact_identities)
+                .transpose()
+                .map_err(|error| {
+                    Error::Input(format!(
+                        "cannot inspect private measurement artifacts: {error}"
+                    ))
+                })?
+        };
         for (href, physical) in &row.artifact_sources {
             let name = href.rsplit('/').next().unwrap_or(href);
             if matches!(
@@ -1704,12 +1815,16 @@ pub(super) fn load_at(
                 if name == "flamegraph.svg" {
                     if row.id.replica == 1
                         && row.replica_index.is_none_or(|replica| replica == 1)
-                        && let Some(svg) = read_flamegraph_preview(physical, href)?
+                        && let Some(svg) =
+                            read_flamegraph_preview_checked(physical, href, private.as_ref())?
                     {
                         previews.insert(href.clone(), svg);
                     }
                 } else {
-                    previews.insert(href.clone(), read_svg(physical, href)?);
+                    previews.insert(
+                        href.clone(),
+                        read_svg_limit(physical, href, MAX_BYTES, private.as_ref())?,
+                    );
                 }
             }
         }
@@ -2072,6 +2187,7 @@ fn load_attempt(
             )),
             artifacts,
             artifact_sources,
+            preview_measurement_dir: capture_enabled.then_some(measurement_dir.clone()),
         });
     }
     let mut run_value = if measured {
@@ -2426,6 +2542,7 @@ fn load_attempt(
         },
         artifacts,
         artifact_sources,
+        preview_measurement_dir: capture_enabled.then_some(measurement_dir.clone()),
     })
 }
 
@@ -3483,6 +3600,17 @@ fn load_collectors_inner_with_hooks(
     } else {
         None
     };
+    let private_identities = if measured {
+        Some(
+            super::private_artifact_identities(measurement_dir).map_err(|error| {
+                Error::Input(format!(
+                    "cannot inspect private measurement artifacts: {error}"
+                ))
+            })?,
+        )
+    } else {
+        None
+    };
     let mut pending_apparmor_analysis = None;
     let mut apparmor_metrics = BTreeMap::new();
     let mut landlock_metrics = BTreeMap::new();
@@ -3497,6 +3625,7 @@ fn load_collectors_inner_with_hooks(
                 Some(
                     "run.json"
                         | "session-temporal-current.json"
+                        | "opencode-tool-hook-diagnostic.json"
                         | "apparmor-capture-admission.json"
                         | "landlock-capture-admission.json"
                         | "apparmor-complete-event-details.json"
@@ -3510,16 +3639,27 @@ fn load_collectors_inner_with_hooks(
         {
             continue;
         }
+        let private = private_identities
+            .as_ref()
+            .expect("measured collector files have private identities");
+        if private.contains(&file).map_err(|error| {
+            Error::Input(format!("cannot inspect measurement identity: {error}"))
+        })? {
+            continue;
+        }
+        #[cfg(test)]
+        super::pipeline_tests::before_collector_open(&file);
         let name = file
             .file_stem()
             .and_then(|value| value.to_str())
             .unwrap_or("collector");
         if matches!(name, "agent-sessions" | "callback-window-evidence") {
-            let value = read_text_limit_with_policy(
+            let value = read_text_checked(
                 &file,
                 "optional session timeline",
                 crate::measurements::callback_windows::Evidence::MAX_BYTES as u64,
                 true,
+                Some(private),
             )
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok());
@@ -3535,11 +3675,12 @@ fn load_collectors_inner_with_hooks(
                 | "apparmor-supervisor-session-temporal"
                 | "landlock-supervisor-session-temporal"
         ) {
-            let value = read_text_limit_with_policy(
+            let value = read_text_checked(
                 &file,
                 "optional session temporal evidence",
                 1024 * 1024,
                 true,
+                Some(private),
             )
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -3569,7 +3710,7 @@ fn load_collectors_inner_with_hooks(
             } else {
                 MAX_BYTES
             };
-            let text = read_text_limit_with_policy(&file, "measurement file", limit, true)?;
+            let text = read_text_checked(&file, "measurement file", limit, true, Some(private))?;
             snapshot_sizes.insert(name.to_owned(), text.len());
             let value = serde_json::from_str(&text).map_err(|error| {
                 Error::Input(format!(
@@ -3581,7 +3722,17 @@ fn load_collectors_inner_with_hooks(
                 .map_err(|error| Error::Input(error.into()))?;
             value
         } else {
-            read_json(&file)?
+            let text =
+                read_text_checked(&file, "measurement file", MAX_BYTES, false, Some(private))?;
+            let value = serde_json::from_str(&text).map_err(|error| {
+                Error::Input(format!(
+                    "invalid measurement JSON {}: {error}",
+                    file.display()
+                ))
+            })?;
+            crate::process_termination::recorded(&value)
+                .map_err(|error| Error::Input(error.into()))?;
+            value
         };
         documents.insert(name.to_owned(), collector.clone());
         if name == "apparmor-analysis" {
@@ -5128,6 +5279,7 @@ mod pricing_tests {
                 status: None,
                 artifacts: Vec::new(),
                 artifact_sources: BTreeMap::new(),
+                preview_measurement_dir: None,
             };
             let mut rows = [make_row("openrouter"), make_row("unknown")];
             apply_pricing(&pricing_request(root), &mut rows).unwrap();

@@ -186,6 +186,19 @@ pub(super) fn rows(
             row.normalization_observation =
                 normalization_observation(layout, &outcome.value, policy)?;
         }
+        let private = if row.artifact_sources.is_empty() {
+            None
+        } else {
+            row.preview_measurement_dir
+                .as_deref()
+                .map(super::super::private_artifact_identities)
+                .transpose()
+                .map_err(|error| {
+                    Error::Input(format!(
+                        "cannot inspect private measurement artifacts: {error}"
+                    ))
+                })?
+        };
         for (href, physical) in &row.artifact_sources {
             let name = href.rsplit('/').next().unwrap_or(href);
             if matches!(
@@ -196,12 +209,19 @@ pub(super) fn rows(
                 if name == "flamegraph.svg" {
                     if row.id.replica == 1
                         && row.replica_index.is_none_or(|replica| replica == 1)
-                        && let Some(svg) = super::read_flamegraph_preview(physical, href)?
+                        && let Some(svg) = super::read_flamegraph_preview_checked(
+                            physical,
+                            href,
+                            private.as_ref(),
+                        )?
                     {
                         previews.insert(href.clone(), svg);
                     }
                 } else {
-                    previews.insert(href.clone(), read_svg(physical, href)?);
+                    previews.insert(
+                        href.clone(),
+                        super::read_svg_limit(physical, href, super::MAX_BYTES, private.as_ref())?,
+                    );
                 }
             }
         }
