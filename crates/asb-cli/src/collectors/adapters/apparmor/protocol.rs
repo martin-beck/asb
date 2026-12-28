@@ -1855,6 +1855,22 @@ mod tests {
         assert_eq!(stream.forks[0].parent_start_boottime_ns, None);
         assert_eq!(stream.forks[0].child_start_boottime_ns, None);
         assert_eq!(stream.forks[0].fork_ns, 150);
+        let mut lifecycle = Vec::new();
+        let result = super::super::supervisor_mixed_stream(
+            &bytes[..],
+            crate::measurements::ProcessIdentity {
+                pid: 10,
+                start_time_ticks: 1,
+            },
+            |record| {
+                if let crate::measurements::SupervisorStreamRecord::Lifecycle(record) = record {
+                    lifecycle.push((record.parent_generation, record.child_generation));
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err(), "legacy v4 has no capture target receipt");
+        assert_eq!(lifecycle, vec![(0, 0)]);
         body[12..16].copy_from_slice(&10u32.to_le_bytes());
         let mut invalid = complete();
         invalid.truncate(invalid.len() - 80);

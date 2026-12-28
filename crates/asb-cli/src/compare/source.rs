@@ -3159,6 +3159,20 @@ pub(super) fn attach_supervisor_run_observation(
                 }
                 let mut seen = std::collections::BTreeSet::new();
                 let mut by_hook = BTreeMap::<u64, u64>::new();
+                let limits = observation["schema_version"]
+                    .as_u64()
+                    .zip(
+                        observation["target"]["pid"]
+                            .as_u64()
+                            .and_then(|pid| u32::try_from(pid).ok()),
+                    )
+                    .and_then(|(version, pid)| {
+                        crate::measurements::supervisor_observation::receipt_hook_distribution(
+                            version, pid, receipt,
+                        )
+                    })
+                    .map(|(_, limits)| limits);
+                let Some(limits) = limits else { return false };
                 rows.iter().all(|row| {
                     let (Some(turn), Some(hook), Some(count)) = (
                         row["turn"].as_u64(),
@@ -3175,7 +3189,7 @@ pub(super) fn attach_supervisor_run_observation(
                         return false;
                     };
                     *total = next;
-                    next <= join["observed"].as_u64().unwrap_or(0)
+                    limits.get(&hook).is_some_and(|limit| next <= *limit)
                 })
             });
             if !current_attempt
@@ -4241,15 +4255,19 @@ mod landlock_qualification_tests {
             valid["landlock-supervisor-session-temporal"]["replay_apply_observation"]["status"],
             "partial"
         );
-        for invalid in [false, true] {
+        for invalid in 0..4 {
             let mut child = initial.clone();
             child
                 .get_mut("apparmor-supervisor-session-temporal")
-                .unwrap()["replay_apply_observation"]["direct_child_temporal"] = serde_json::json!({"status":"partial","assigned":[{"turn":if invalid {2} else {1},"hook":7,"count":1}]});
+                .unwrap()["replay_apply_observation"]["direct_child_temporal"] = serde_json::json!({"status":"partial","assigned":[{"turn":if invalid == 1 {2} else {1},"hook":if invalid == 2 {8} else {7},"count":if invalid == 3 {2} else {1}}]});
             attach_supervisor_run_observation(&run, &mut child);
             assert_eq!(
                 child["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],
-                if invalid { "unavailable" } else { "partial" }
+                if invalid != 0 {
+                    "unavailable"
+                } else {
+                    "partial"
+                }
             );
         }
         for collector in ["apparmor", "landlock"] {

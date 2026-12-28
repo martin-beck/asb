@@ -58,12 +58,8 @@ pub(crate) fn supervisor_mixed_stream(
         |marker| (emit.borrow_mut())(measurements::SupervisorStreamRecord::Marker(marker)),
         |sequence, fork, exit| {
             let observation = if let Some(fork) = fork {
-                let parent_generation = fork
-                    .parent_start_boottime_ns
-                    .ok_or("missing fork generation")?;
-                let child_generation = fork
-                    .child_start_boottime_ns
-                    .ok_or("missing fork generation")?;
+                let parent_generation = fork.parent_start_boottime_ns.unwrap_or(0);
+                let child_generation = fork.child_start_boottime_ns.unwrap_or(0);
                 measurements::SupervisorLifecycleObservation {
                     sequence,
                     fork: true,

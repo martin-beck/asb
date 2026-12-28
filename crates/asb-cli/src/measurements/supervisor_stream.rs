@@ -825,7 +825,7 @@ fn decode_lifecycle(body: &[u8; 66]) -> Result<super::SupervisorLifecycleObserva
         || record.sequence == 0
         || record.child_pid == 0
         || record.child_tid == 0
-        || record.child_generation == 0
+        || (!record.fork && record.child_generation == 0)
         || record.timestamp_ns == 0
         || (record.child_pid == record.child_tid
             && record.child_leader_generation != record.child_generation)
@@ -833,7 +833,6 @@ fn decode_lifecycle(body: &[u8; 66]) -> Result<super::SupervisorLifecycleObserva
             && (record.parent_pid == 0
                 || record.parent_tid == 0
                 || record.parent_tid == record.child_tid
-                || record.parent_generation == 0
                 || (record.parent_pid == record.parent_tid
                     && record.parent_leader_generation != record.parent_generation)))
         || (!record.fork
@@ -1085,6 +1084,9 @@ fn summarize_with_binding(
                 previous[current] = record.sequence;
                 let join = &mut marker_joins[current];
                 let last = &mut lifecycle_last[current];
+                if record.fork && (record.parent_generation == 0 || record.child_generation == 0) {
+                    join.lifecycle_invalid = true;
+                }
                 if join.active.values().any(|marker| {
                     marker.tid == record.child_tid
                         && marker.generation == record.child_generation
@@ -2606,6 +2608,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn legacy_fork_generations_remain_unknown_without_invalidating_hook_summary() {
+        use super::super::SupervisorLifecycleObservation;
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let (boundaries, _, execution) = fixture();
+        let sessions = SessionTimeline::pi_root(&boundaries);
+        let file = marker_descriptor::sealed_stream(MAX_BYTES, |output| {
+            header(output, target)?;
+            for collector in 0..2 {
+                lifecycle(
+                    output,
+                    collector,
+                    &SupervisorLifecycleObservation {
+                        sequence: 1,
+                        fork: true,
+                        parent_pid: 42,
+                        parent_tid: 42,
+                        parent_generation: 0,
+                        parent_leader_generation: 0,
+                        child_pid: 43,
+                        child_tid: 43,
+                        child_generation: 0,
+                        child_leader_generation: 0,
+                        timestamp_ns: 11,
+                    },
+                )?;
+                event(
+                    output,
+                    collector,
+                    &SupervisorHookObservation {
+                        sequence: 2,
+                        pid: 42,
+                        tid: 42,
+                        generation: 1,
+                        leader_generation: 1,
+                        hook_id: 7,
+                        entry_ns: 12,
+                        exit_ns: 13,
+                    },
+                )?;
+                collector_end(
+                    output,
+                    collector,
+                    &serde_json::json!({"hook_totals":{"observed":1},
+                    "quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach"}),
+                )?;
+            }
+            end(output)
+        })
+        .unwrap();
+        let result = summarize_with_binding(
+            &file,
+            target,
+            &boundaries,
+            &sessions,
+            &execution,
+            &JoinBinding::default(),
+            StreamIntegrity::Sealed,
+        )
+        .unwrap();
+        assert_eq!(result[0]["observed"], 1);
+        assert_eq!(
+            result[0]["replay_apply_observation"]["direct_child_temporal"]["status"],
+            "unavailable"
+        );
     }
 
     #[test]
