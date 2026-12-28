@@ -38,6 +38,31 @@ try {
   try { Buffer.byteLength = () => { throw new Error('injected'); }; diagnostic.observer.observeLaunch('call', 1); }
   finally { Buffer.byteLength = saved; }
   assert.equal(diagnostic.observer.snapshot().launchErrors, 1);
+  const token = diagnostic.observer.beginLaunch('private-bracket');
+  diagnostic.observer.endLaunch(token, 998877);
+  const bracket = diagnostic.observer.bracketSnapshot();
+  assert.equal(bracket.brackets.length, 1);
+  assert.equal(bracket.brackets[0].pid, 998877);
+  assert(bracket.brackets[0].begin < bracket.brackets[0].end);
+  assert(!JSON.stringify(diagnostic.observer.snapshot()).includes('998877'));
+  assert(!JSON.stringify(diagnostic.observer.snapshot()).includes('private-bracket'));
+  diagnostic.observer.endLaunch(token, 998877);
+  assert.equal(diagnostic.observer.bracketSnapshot().unknown, 1);
+  const unfinished = diagnostic.observer.beginLaunch('unfinished');
+  assert.equal(diagnostic.observer.bracketSnapshot().pending, 1);
+  diagnostic.observer.endLaunch(unfinished, undefined);
+  assert.equal(diagnostic.observer.bracketSnapshot().unknown, 2);
+  const cancelled = diagnostic.observer.beginLaunch('cancelled');
+  diagnostic.observer.cancelLaunch(cancelled);
+  assert.equal(diagnostic.observer.bracketSnapshot().pending, 0);
+  assert.equal(diagnostic.observer.bracketSnapshot().unknown, 3);
+  try { Buffer.byteLength = () => { throw new Error('injected'); }; diagnostic.observer.beginLaunch('call'); }
+  finally { Buffer.byteLength = saved; }
+  assert.equal(diagnostic.observer.bracketSnapshot().errors, 1);
+  const bounded = createExecutorDiagnostic(key).observer;
+  for (let i = 0; i < 2048; i++) bounded.beginLaunch(`pending-${i}`);
+  assert.equal(bounded.beginLaunch('overflow'), undefined);
+  assert.equal(bounded.bracketSnapshot().dropped, 1);
   assert.throws(() => createExecutorDiagnostic(Buffer.alloc(31)), /invalid/);
   const source = 'export const untouched = 1;';
   assert.equal(transformExecutor(source, '0.73.1', '0.73.1'), source);
@@ -101,6 +126,12 @@ try {
       assert.equal(observed.records.length, 1);
       assert.equal(observed.launches.length, 1);
       assert.equal(observed.launches[0], observed.records[0]);
+      const observedBracket = globalThis[symbol].bracketSnapshot();
+      assert.equal(observedBracket.brackets.length, 1);
+      assert.equal(observedBracket.brackets[0].digest, observed.records[0]);
+      assert(observedBracket.brackets[0].pid > 0);
+      assert(observedBracket.brackets[0].begin < observedBracket.brackets[0].end);
+      assert.equal(observedBracket.pending, 0);
       assert(!JSON.stringify(observed).includes('private-call-id'));
       const command = 'sleep 0.02; printf concurrent';
       const concurrent = await Promise.all(['one', 'two', 'three'].map(id =>
@@ -108,6 +139,7 @@ try {
       assert.deepEqual(concurrent.map(result => result.content[0].text), ['concurrent', 'concurrent', 'concurrent']);
       const concurrentSnapshot = globalThis[symbol].snapshot();
       assert.deepEqual(concurrentSnapshot.launches.slice(1).sort(), concurrentSnapshot.records.slice(1).sort());
+      assert.equal(globalThis[symbol].bracketSnapshot().brackets.length, 4);
       const fast = await instrumented.createBashToolDefinition(root, {}).execute('short', {command:'true'}, undefined, undefined, undefined);
       assert.equal(fast.content[0].text, '(no output)');
       assert.equal(globalThis[symbol].snapshot().launches.length, 5);
@@ -121,6 +153,18 @@ try {
       }
       assert.equal(globalThis[symbol].snapshot().launches.length, 6);
       assert.equal(globalThis[symbol].snapshot().launchUnknown, 1);
+      assert.equal(globalThis[symbol].bracketSnapshot().unknown, 1);
+      assert.equal(globalThis[symbol].bracketSnapshot().pending, 0);
+      const spawnError = await Promise.all([baseline, instrumented].map(async module => {
+        try {
+          await module.createBashToolDefinition(root, {})
+            .execute('sync-spawn-failure', {command:'bad\0command'}, undefined, undefined, undefined);
+          assert.fail('spawn accepted a NUL in argv');
+        } catch (error) { return {name:error.name, code:error.code, message:error.message}; }
+      }));
+      assert.deepEqual(spawnError[1], spawnError[0]);
+      assert.equal(globalThis[symbol].bracketSnapshot().pending, 0);
+      assert.equal(globalThis[symbol].bracketSnapshot().unknown, 2);
       for (const module of [baseline, instrumented]) {
         const abort = new AbortController();
         abort.abort();

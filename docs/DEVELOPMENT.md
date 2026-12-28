@@ -430,6 +430,18 @@ crates/asb-cli/tests/pi_executor_entry_diagnostic.mjs`; set `ASB_TEST_PI_ROOT`
 to the installed `@mariozechner` package directory to also exercise the pinned
 Pi source and concurrent actual subprocess launches.
 
+The opt-in observer also keeps at most 2,048 private in-memory monotonic
+brackets around the unchanged built-in `spawn` call. They contain a keyed call
+identity, returned PID, and before/after timestamps; they are neither persisted
+nor connected to the collector join. Incomplete brackets, invalid identities,
+observer errors, and overflow make the corresponding evidence unavailable.
+The generic launch-generation join is an unwired foundation: a future producer
+must independently qualify attempt, clock, namespace, parent generation,
+operation binding, capture completeness, and losses for each collector. It
+never infers successful exec or asynchronous causal ownership from a fork.
+The current opt-in is native recording only, not ordinary live runs or native
+tool replay, and does not increase report attribution.
+
 For OpenCode, `ASB_OPENCODE_TOOL_HOOK_DIAGNOSTIC=1` enables bounded,
 best-effort observations of the plugin's tool-before and tool-after callbacks
 in the existing private `opencode-turns.json` summary. After validation, ASB

@@ -261,6 +261,8 @@ pub(crate) use producer::{
 pub(crate) mod callback_windows;
 #[allow(dead_code)] // Unwired prototype; qualified evidence producers do not yet exist.
 pub(crate) mod causal_task_attribution;
+#[allow(dead_code)] // No production source qualifies the private launch bracket yet.
+pub(crate) mod launch_generation_join;
 #[allow(dead_code)] // Experimental join; controller-owned provenance is not yet available.
 pub(crate) mod replay_identity_join;
 mod snapshot;
