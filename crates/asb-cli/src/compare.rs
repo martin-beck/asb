@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -341,36 +341,48 @@ fn generate_owned_with_links(
     parquet: bool,
 ) -> Result<(PathBuf, Vec<(String, String)>), Error> {
     let loaded = source::load_at(path, output_parent, invocation)?;
-    let validated = ValidatedReport::validate(loaded)?;
-    let prepared = PreparedReport::prepare(validated)?;
-    let mut files = prepared.graph_names();
-    files.extend(rendering::agent_report_files(&prepared));
-    files.extend(rendering::apparmor_detail_page_files(&prepared));
-    files.extend(concurrency::report_files(&prepared));
-    files.extend([
+    let mut validated = ValidatedReport::validate(loaded)?;
+    #[cfg(test)]
+    pipeline_tests::after_sources_loaded();
+    let mut files = vec![
         "comparison.json".into(),
         "cohort-analysis.json".into(),
         "report.html".into(),
-    ]);
+    ];
     if parquet {
         files.push("observations.parquet".into());
     }
-    let publisher = publication::Publisher::begin(&prepared.data.request.comparison_dir, files)?;
+    let mut publisher = publication::Publisher::begin(&validated.request.comparison_dir, files)?;
+    snapshot_report_artifacts(&mut validated, &mut publisher)?;
+    let mut prepared = PreparedReport::prepare(validated)?;
+    publisher.add_files(prepared.graph_names())?;
+    publisher.add_files(rendering::agent_report_files(&prepared))?;
+    publisher.add_files(rendering::apparmor_detail_page_files(&prepared))?;
+    publisher.add_files(concurrency::report_files(&prepared))?;
+    let staging = publisher.stage().to_owned();
     rendering::render(publisher.stage(), &prepared)?;
     if parquet {
         columnar::publish(publisher.stage(), &prepared)?;
     }
     let published = publisher.commit()?;
+    for row in &mut prepared.data.rows {
+        for source in row.artifact_sources.values_mut() {
+            if let Ok(relative) = source.strip_prefix(&staging) {
+                *source = relative.to_owned();
+            }
+        }
+    }
     let traces = prepared
         .data
         .rows
         .iter()
         .flat_map(|benchmark| benchmark.artifact_sources.iter())
         .filter_map(|(name, source)| {
-            crate::collectors::report_artifact_links(name, source)
+            let source = published_artifact_source(&published.report, source);
+            crate::collectors::report_artifact_links(name, &source)
                 .iter()
                 .any(|link| link.primary.is_some())
-                .then_some(source.clone())
+                .then_some(source)
         })
         .collect();
     let server = http_server::start_for_report(&published.report, traces, output)?;
@@ -393,7 +405,7 @@ fn generate_owned_with_links(
         "Result report".to_owned(),
         server.report_url(&published.report),
     )];
-    links.extend(collector_report_links(&prepared));
+    links.extend(collector_report_links(&prepared, &published.report));
     let mut viewers = BTreeSet::new();
     for trace in server.traces() {
         let Some(name) = trace.file_name().and_then(|value| value.to_str()) else {
@@ -433,13 +445,29 @@ fn append_primary_links(
     }
 }
 
-fn collector_report_links(prepared: &PreparedReport) -> BTreeSet<(String, String)> {
+fn published_artifact_source(report: &Path, source: &Path) -> PathBuf {
+    if source.is_absolute() {
+        source.to_owned()
+    } else {
+        report
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(source)
+    }
+}
+
+fn collector_report_links(prepared: &PreparedReport, report: &Path) -> BTreeSet<(String, String)> {
     prepared
         .data
         .rows
         .iter()
         .flat_map(|benchmark| benchmark.artifact_sources.iter())
-        .flat_map(|(name, source)| crate::collectors::report_artifact_links(name, source))
+        .flat_map(|(name, source)| {
+            crate::collectors::report_artifact_links(
+                name,
+                &published_artifact_source(report, source),
+            )
+        })
         .filter(|link| link.primary.is_none())
         .map(|link| (link.label.to_owned(), link.href))
         .collect()
@@ -639,6 +667,7 @@ struct PrivateDirectorySnapshot {
 struct PrivateArtifactIdentities {
     paths: BTreeSet<PathBuf>,
     _pinned: Vec<fs::File>,
+    has_diagnostic: bool,
     directories: Vec<PrivateDirectorySnapshot>,
     #[cfg(unix)]
     inodes: BTreeSet<(u64, u64)>,
@@ -717,6 +746,7 @@ fn private_artifact_identities(
     let mut remaining = 4096;
     let mut pinned = Vec::new();
     let mut directories = Vec::new();
+    let mut has_diagnostic = false;
     let root = fs::File::open(measurement_dir)?;
     let before = root.metadata()?;
     {
@@ -741,6 +771,8 @@ fn private_artifact_identities(
             {
                 continue;
             }
+            has_diagnostic |= private_directory.starts_with("opencode-tool-hook-diagnostic-")
+                || name == "opencode-tool-hook-diagnostic.json";
             collect_private_artifacts(
                 &entry.path(),
                 0,
@@ -809,6 +841,7 @@ fn private_artifact_identities(
     Ok(PrivateArtifactIdentities {
         paths: private_identity_paths,
         _pinned: pinned,
+        has_diagnostic,
         directories,
         #[cfg(unix)]
         inodes: private_identity_inodes,
@@ -816,6 +849,14 @@ fn private_artifact_identities(
 }
 
 fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(String, PathBuf)> {
+    artifact_inventory_impl(sweep_parent, measurement_dir, true)
+}
+
+fn artifact_inventory_impl(
+    sweep_parent: &Path,
+    measurement_dir: &Path,
+    inject_hook: bool,
+) -> Vec<(String, PathBuf)> {
     let mut files = Vec::new();
     let Ok(private_identities) = private_artifact_identities(measurement_dir) else {
         return Vec::new();
@@ -906,7 +947,11 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
                 }
             }
             #[cfg(test)]
-            pipeline_tests::after_artifact_identity_check(&physical);
+            if inject_hook {
+                pipeline_tests::after_artifact_identity_check(&physical);
+            }
+            #[cfg(not(test))]
+            let _ = inject_hook;
             let relative = relative_artifact(sweep_parent, &physical)?;
             Some((
                 format!("../../{}", relative.to_string_lossy().replace('\\', "/")),
@@ -914,6 +959,208 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
             ))
         })
         .collect()
+}
+
+// Copy from the checked descriptor, never from a path reopened after checking.
+// Publication owns the copies; mutations of source paths cannot redirect links
+// or derived flamegraph readers after this point.
+fn snapshot_report_artifacts(
+    data: &mut ValidatedReport,
+    publisher: &mut publication::Publisher,
+) -> Result<(), Error> {
+    use sha2::{Digest, Sha256};
+    const FILE_LIMIT: u64 = 64 * 1024 * 1024;
+    const TOTAL_LIMIT: u64 = 512 * 1024 * 1024;
+    let mut total = 0u64;
+    let mut index = 0usize;
+    let mut omitted = 0usize;
+    let mut rewrites = BTreeMap::new();
+    let mut snapshot_paths = BTreeMap::new();
+    let mut omitted_keys = BTreeSet::new();
+    let mut omitted_rows = BTreeSet::new();
+    let mut have_diagnostic = false;
+    for row in &mut data.rows {
+        if row.artifact_sources.is_empty() {
+            continue;
+        }
+        let directory = row
+            .preview_measurement_dir
+            .as_deref()
+            .ok_or_else(|| Error::Input("artifact measurement directory is unavailable".into()))?;
+        let private = private_artifact_identities(directory).map_err(|error| {
+            Error::Input(format!(
+                "cannot inspect private measurement artifacts: {error}"
+            ))
+        })?;
+        if !private.has_diagnostic {
+            continue;
+        }
+        have_diagnostic = true;
+        // A same-path row without this diagnostic cannot keep a live link to
+        // the same mutable file. Hide shared aliases unless a later checked
+        // snapshot replaces them.
+        omitted_keys.extend(row.artifact_sources.keys().cloned());
+        for old in row.artifact_sources.keys() {
+            data.previews.remove(old);
+        }
+        let current: BTreeMap<_, _> =
+            artifact_inventory_impl(&data.request.parent, directory, false)
+                .into_iter()
+                .collect();
+        if current != row.artifact_sources {
+            return Err(Error::Input(
+                "report artifact inventory changed before private snapshot".into(),
+            ));
+        }
+        let mut sources = BTreeMap::new();
+        let mut artifacts = Vec::new();
+        for (old_href, path) in &row.artifact_sources {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            {
+                omitted += 1;
+                omitted_rows.insert(row.label.clone());
+                continue;
+            }
+            let mut options = fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+            }
+            let mut input = options.open(path).map_err(|error| {
+                Error::Input(format!(
+                    "cannot open report artifact {}: {error}",
+                    path.display()
+                ))
+            })?;
+            if private.contains_opened(&input).map_err(|error| {
+                Error::Input(format!("cannot inspect measurement identity: {error}"))
+            })? {
+                return Err(Error::Input(
+                    "private measurement artifact cannot be published".into(),
+                ));
+            }
+            let metadata = input.metadata().map_err(crate::io_error)?;
+            if !metadata.is_file() {
+                return Err(Error::Input(format!(
+                    "report artifact {} is not a regular file",
+                    path.display()
+                )));
+            }
+            let remaining = TOTAL_LIMIT
+                .checked_sub(total)
+                .ok_or_else(|| Error::Input("report artifact aggregate limit exceeded".into()))?;
+            if metadata.len() > FILE_LIMIT.min(remaining) {
+                omitted += 1;
+                omitted_rows.insert(row.label.clone());
+                continue;
+            }
+            let mut identity = Sha256::new();
+            identity.update(old_href.as_bytes());
+            identity.update(path.to_string_lossy().as_bytes());
+            let digest = format!("{:x}", identity.finalize());
+            index += 1;
+            let relative = format!("artifact-{digest}-{index:08}/{name}");
+            let target = publisher.create_artifact(&relative)?;
+            let mut output = target;
+            let copied = std::io::copy(
+                &mut (&mut input).take(FILE_LIMIT.min(remaining) + 1),
+                &mut output,
+            )
+            .map_err(crate::io_error)?;
+            if copied > FILE_LIMIT.min(remaining) {
+                return Err(Error::Input("report artifact grew beyond its limit".into()));
+            }
+            output.sync_all().map_err(crate::io_error)?;
+            private.validate_directories().map_err(|error| {
+                Error::Input(format!("cannot inspect measurement identity: {error}"))
+            })?;
+            total += copied;
+            let href = relative.clone();
+            rewrites.insert(old_href.clone(), href.clone());
+            snapshot_paths.insert(old_href.clone(), publisher.stage().join(&relative));
+            artifacts.push(href.clone());
+            sources.insert(href, publisher.stage().join(&relative));
+        }
+        row.artifacts = artifacts;
+        row.artifact_sources = sources;
+    }
+    if !have_diagnostic {
+        return Ok(());
+    }
+    for row in &mut data.rows {
+        let mut sources = BTreeMap::new();
+        for (old, source) in std::mem::take(&mut row.artifact_sources) {
+            if omitted_keys.contains(&old) && !snapshot_paths.contains_key(&old) {
+                continue;
+            }
+            let source = snapshot_paths.get(&old).cloned().unwrap_or(source);
+            let href = rewrites.get(&old).cloned().unwrap_or(old);
+            sources.insert(href, source);
+        }
+        row.artifacts = sources.keys().cloned().collect();
+        row.artifact_sources = sources;
+    }
+    for row in &data.rows {
+        for href in row.artifact_sources.keys() {
+            rewrites.entry(href.clone()).or_insert_with(|| href.clone());
+        }
+    }
+    data.previews = std::mem::take(&mut data.previews)
+        .into_iter()
+        .filter_map(|(old, preview)| rewrites.get(&old).cloned().map(|new| (new, preview)))
+        .collect();
+    for row in &data.rows {
+        if row.result_source == ResultSource::RecoveredOfficialGrade {
+            continue;
+        }
+        for (href, snapshot) in &row.artifact_sources {
+            if !snapshot.starts_with(publisher.stage()) {
+                continue;
+            }
+            let name = href.rsplit('/').next().unwrap_or(href);
+            if !matches!(
+                crate::collectors::display_artifact(name),
+                Some(crate::collectors::ArtifactDisplay::Svg { .. })
+            ) {
+                continue;
+            }
+            if name == "flamegraph.svg" {
+                if row.id.replica == 1
+                    && row.replica_index.is_none_or(|replica| replica == 1)
+                    && let Some(svg) = source::read_flamegraph_preview(snapshot, href)?
+                {
+                    data.previews.insert(href.clone(), svg);
+                }
+            } else {
+                data.previews
+                    .insert(href.clone(), source::read_svg(snapshot, href)?);
+            }
+        }
+    }
+    if omitted != 0 {
+        eprintln!(
+            "ASB: {omitted} report artifact(s) omitted because the private-evidence snapshot limit was reached; original measurements remain available in the project"
+        );
+        for row in &mut data.rows {
+            if omitted_rows.contains(&row.label) {
+                let notice = "Some report downloads were omitted because the private-evidence snapshot limit was reached; original measurements remain in the project.";
+                row.status = Some(
+                    row.status
+                        .as_ref()
+                        .map_or_else(|| notice.to_owned(), |status| format!("{status}; {notice}")),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn relative_artifact(base: &Path, path: &Path) -> Option<PathBuf> {
@@ -927,7 +1174,7 @@ fn relative_artifact(base: &Path, path: &Path) -> Option<PathBuf> {
     let base = base.canonicalize().ok()?;
     // Do not resolve a checked artifact a second time while constructing the
     // link. Published paths remain mutable; this is not a custody guarantee.
-    if !path.is_absolute() {
+    if !path.is_absolute() || fs::symlink_metadata(path).is_err() {
         return None;
     }
     let base: Vec<_> = base.components().collect();

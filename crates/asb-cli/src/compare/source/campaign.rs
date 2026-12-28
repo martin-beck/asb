@@ -186,16 +186,19 @@ pub(super) fn rows(
             row.normalization_observation =
                 normalization_observation(layout, &outcome.value, policy)?;
         }
-        let private = row
-            .preview_measurement_dir
-            .as_deref()
-            .map(super::super::private_artifact_identities)
-            .transpose()
-            .map_err(|error| {
-                Error::Input(format!(
-                    "cannot inspect private measurement artifacts: {error}"
-                ))
-            })?;
+        let private = if row.artifact_sources.is_empty() {
+            None
+        } else {
+            row.preview_measurement_dir
+                .as_deref()
+                .map(super::super::private_artifact_identities)
+                .transpose()
+                .map_err(|error| {
+                    Error::Input(format!(
+                        "cannot inspect private measurement artifacts: {error}"
+                    ))
+                })?
+        };
         for (href, physical) in &row.artifact_sources {
             let name = href.rsplit('/').next().unwrap_or(href);
             if matches!(

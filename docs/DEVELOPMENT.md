@@ -1,5 +1,15 @@
 # Development
 
+When an OpenCode tool-hook diagnostic is retained, report downloads are copied
+from checked open descriptors into the report generation before rendering.
+Each copy is limited to 64 MiB and the report to 512 MiB; larger downloads are
+omitted with a report notice while original measurements remain in place. This
+bounded snapshot prevents source-path replacement from redirecting the report;
+it does not protect a published report directory from later modification by its
+owner. Reports without that diagnostic retain their existing download behavior.
+Run the focused `private_report_` and
+`mixed_private_and_ordinary_rows_keep_their_own_flamegraph_previews` tests.
+
 `cargo test --locked --offline -p asb-cli --lib
 causal_task_attribution::tests` exercises the unwired, agent-independent
 operation/task streaming prototype using synthetic records. Exclusive context,
