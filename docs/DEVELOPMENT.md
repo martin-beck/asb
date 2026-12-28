@@ -379,6 +379,17 @@ the available inputs, not causation or delivery during replay. Exercise the
 privacy and duplicate cases with `cargo test -p asb-cli --lib publisher_links_unique_proxy_ids` and
 `cargo test -p asb-cli --lib pi_join_diagnostics`.
 
+For native snapshot recording only, `ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC=1`
+enables an experimental Pi bash executor-entry observation. It is disabled for
+replay and leaves unsupported Pi versions or source bytes unchanged. The owned
+Pi summary includes bounded marker matches and loss counters, never call IDs,
+join digests, keys or arguments. This is unverified diagnostic data: it does
+not establish task identity, async ownership, collector attribution or replay
+coverage. It currently recognizes only the exact reviewed Pi 0.73.1 source;
+unsupported versions, a missing observation key or an unavailable summary may
+produce no diagnostic. The sorted marker matches do not establish execution
+order. Retained summaries are attempt-owned evidence, not report attribution.
+
 For snapshot native replay with Pi or OpenCode, an optional bounded private
 broker receipt can match a replay dispatch ordinal to one completed semantic
 tool operation by an attempt-local keyed call-ID digest. Only one-to-one

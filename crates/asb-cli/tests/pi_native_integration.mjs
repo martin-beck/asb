@@ -91,6 +91,14 @@ if(!provider.ok)throw new Error('fixture provider rejected the native result');
   assert.equal(httpRequests,1,'replay must not contact the fixture service');
   assert.deepEqual(controls,[0,0,0,0,0].map(ordinal=>({agent:'pi',ordinal})));
   assert.equal(replayRequests,5);
+  // The opt-in must be a no-op on unsupported source in recording and all replay.
+  for (const mode of ['record','replay']) {
+    const probe=join(root, `diagnostic-probe-${mode}.mjs`);
+    writeFileSync(probe, `if (globalThis[Symbol.for('asb.pi.executor-entry-diagnostic.v1')] !== undefined) process.exit(4);`);
+    const child=spawn(process.execPath,[probe],{cwd:root,env:{PATH:process.env.PATH||'',NODE_OPTIONS:`--import=${JSON.stringify(bootstrap)}`,ASB_NATIVE_BUNDLE:bundle,ASB_NATIVE_MODE:mode,ASB_NATIVE_SOCKET:socket,ASB_NATIVE_MARKER:markerPath,ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC:'1',ASB_PI_CALL_JOIN_KEY:'2a'.repeat(32)},stdio:['ignore','ignore','pipe']});
+    let stderr=''; child.stderr.on('data',chunk=>stderr+=chunk);
+    const [code]=await once(child,'exit'); assert.equal(code,0,stderr);
+  }
   assert.match(markers[0],/^tool-begin:pi-0:\d+:\d+$/);
   assert.match(markers[1],/^tool-end:pi-0:\d+:\d+$/);
   assert.equal(markers[2],'tool-end:pi-0');
