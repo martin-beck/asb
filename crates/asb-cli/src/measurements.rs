@@ -11,6 +11,7 @@ mod arm_clock;
 #[cfg(any(test, target_os = "linux"))]
 #[allow(dead_code)] // Infrastructure only; no production caller has been qualified.
 mod boundary_coordinator;
+pub(crate) mod capture_consistency;
 mod cohort;
 #[cfg(target_os = "linux")]
 mod collector_channel_launcher;
@@ -297,7 +298,8 @@ pub struct ComponentTiming {
 }
 
 /// A PID is reusable; samplers bind it to one kernel process generation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ProcessIdentity {
     pub pid: u32,
     pub start_time_ticks: u64,
@@ -1547,6 +1549,7 @@ pub struct Session {
     adapters: Vec<&'static dyn collectors::CollectorAdapter>,
     pub(crate) dir: PathBuf,
     pub(crate) session_temporal_publication: String,
+    pub(crate) capture_attempt: Option<String>,
     pub(crate) agent_temporal_observations: BTreeMap<String, serde_json::Value>,
     pub(crate) agent_temporal_timeline: Option<turns::SessionTimeline>,
     pub(crate) _directory_owner: std::sync::Arc<crate::output_lock::OutputLock>,
@@ -2413,6 +2416,7 @@ impl Session {
             adapters,
             dir: dir.to_path_buf(),
             session_temporal_publication: publication,
+            capture_attempt: None,
             agent_temporal_observations: BTreeMap::new(),
             agent_temporal_timeline: None,
             _directory_owner: std::sync::Arc::new(directory_owner),

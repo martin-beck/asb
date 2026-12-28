@@ -714,6 +714,10 @@ impl<'a> ReadyAttempt<'a> {
         }
         let mut workload_session = workload_session
             .ok_or_else(|| Error::Run("workload preparation returned no owned session".into()))?;
+        if let Some(session) = measurement_session.as_mut() {
+            session.capture_attempt =
+                Some(workload_session.invocation().identity.attempt_id.clone());
+        }
         let prepared = (|| {
             // Capture provenance at execution time; report rendering never consults
             // today's adapter registry to label a historical record.

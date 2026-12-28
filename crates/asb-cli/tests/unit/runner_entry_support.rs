@@ -270,6 +270,11 @@ pub(crate) fn configure_measurements(root: &Path, session: Option<&mut measureme
         if let Some(hook) = slot.borrow().as_ref().filter(|hook| hook.root == root)
             && let Some(session) = session
         {
+            if std::env::var_os("ASB_TEST_CAPTURE_ADMISSION").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                session.set_test_adapters(vec![&CAPTURE_ADMISSION_FIXTURE]);
+            }
             session.test_event_failure = hook.event;
             if hook.capture_publication {
                 crate::measurements::publication_tests::stopped_fixture(
@@ -292,6 +297,37 @@ pub(crate) fn configure_measurements(root: &Path, session: Option<&mut measureme
             }
         }
     });
+}
+
+struct CaptureAdmissionFixture;
+static CAPTURE_ADMISSION_FIXTURE: CaptureAdmissionFixture = CaptureAdmissionFixture;
+
+impl crate::collectors::CollectorAdapter for CaptureAdmissionFixture {
+    fn id(&self) -> &'static str {
+        "capture-admission-fixture"
+    }
+
+    fn requires_pid(&self) -> bool {
+        true
+    }
+
+    fn attach_pid(&self, session: &mut measurements::Session, pid: u32) -> Result<(), String> {
+        let target = session
+            .measurement_target()
+            .ok_or("fixture target unavailable")?;
+        if target.pid != pid {
+            return Err("fixture target mismatch".into());
+        }
+        measurements::capture_consistency::Admission::observe_and_publish(
+            session.capture_attempt.as_deref(),
+            &session.session_temporal_publication,
+            target,
+            &session.dir,
+            "apparmor",
+        )
+        .ok_or("fixture admission unavailable")?;
+        Ok(())
+    }
 }
 
 /// A private replay-only session double exercises generic finish obligations.

@@ -29,6 +29,25 @@ use model::{ResultSource, RowId, ValidatedReport};
 use planning::PreparedReport;
 use series::TimeSeries;
 #[cfg(test)]
+pub(crate) fn test_capture_consistency_report(
+    path: &Path,
+    run: &Value,
+) -> Result<(BTreeMap<String, Value>, String), Error> {
+    let (_, _, _, documents) =
+        source::load_collectors_for_run(path, true, &mut BTreeMap::new(), run)?;
+    let html = rendering::render_session_temporal_summaries(&documents);
+    Ok((documents, html))
+}
+#[cfg(test)]
+pub(crate) fn test_capture_consistency_report_with_hook(
+    path: &Path,
+    run: &Value,
+    hook: impl FnOnce(),
+) -> Result<BTreeMap<String, Value>, Error> {
+    source::load_collectors_for_run_with_admission_hook(path, run, hook)
+        .map(|(_, _, _, documents)| documents)
+}
+#[cfg(test)]
 pub(crate) fn test_render_apparmor_details(
     path: &std::path::Path,
     output: &std::path::Path,
@@ -807,6 +826,8 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
         "agent-sessions.json",
         "callback-window-evidence.json",
         "opencode-tool-hook-diagnostic.json",
+        "apparmor-capture-admission.json",
+        "landlock-capture-admission.json",
     ]
     .map(|name| measurement_dir.join(name));
     let private_document_identities: BTreeSet<_> = private_documents
