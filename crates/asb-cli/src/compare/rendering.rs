@@ -2904,8 +2904,31 @@ fn render_streamed_apply_observation(value: &Value) -> String {
             }
             Some(_) => return None,
         };
+        let descendants = match value.get("replay_descendants") {
+            None => String::new(),
+            Some(child) if child["status"] == "unavailable" => {
+                "<p>Replay descendant observations are unavailable.</p>".into()
+            }
+            Some(child) if child["status"] == "partial" => {
+                let mut rows = String::new();
+                for item in child["assigned"].as_array()? {
+                    let (turn, hook, count) = (
+                        item["turn"].as_u64()?,
+                        item["hook"].as_u64()?,
+                        item["count"].as_u64()?,
+                    );
+                    rows.push_str(&format!(
+                        "<tr><td>{turn}</td><td>{hook}</td><td>{count}</td></tr>"
+                    ));
+                }
+                format!(
+                    "<h5>Observed replay descendants</h5><p>Hooks in observed descendants of a staged replay child during its apply window. Process ancestry does not prove original agent-tool execution or causal ownership; coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+                )
+            }
+            Some(_) => return None,
+        };
         Some(format!(
-            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}; recorded hook loss: {hook_loss}. Matches are temporal observations, not causal ownership; coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>{child}{replay_child}"
+            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}; recorded hook loss: {hook_loss}. Matches are temporal observations, not causal ownership; coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>{child}{replay_child}{descendants}"
         ))
     }
     checked(value).unwrap_or_else(|| {

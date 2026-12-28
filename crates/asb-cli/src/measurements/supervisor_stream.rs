@@ -1641,6 +1641,95 @@ fn summarize_marker_join(
             }
             children
         });
+    // Descendant relationships are collector-local observed process ancestry,
+    // not evidence that an agent tool caused work in those processes.
+    let witnessed_descendants: [BTreeMap<Task, (Interval, u64, u64, u64)>; 2] =
+        std::array::from_fn(|i| {
+            let join = &joins[i];
+            let mut active = witnessed_children[i].clone();
+            let mut descendants = BTreeMap::new();
+            let mut exits =
+                BTreeMap::<(u32, u64), Vec<&super::SupervisorLifecycleObservation>>::new();
+            for record in &join.lifecycle {
+                if !record.fork {
+                    exits
+                        .entry((record.child_tid, record.child_generation))
+                        .or_default()
+                        .push(record);
+                }
+            }
+            for fork in join.lifecycle.iter().filter(|record| record.fork) {
+                if fork.parent_leader_generation == 0 || fork.child_leader_generation == 0 {
+                    continue;
+                }
+                let parent = Task {
+                    tgid: fork.parent_pid,
+                    tid: fork.parent_tid,
+                    task_start_boottime_ns: fork.parent_generation,
+                    leader_start_boottime_ns: fork.parent_leader_generation,
+                };
+                let Some(&(parent_window, turn, parent_begin, parent_end)) = active.get(&parent)
+                else {
+                    continue;
+                };
+                if !(parent_begin < fork.sequence
+                    && fork.sequence < parent_end
+                    && parent_window.start < fork.timestamp_ns
+                    && fork.timestamp_ns < parent_window.end)
+                {
+                    continue;
+                }
+                let child = Task {
+                    tgid: fork.child_pid,
+                    tid: fork.child_tid,
+                    task_start_boottime_ns: fork.child_generation,
+                    leader_start_boottime_ns: fork.child_leader_generation,
+                };
+                if active.contains_key(&child)
+                    || join
+                        .fork_index
+                        .get(&(
+                            child.tgid,
+                            child.tid,
+                            child.task_start_boottime_ns,
+                            child.leader_start_boottime_ns,
+                        ))
+                        .and_then(Option::as_ref)
+                        .is_none()
+                {
+                    continue;
+                }
+                let Some(&[exit]) = exits
+                    .get(&(child.tid, child.task_start_boottime_ns))
+                    .map(Vec::as_slice)
+                else {
+                    continue;
+                };
+                if exit.child_pid != child.tgid
+                    || exit.child_leader_generation != child.leader_start_boottime_ns
+                    || exit.sequence <= fork.sequence
+                    || exit.timestamp_ns <= fork.timestamp_ns
+                {
+                    continue;
+                }
+                let end = parent_window.end.min(exit.timestamp_ns);
+                if end <= fork.timestamp_ns {
+                    continue;
+                }
+                let window = (
+                    Interval {
+                        start: fork.timestamp_ns,
+                        end,
+                    },
+                    turn,
+                    fork.sequence,
+                    exit.sequence.min(parent_end),
+                );
+                active.insert(child, window);
+                descendants.insert(child, window);
+            }
+            descendants
+        });
     let lifecycle_ranges: [BTreeMap<(u32, u64), (u64, u64)>; 2] = std::array::from_fn(|i| {
         let mut ranges = BTreeMap::<(u32, u64), (u64, u64)>::new();
         for item in &joins[i].lifecycle {
@@ -1657,6 +1746,8 @@ fn summarize_marker_join(
     });
     let mut child_counts: [BTreeMap<(u64, u16), u64>; 2] = std::array::from_fn(|_| BTreeMap::new());
     let mut witnessed_counts: [BTreeMap<(u64, u16), u64>; 2] =
+        std::array::from_fn(|_| BTreeMap::new());
+    let mut descendant_counts: [BTreeMap<(u64, u16), u64>; 2] =
         std::array::from_fn(|_| BTreeMap::new());
     let mut counts = [JoinCounts::default(), JoinCounts::default()];
     let mut reader = checked_reader(file, limit)?;
@@ -1699,6 +1790,21 @@ fn summarize_marker_join(
                 };
                 let hook = u16::from_le_bytes(body[33..35].try_into().unwrap());
                 let event_sequence = read_u64(&body[1..9]);
+                if let Some((window, turn, begin, end)) = witnessed_descendants[current].get(&task)
+                    && *begin < event_sequence
+                    && event_sequence < *end
+                    && window.start < interval.start
+                    && interval.end < window.end
+                {
+                    let counts = &mut descendant_counts[current];
+                    if !counts.contains_key(&(*turn, hook)) && counts.len() == MAX_JOIN_GROUPS {
+                        return Err("supervisor descendant group limit exceeded".into());
+                    }
+                    let count = counts.entry((*turn, hook)).or_insert(0);
+                    *count = count
+                        .checked_add(1)
+                        .ok_or("supervisor descendant count overflow")?;
+                }
                 if let Some((window, turn, begin, end)) = witnessed_children[current].get(&task)
                     && *begin < event_sequence
                     && event_sequence < *end
@@ -1850,6 +1956,11 @@ fn summarize_marker_join(
                     "status": if witnessed_children[i].is_empty() { "unavailable" } else { "partial" },
                     "scope":"observed staged replay child after its child-origin marker; not the original agent tool, successful exec, causality or complete coverage",
                     "assigned":witnessed_counts[i].iter().map(|((turn, hook), count)| serde_json::json!({"turn":turn,"hook":hook,"count":count})).collect::<Vec<_>>(),
+                },
+                "replay_descendants": {
+                    "status": if witnessed_descendants[i].is_empty() { "unavailable" } else { "partial" },
+                    "scope":"observed ordered descendants of a staged replay child during its apply window; ancestry is not original tool execution or causal ownership",
+                    "assigned":descendant_counts[i].iter().map(|((turn, hook), count)| serde_json::json!({"turn":turn,"hook":hook,"count":count})).collect::<Vec<_>>(),
                 },
                 "direct_child_temporal": {
                     "status": if !joins[i].has_lifecycle_format || joins[i].lifecycle_invalid || quality[i] != 0 || hook_loss[i] || joins[i].invalid || !joins[i].active.is_empty() { "unavailable" } else { "partial" },
@@ -3151,6 +3262,86 @@ mod tests {
                         .as_str()
                         .unwrap()
                         .contains("not the original agent tool")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn replay_descendants_require_complete_ordered_generation_chain() {
+        use super::super::{
+            SupervisorLifecycleObservation as Life,
+            replay_marker::{ChildLaunch, Launch, Marker},
+        };
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 100,
+        };
+        let (boundaries, _, execution) = fixture();
+        let sessions = SessionTimeline::pi_root(&boundaries);
+        for case in 0..8 {
+            let binding = JoinBinding {
+                attempt: (case != 7).then_some((1, 2)),
+                assignments: [(0, (1, 2))].into(),
+            };
+            let file = marker_descriptor::sealed_stream(MAX_BYTES, |output| {
+                header(output, target)?;
+                for collector in 0..2 {
+                    let begin = Marker { sequence: 1, attempt_hi: 1, attempt_lo: 2, ordinal: 0,
+                        operation: 2, phase: 1, generation: 1, leader_generation: 1,
+                        monotonic_ns: 10, pid: 42, tid: 42 };
+                    marker(output, collector, &begin)?;
+                    let fork = |sequence, parent, child, parent_generation, child_generation, timestamp_ns| Life {
+                        sequence, fork: true, parent_pid: parent, parent_tid: parent,
+                        parent_generation, parent_leader_generation: parent_generation,
+                        child_pid: child, child_tid: child, child_generation,
+                        child_leader_generation: child_generation, timestamp_ns };
+                    let exit = |sequence, child, generation, timestamp_ns| Life {
+                        sequence, fork: false, parent_pid: 0, parent_tid: 0, parent_generation: 0,
+                        parent_leader_generation: 0, child_pid: child, child_tid: child,
+                        child_generation: generation, child_leader_generation: generation, timestamp_ns };
+                    lifecycle(output, collector, &fork(2, 42, 43, 1, 2, 11))?;
+                    launch(output, collector, &Launch { sequence: 3, attempt_hi: 1, attempt_lo: 2,
+                        ordinal: 0, operation: 2, child_namespace_pid: 9, child_start_ticks: 50,
+                        parent_generation: 1, parent_leader_generation: 1, monotonic_ns: 12, pid: 42, tid: 42 })?;
+                    child_launch(output, collector, &ChildLaunch { sequence: 4, attempt_hi: 1, attempt_lo: 2,
+                        ordinal: 0, operation: 2, generation: 2, leader_generation: 2,
+                        monotonic_ns: 13, pid: 43, tid: 43 })?;
+                    lifecycle(output, collector, &fork(5, 43, 44, if case == 1 { 3 } else { 2 }, 3, 14))?;
+                    lifecycle(output, collector, &fork(6, 44, 45, 3, 4, 15))?;
+                    event(output, collector, &SupervisorHookObservation { sequence: 7, pid: 45, tid: 45,
+                        generation: if case == 2 { 5 } else { 4 }, leader_generation: if case == 2 { 5 } else { 4 },
+                        hook_id: 7, entry_ns: if case == 3 { 15 } else { 16 }, exit_ns: 17 })?;
+                    if case != 4 { lifecycle(output, collector, &exit(8, 45, 4, 18))?; }
+                    lifecycle(output, collector, &exit(9, 44, 3, 19))?;
+                    lifecycle(output, collector, &exit(10, 43, 2, 20))?;
+                    marker(output, collector, &Marker { sequence: 11, phase: 2, monotonic_ns: 21, ..begin })?;
+                    collector_end(output, collector, &serde_json::json!({"hook_totals":{"observed":1},
+                        "quality":if case == 5 {"unavailable-recorded-loss"} else {"unqualified-live-attach"},
+                        "hook_quality":if case == 6 {"unavailable-recorded-loss"} else {"unqualified-live-attach"}}))?;
+                }
+                end(output)
+            }).unwrap();
+            let result = summarize_with_binding(
+                &file,
+                target,
+                &boundaries,
+                &sessions,
+                &execution,
+                &binding,
+                StreamIntegrity::Sealed,
+            )
+            .unwrap();
+            for collector in result {
+                let observed = &collector["replay_apply_observation"]["replay_descendants"];
+                assert_eq!(
+                    observed["assigned"],
+                    if case == 0 {
+                        serde_json::json!([{"turn":1,"hook":7,"count":1}])
+                    } else {
+                        serde_json::json!([])
+                    },
+                    "case {case}"
                 );
             }
         }
