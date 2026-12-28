@@ -107,6 +107,16 @@ invalidate the underlying replay. Their latest status is kept only in the
 controller session; no settlement receipt is published, and an absent receipt
 does not establish that collection or cleanup succeeded.
 
+When that experimental marker handshake is enabled, snapshot replay can also
+send bounded apply observations on a separate nonblocking packet socket. The
+controller may retain them as `snapshot-controller-apply-receipt.json`; this
+is an unverified diagnostic, not a settlement receipt or evidence of controller
+custody, complete capture, operation identity, or turn attribution. Invalid,
+lost, truncated, unmatched, unclosed, or excessive observations make the
+diagnostic unavailable. The receiver currently drains only at settlement, so
+socket-buffer saturation can make even a shorter stream unavailable. Receipt
+failure does not invalidate or change the underlying replay.
+
 When a marker-enabled supervisor collector settles, ASB separately attempts
 to transfer bounded AppArmor and Landlock marker observations from the exact
 stopped capture handles. Each collector is independently unavailable if its

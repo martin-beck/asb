@@ -56,6 +56,132 @@ def peer_listener(directory):
 
 
 class SnapshotServiceTest(unittest.TestCase):
+    def test_apply_receipt_packet_transport_and_protocol_failures(self):
+        marker=asb_replay_kernel_marker
+        def result(frames):
+            receiver,sender=marker.optional_receipt_pair()
+            try:
+                for frame in frames:sender.send(frame)
+                sender.close()
+                return marker.receive_apply_receipt(receiver)
+            finally:sender.close();receiver.close()
+        receipt=result([b'E 1 begin 2 4 -\n',b'E 2 end 2 4 completed\n',b'END 2 0\n'])
+        self.assertEqual(receipt['status'],'observed-unverified')
+        self.assertFalse(receipt['causal_attribution'])
+        for frames in ([b'E 1 begin 2 4 -\n',b'END 1 0\n'],
+                       [b'E 1 end 2 4 failed\n',b'END 1 0\n'],
+                       [b'E 1 begin 2 4 -\n',b'E 1 begin 2 4 -\n',b'END 2 0\n'],
+                       [b'E 2 begin 2 4 -\n',b'END 2 0\n'],
+                       [b'E 1 begin 2 4 -\n',b'E 2 end 2 4 failed\n',b'END 2 1\n'],
+                       [b'E 1 begin 2 4 -\n',b'E 2 end 2 4 completed\n'],
+                       [b'END 0 0\n',b'END 0 0\n'],[b'private'*100]):
+            with self.subTest(frames=frames):self.assertEqual(result(frames)['status'],'unavailable')
+        failed=result([b'E 1 begin 2 4 -\n',b'E 2 end 2 4 failed\n',b'END 2 0\n'])
+        self.assertEqual(failed['events'][-1]['outcome'],'failed')
+
+    def test_apply_receipt_separate_descriptor_and_nonblocking_loss(self):
+        marker=asb_replay_kernel_marker
+        control,peer=socket.socketpair();receiver,sender=marker.optional_receipt_pair()
+        try:
+            marker.send_receipt_descriptor(control,sender,time.monotonic()+1)
+            transferred=marker.receive_receipt_descriptor(peer,time.monotonic()+1)
+            sender.close()
+            try:
+                witness=marker.ApplyReceiptSender(transferred,limit=1)
+                witness.observe('begin','pi-4',2)
+                witness.observe('end','pi-4',2,'completed')
+                witness.finish()
+                self.assertEqual(marker.receive_apply_receipt(receiver)['status'],'unavailable')
+                self.assertEqual(control.send(b'normal'),6)
+                self.assertEqual(peer.recv(6),b'normal')
+            finally:transferred.close()
+        finally:control.close();peer.close();receiver.close();sender.close()
+
+    def test_apply_receipt_does_not_change_success_or_failure(self):
+        marker=asb_replay_kernel_marker
+        for failing in (False,True):
+            receiver,sender=marker.optional_receipt_pair()
+            witness=marker.ApplyReceiptSender(sender)
+            def apply(_):
+                if failing:raise RuntimeError('original failure')
+            service=SnapshotReplay([('pi-4',2)],apply,apply_receipt=witness)
+            try:
+                if failing:
+                    with self.assertRaisesRegex(RuntimeError,'original failure'):service.marker('end','pi-4')
+                else:self.assertEqual(service.marker('end','pi-4'),2)
+                witness.finish();receipt=marker.receive_apply_receipt(receiver)
+                self.assertEqual(receipt['status'],'observed-unverified')
+                self.assertEqual(receipt['events'][-1]['outcome'],'failed' if failing else 'completed')
+            finally:receiver.close();sender.close()
+
+    def test_apply_receipt_handshake_transfers_separate_packet_channel(self):
+        marker=asb_replay_kernel_marker
+        controller,supervisor=socket.socketpair();receiver,sender=marker.optional_receipt_pair()
+        fd=marker.open_sealed_marker(b'fixture');sink=[];result=[]
+        class FakeMarker:
+            def __init__(self,*_):pass
+        def run():result.append(marker.supervisor_handshake(supervisor,time.monotonic()+2,sink))
+        with patch.object(marker,'ReplayKernelMarker',FakeMarker):
+            thread=threading.Thread(target=run);thread.start()
+            try:
+                deadline=time.monotonic()+2
+                marker.send_marker_descriptor(controller,fd,deadline)
+                returned=marker.receive_marker_descriptor(controller,deadline,expected_fd=fd);os.close(returned)
+                frame=marker.read_control_frame(controller,deadline)
+                status=marker.controller_handshake(frame,fd,controller,deadline,attempt=bytes([7])*16,
+                                                   observer_ready=True,receipt_descriptor=sender)
+                thread.join(timeout=2);self.assertFalse(thread.is_alive())
+                self.assertEqual(status['kernel_observer'],'attached-unqualified')
+                self.assertEqual(len(result),1);self.assertEqual(len(sink),1)
+                sender.close();sink[0].observe('begin','pi-4',2);sink[0].observe('end','pi-4',2,'completed');sink[0].finish()
+                self.assertEqual(marker.receive_apply_receipt(receiver)['status'],'observed-unverified')
+            finally:
+                controller.close();supervisor.close();receiver.close();sender.close();os.close(fd);thread.join(timeout=2)
+
+    def test_apply_receipt_abort_and_closed_peer_are_non_gating(self):
+        marker=asb_replay_kernel_marker
+        receiver,sender=marker.optional_receipt_pair();witness=marker.ApplyReceiptSender(sender)
+        witness.observe('begin','pi-1',2);witness.abort()
+        self.assertEqual(marker.receive_apply_receipt(receiver)['status'],'unavailable')
+        receiver.close()
+        receiver,sender=marker.optional_receipt_pair();receiver.close()
+        witness=marker.ApplyReceiptSender(sender)
+        service=SnapshotReplay([('pi-1',2)],lambda _:None,apply_receipt=witness)
+        self.assertEqual(service.marker('end','pi-1'),2)
+        witness.finish()
+
+    def test_apply_receipt_requires_eof_and_bounds_packet_reads(self):
+        marker=asb_replay_kernel_marker
+        receiver,sender=marker.optional_receipt_pair()
+        try:
+            sender.send(b'END 0 0\n')
+            self.assertEqual(marker.receive_apply_receipt(receiver)['status'],'unavailable')
+        finally:receiver.close();sender.close()
+
+    def test_apply_receipt_controller_retention_is_private_and_best_effort(self):
+        marker=asb_replay_kernel_marker
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);receiver,sender=marker.optional_receipt_pair()
+            isolated=object.__new__(asb_snapshot_control.IsolatedSnapshot)
+            isolated.task=SimpleNamespace(artifacts=root);isolated.apply_receipt_channel=receiver
+            witness=marker.ApplyReceiptSender(sender)
+            witness.observe('begin','pi-4',2);witness.observe('end','pi-4',2,'completed');witness.finish()
+            isolated._retain_apply_receipt()
+            path=root/'snapshot-controller-apply-receipt.json'
+            self.assertEqual(json.loads(path.read_text())['status'],'observed-unverified')
+            self.assertEqual(path.stat().st_mode & 0o777,0o600)
+            original=path.read_bytes()
+            receiver,sender=marker.optional_receipt_pair();sender.close();isolated.apply_receipt_channel=receiver
+            isolated._retain_apply_receipt()
+            self.assertEqual(path.read_bytes(),original)
+        receiver,sender=marker.optional_receipt_pair()
+        try:
+            for _ in range(5):sender.send(b'bad\n')
+            sender.close()
+            self.assertEqual(marker.receive_apply_receipt(receiver,limit=1)['status'],'unavailable')
+            with self.assertRaises(ValueError):marker.receive_apply_receipt(receiver,limit=8193)
+        finally:receiver.close();sender.close()
+
     def test_kernel_marker_encloses_apply_and_is_optional(self):
         calls=[]
         class Marker:
