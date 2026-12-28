@@ -1696,6 +1696,11 @@ fn full_runner_entry_keeps_grade_and_publication_errors_when_result_writer_also_
 }
 
 #[test]
+fn runner_real_attempt_reaches_process_capture_admission() {
+    isolated_full_entry_cases(&["capture-admission-process"]);
+}
+
+#[test]
 fn runner_phase_completion_red_stopped_warning_true_publishes_grade() {
     isolated_full_entry_cases(&["phase-warning-true"]);
     #[cfg(target_os = "linux")]
@@ -2064,6 +2069,7 @@ fn isolated_full_entry_cases(cases: &[&str]) {
             .args(["--exact", "runner::phases::tests::full_runner_entry_keeps_real_fixture_grade_and_primary_error_after_lifecycle_failure", "--nocapture"])
             .isolated_env()
             .env("ASB_RUNNER_ENTRY_TEST_CASE", case)
+            .env("ASB_TEST_CAPTURE_ADMISSION", if *case == "capture-admission-process" { "1" } else { "" })
             // The child is a separately executed test binary, so it cannot
             // inherit the parent test thread's capacity fixture. Keep this
             // premise explicit rather than letting host free space decide an
@@ -2761,6 +2767,31 @@ fn full_entry_child(case: &str) {
         &mut output,
         &Mutex::new(BTreeSet::new()),
     );
+    if case == "capture-admission-process" {
+        let run: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("measurements/run.json")).unwrap())
+                .unwrap();
+        let admission: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join("measurements/apparmor-capture-admission.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            admission["admission"]["attempt_id"],
+            run["task"]["attempt_id"]
+        );
+        assert_eq!(
+            admission["admission"]["publication"],
+            run["session_temporal_publication"]
+        );
+        assert!(admission["admission"]["target"]["pid"].as_u64().unwrap() > 0);
+        assert!(
+            admission["admission"]["target"]["start_time_ticks"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        return;
+    }
     if phase_case {
         // Preserve the owned red fixture and raw/frozen artifact evidence even
         // when the publication assertions fail. No host namespace is touched.

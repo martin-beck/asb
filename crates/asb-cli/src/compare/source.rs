@@ -1,7 +1,86 @@
 //! Read-only report inputs and per-record decoding. Never publishes report files.
 use super::*;
-use std::io::Read;
+use std::io::{Read, Seek};
 mod campaign;
+
+/// A small optional artifact, held across raw-capture verification. This checks
+/// consistency of the observed file, not its authenticity or future stability.
+struct CaptureAdmissionSnapshot {
+    file: fs::File,
+    path: PathBuf,
+    metadata: fs::Metadata,
+    bytes: Vec<u8>,
+    value: Value,
+}
+
+impl CaptureAdmissionSnapshot {
+    fn open(path: PathBuf) -> Option<Self> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(&path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > 4096 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        (&mut file).take(4097).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > 4096 {
+            return None;
+        }
+        let value = serde_json::from_slice(&bytes).ok()?;
+        let snapshot = Self {
+            file,
+            path,
+            metadata,
+            bytes,
+            value,
+        };
+        snapshot.stable_metadata().then_some(snapshot)
+    }
+
+    fn stable_metadata(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(opened) = self.file.metadata() else {
+                return false;
+            };
+            let Ok(current) = fs::symlink_metadata(&self.path) else {
+                return false;
+            };
+            let same = |left: &fs::Metadata, right: &fs::Metadata| {
+                left.is_file()
+                    && right.is_file()
+                    && left.dev() == right.dev()
+                    && left.ino() == right.ino()
+                    && left.len() == right.len()
+                    && left.mtime() == right.mtime()
+                    && left.mtime_nsec() == right.mtime_nsec()
+                    && left.ctime() == right.ctime()
+                    && left.ctime_nsec() == right.ctime_nsec()
+            };
+            same(&self.metadata, &opened) && same(&opened, &current)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    fn revalidated(&mut self) -> Option<&Value> {
+        if !self.stable_metadata() || self.file.rewind().is_err() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        (&mut self.file).take(4097).read_to_end(&mut bytes).ok()?;
+        (bytes == self.bytes && self.stable_metadata()).then_some(&self.value)
+    }
+}
 
 pub(crate) fn open_landlock_capture(directory: &Path) -> Result<Option<fs::File>, String> {
     let path = directory.join("landlock.stdout");
@@ -462,6 +541,80 @@ pub(super) fn validate_external_svg(path: &Path, artifact: &str) -> Result<(), E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_consistency_is_visible_only_after_existing_raw_reconciliation() {
+        let target = crate::measurements::ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 123,
+        };
+        for collector in ["apparmor", "landlock"] {
+            let raw = serde_json::json!({"collector":collector,"raw_bytes":17,
+                "raw_sha256":"c".repeat(64),"target":{"pid":42,"start_time_ticks":123,
+                "attach":false,"ticks_per_second":100}});
+            let receipt = crate::measurements::capture_consistency::Admission::fixture(
+                target,
+                "attempt-1",
+                "session-1",
+            )
+            .finish(collector, &raw)
+            .unwrap();
+            let receipt = serde_json::to_value(receipt).unwrap();
+            let sample = serde_json::json!({"capture_receipt":raw});
+            let run = serde_json::json!({"task":{"attempt_id":"attempt-1"},
+                "session_temporal_publication":"session-1"});
+            let name = format!("{collector}-session-temporal");
+            for matched in [false, true] {
+                let mut documents = BTreeMap::from([(
+                    name.clone(),
+                    serde_json::json!({
+                    "controller_consistency":{"status":"unavailable"}}),
+                )]);
+                reconcile_controller_consistency(
+                    &mut documents,
+                    collector,
+                    Some(&sample),
+                    Some(&receipt),
+                    Some(
+                        &serde_json::json!({"schema_version":1,"collector":collector,"admission":receipt["admission"]}),
+                    ),
+                    Some(&run),
+                    matched,
+                );
+                assert_eq!(
+                    documents[&name]["controller_consistency"]["status"],
+                    if matched {
+                        "matched-retained-raw-and-run"
+                    } else {
+                        "unavailable"
+                    }
+                );
+                assert!(
+                    documents[&name]["controller_consistency"]
+                        .get("admission")
+                        .is_none()
+                );
+            }
+            let mut denied = BTreeMap::from([(
+                name.clone(),
+                serde_json::json!({
+                "controller_consistency":{"status":"unavailable"}}),
+            )]);
+            reconcile_controller_consistency(
+                &mut denied,
+                collector,
+                Some(&sample),
+                Some(&receipt),
+                None,
+                Some(&run),
+                true,
+            );
+            assert_eq!(
+                denied[&name]["controller_consistency"]["status"],
+                "unavailable"
+            );
+        }
+    }
 
     fn temporal_timeline_fixture(token: &str) -> (Value, Value) {
         let boundaries = serde_json::json!({"schema_version":1,"clock":"CLOCK_MONOTONIC",
@@ -2809,7 +2962,7 @@ fn reconcile_landlock_lifecycle(
     sample: Option<&Value>,
     raw_capture_bound: bool,
     matches_capture: impl FnOnce(&Value) -> bool,
-) {
+) -> bool {
     if raw_capture_bound
         && let Some(sample) = sample
         && matches_capture(sample)
@@ -2820,7 +2973,45 @@ fn reconcile_landlock_lifecycle(
             "attempt_identity":"unknown", "boot_identity":"unknown", "pid_namespace":"unknown",
             "capture_identity":"unknown", "join_qualification":"unavailable",
             "roles":"unknown", "causal_ownership":"unknown"});
+        return true;
     }
+    false
+}
+
+fn reconcile_controller_consistency(
+    documents: &mut BTreeMap<String, Value>,
+    collector: &str,
+    sample: Option<&Value>,
+    binding: Option<&Value>,
+    admission: Option<&Value>,
+    run: Option<&Value>,
+    lifecycle_matches: bool,
+) {
+    let name = format!("{collector}-session-temporal");
+    let Some(temporal) = documents.get_mut(&name) else {
+        return;
+    };
+    let Some(binding) = binding else {
+        return;
+    };
+    let valid = lifecycle_matches
+        && admission.is_some_and(|admission| {
+            crate::measurements::capture_consistency::admission_matches(admission, binding)
+        })
+        && sample.zip(run).is_some_and(|(sample, run)| {
+            crate::measurements::capture_consistency::matches(
+                binding,
+                collector,
+                &sample["capture_receipt"],
+                run,
+            )
+        });
+    temporal["controller_consistency"] = if valid {
+        serde_json::json!({"schema_version":1,"status":"matched-retained-raw-and-run",
+            "scope":"controller-recorded consistency only; not authentication or causal attribution"})
+    } else {
+        serde_json::json!({"schema_version":1,"status":"unavailable"})
+    };
 }
 
 fn validate_session_temporal_publication(
@@ -3240,6 +3431,22 @@ pub(super) fn load_collectors_for_run(
 }
 
 #[cfg(test)]
+pub(super) fn load_collectors_for_run_with_admission_hook(
+    measurement_dir: &Path,
+    run: &Value,
+    hook: impl FnOnce(),
+) -> Result<CollectorRecords, Error> {
+    load_collectors_inner_with_hooks(
+        measurement_dir,
+        true,
+        &mut BTreeMap::new(),
+        Some(run),
+        || {},
+        hook,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn load_collectors_with_hook(
     measurement_dir: &Path,
     measured: bool,
@@ -3255,6 +3462,17 @@ fn load_collectors_inner(
     metrics: &mut BTreeMap<String, f64>,
     run: Option<&Value>,
     after_load: impl FnOnce(),
+) -> Result<CollectorRecords, Error> {
+    load_collectors_inner_with_hooks(measurement_dir, measured, metrics, run, after_load, || {})
+}
+
+fn load_collectors_inner_with_hooks(
+    measurement_dir: &Path,
+    measured: bool,
+    metrics: &mut BTreeMap<String, f64>,
+    run: Option<&Value>,
+    after_load: impl FnOnce(),
+    after_admissions: impl FnOnce(),
 ) -> Result<CollectorRecords, Error> {
     let mut series = BTreeMap::new();
     let mut host_metadata = None;
@@ -3279,6 +3497,8 @@ fn load_collectors_inner(
                 Some(
                     "run.json"
                         | "session-temporal-current.json"
+                        | "apparmor-capture-admission.json"
+                        | "landlock-capture-admission.json"
                         | "apparmor-complete-event-details.json"
                         | "landlock-raw-verification.json"
                         | "landlock-effective-qualification.json"
@@ -3465,6 +3685,27 @@ fn load_collectors_inner(
         });
     let (apparmor_lifecycle, landlock_lifecycle) =
         validate_session_temporal_publication(&mut documents, temporal_run.as_ref());
+    let mut consistency_receipts = BTreeMap::new();
+    let mut consistency_admissions = BTreeMap::new();
+    for collector in ["apparmor", "landlock"] {
+        if let Some(temporal) = documents.get_mut(&format!("{collector}-session-temporal"))
+            && let Some(receipt) = temporal.get_mut("controller_consistency")
+        {
+            consistency_receipts.insert(
+                collector,
+                std::mem::replace(
+                    receipt,
+                    serde_json::json!({"schema_version":1,"status":"unavailable"}),
+                ),
+            );
+            let filename = format!("{collector}-capture-admission.json");
+            if let Some(admission) = CaptureAdmissionSnapshot::open(measurement_dir.join(filename))
+            {
+                consistency_admissions.insert(collector, admission);
+            }
+        }
+    }
+    after_admissions();
     documents.remove("callback-window-evidence");
     validate_recorded_semantic_operations(&mut documents)?;
     let mut apparmor_details_verified = false;
@@ -3622,6 +3863,17 @@ fn load_collectors_inner(
                 "capture_identity":"unknown","join_qualification":"unavailable",
                 "roles":"unknown","causal_ownership":"unknown"});
         }
+        reconcile_controller_consistency(
+            &mut documents,
+            "apparmor",
+            apparmor_lifecycle.as_ref(),
+            consistency_receipts.get("apparmor"),
+            consistency_admissions
+                .get_mut("apparmor")
+                .and_then(CaptureAdmissionSnapshot::revalidated),
+            temporal_run.as_ref(),
+            lifecycle_matches,
+        );
         documents.insert(
             "apparmor-complete-event-details".into(),
             serde_json::json!({"manifest":manifest,"measurement_directory":measurement_dir,
@@ -3947,7 +4199,7 @@ fn load_collectors_inner(
         landlock_verified = verification.raw_capture_bound
             && verification.turn_clock_reconciled
             && verification.classification_reconciled;
-        reconcile_landlock_lifecycle(
+        let lifecycle_matches = reconcile_landlock_lifecycle(
             &mut documents,
             landlock_lifecycle.as_ref(),
             verification.raw_capture_bound,
@@ -3957,6 +4209,17 @@ fn load_collectors_inner(
                     measurement_dir, capture, &analysis, sample,
                 ))
             },
+        );
+        reconcile_controller_consistency(
+            &mut documents,
+            "landlock",
+            landlock_lifecycle.as_ref(),
+            consistency_receipts.get("landlock"),
+            consistency_admissions
+                .get_mut("landlock")
+                .and_then(CaptureAdmissionSnapshot::revalidated),
+            temporal_run.as_ref(),
+            lifecycle_matches,
         );
         if verification.raw_capture_bound {
             for (name, expected) in [

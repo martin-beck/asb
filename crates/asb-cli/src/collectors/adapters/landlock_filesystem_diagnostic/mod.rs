@@ -578,6 +578,8 @@ struct CoreState {
     candidate_count: usize,
     classification_complete: Option<bool>,
     capture_summary: Option<core_protocol::StreamSummary>,
+    consistency_admission: Option<measurements::capture_consistency::Admission>,
+    consistency_receipt: Option<serde_json::Value>,
     reason: Option<String>,
     turn_attribution_error: Option<String>,
 }
@@ -1004,6 +1006,17 @@ impl CollectorAdapter for LandlockCoreCollector {
             .insert("landlock.captured_events".into(), stream.event_count as f64);
         let state = session.state::<CoreState>();
         let mut state = state.borrow_mut();
+        if context.capture_complete
+            && context.guardian_cleanup_confirmed == Some(true)
+            && capture.verify_retained_path().is_ok()
+            && let Some(receipt) = capture
+                .stopped_len()
+                .and_then(|length| lifecycle_capture_receipt(&stream, length))
+            && let Some(admission) = state.consistency_admission.take()
+            && let Some(binding) = admission.finish("landlock", &receipt)
+        {
+            state.consistency_receipt = Some(serde_json::json!(binding));
+        }
         state.attach_integrity_failure = live_attach
             && (stream.integrity.ring_buffer_drops != 0
                 || stream.integrity.correlation_overflows != 0
@@ -1120,6 +1133,8 @@ impl CollectorAdapter for LandlockCoreCollector {
             state.candidate_count = 0;
             state.classification_complete = None;
             state.capture_summary = None;
+            state.consistency_receipt = None;
+            state.consistency_admission = None;
             state.reason =
                 Some("capture processing or stopped-source verification failed; observations are unavailable".into());
         }
@@ -1171,6 +1186,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         let attach = state.attach;
         let expected = state.capture_summary.clone();
         let target = expected.as_ref().and_then(|summary| summary.target);
+        let consistency_receipt = state.consistency_receipt.clone();
         let publication = publication.to_owned();
         Ok(Some(Box::new(move || {
             capture.verify_stopped()?;
@@ -1229,6 +1245,9 @@ impl CollectorAdapter for LandlockCoreCollector {
             } else {
                 serde_json::json!({"schema_version":1,"status":"unavailable","reason":"legacy capture has no lifecycle records"})
             };
+            if let Some(receipt) = consistency_receipt {
+                document["controller_consistency"] = receipt;
+            }
             document["callback_candidates"] = candidates.map_or_else(
                 || serde_json::json!({"schema_version":1,"status":"unavailable"}),
                 |counter| counter.bounded_document(),
@@ -1848,6 +1867,14 @@ impl measurements::Session {
             crate::evidence::Capture::create(&self.dir.join("landlock.stdout"))?,
             crate::evidence::Capture::create(&self.dir.join("landlock.stderr"))?,
         ];
+        self.state::<CoreState>().borrow_mut().consistency_admission =
+            measurements::capture_consistency::Admission::observe_and_publish(
+                self.capture_attempt.as_deref(),
+                &self.session_temporal_publication,
+                target,
+                &self.dir,
+                "landlock",
+            );
         #[cfg(target_os = "linux")]
         let supervisor_quota = self.state::<CoreState>().borrow().capture_quota;
         #[cfg(target_os = "linux")]

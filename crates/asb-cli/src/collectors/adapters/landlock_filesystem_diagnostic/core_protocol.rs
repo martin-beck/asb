@@ -2224,6 +2224,7 @@ mod tests {
     fn session_temporal_publishes_landlock_lifecycle_evidence() {
         use crate::collectors::CollectorAdapter;
         use std::io::Write;
+        use std::os::unix::process::ExitStatusExt;
         let root =
             crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-landlock-lifecycle-")
                 .unwrap();
@@ -2237,20 +2238,46 @@ mod tests {
                 "turns":[{"index":1,"start_ns":10,"end_ns":40}]})).unwrap();
         let (bytes, _) = lifecycle_stream();
         let summary = visit_with_losses(&bytes[..], false, |_| Ok(())).unwrap();
+        let target = summary.target.unwrap();
+        let target = crate::measurements::ProcessIdentity {
+            pid: target.pid,
+            start_time_ticks: target.start_ticks,
+        };
         let mut capture = crate::evidence::Capture::create(&root.join("landlock.stdout")).unwrap();
+        let mut stderr = crate::evidence::Capture::create(&root.join("landlock.stderr")).unwrap();
         capture.writer().unwrap().write_all(&bytes).unwrap();
         capture.freeze().unwrap();
+        stderr.freeze().unwrap();
         let mut session =
             crate::measurements::Session::start_with_collectors(&root, &[], None).unwrap();
+        session.set_test_measurement_target(target);
         {
             let cell = session.state::<super::super::CoreState>();
             let mut state = cell.borrow_mut();
             state.enabled = true;
             state.attached = true;
             state.clock = Some(clock);
-            state.capture = Some(capture);
-            state.capture_summary = Some(summary);
+            state.consistency_admission = Some(
+                crate::measurements::capture_consistency::Admission::fixture(
+                    target,
+                    "attempt-1",
+                    "first",
+                ),
+            );
         }
+        let mut completion = crate::measurements::ProducerCompletion::test_completed(
+            std::process::ExitStatus::from_raw(0),
+        );
+        completion.guardian_cleanup_confirmed = Some(true);
+        let context = crate::collectors::ProcessContext::from_completion(
+            "landlock",
+            &completion,
+            ["", ""],
+            [&capture, &stderr],
+        );
+        super::super::CORE_ADAPTER
+            .process(&mut session, &context)
+            .unwrap();
         let sessions = crate::measurements::turns::SessionTimeline::pi_root(&boundaries);
         let output = super::super::CORE_ADAPTER
             .session_temporal_job(&mut session, &boundaries, Some(&sessions), "first", None)
@@ -2258,6 +2285,111 @@ mod tests {
             .unwrap()()
         .unwrap();
         let evidence = &output["process_lifecycle"];
+        assert!(crate::measurements::capture_consistency::matches(
+            &output["controller_consistency"],
+            "landlock",
+            &evidence["capture_receipt"],
+            &serde_json::json!({"task":{"attempt_id":"attempt-1"},
+                "session_temporal_publication":"first"})
+        ));
+        crate::measurements::capture_consistency::Admission::fixture(target, "attempt-1", "first")
+            .publish(&root, "landlock")
+            .unwrap();
+        let mut timeline = serde_json::to_value(&sessions).unwrap();
+        timeline["publication"] = serde_json::json!("first");
+        let run = serde_json::json!({"task":{"attempt_id":"attempt-1"},
+            "agent_temporal_schema":1,"session_temporal_publication":"first",
+            "agent_temporal_timeline":timeline,
+            "agent_temporal_observations":{"landlock":output}});
+        crate::measurements::write_json(&root.join("agent-turns.json"), &boundaries).unwrap();
+        crate::measurements::write_json(
+            &root.join("turn-measurements.json"),
+            &serde_json::json!({"session_temporal_publication":"first",
+                "clock_domain":boundaries.clock_domain,
+                "collectors":{"landlock":{"status":"unavailable",
+                    "source_evidence":{"clock_domain":boundaries.clock_domain}}}}),
+        )
+        .unwrap();
+        let (documents, html) =
+            crate::compare::test_capture_consistency_report(&root, &run).unwrap();
+        assert_eq!(
+            documents["landlock-session-temporal"]["controller_consistency"]["status"],
+            "matched-retained-raw-and-run"
+        );
+        assert!(html.contains("Controller capture receipt matches this run"));
+        for replacement in [false, true] {
+            let path = root.join("landlock-capture-admission.json");
+            let original = std::fs::read(&path).unwrap();
+            let documents =
+                crate::compare::test_capture_consistency_report_with_hook(&root, &run, || {
+                    if replacement {
+                        std::fs::rename(&path, root.join("landlock-admission-old")).unwrap();
+                        std::fs::write(&path, &original).unwrap();
+                    } else {
+                        let mut changed = original.clone();
+                        changed[0] ^= 1;
+                        std::fs::write(&path, changed).unwrap();
+                    }
+                })
+                .unwrap();
+            assert_eq!(
+                documents["landlock-session-temporal"]["controller_consistency"]["status"],
+                "unavailable"
+            );
+            std::fs::remove_file(&path).unwrap();
+            if replacement {
+                std::fs::rename(root.join("landlock-admission-old"), &path).unwrap();
+            } else {
+                std::fs::write(&path, original).unwrap();
+            }
+        }
+        let mut legacy = run.clone();
+        legacy["agent_temporal_observations"]["landlock"]
+            .as_object_mut()
+            .unwrap()
+            .remove("controller_consistency");
+        let (documents, html) =
+            crate::compare::test_capture_consistency_report(&root, &legacy).unwrap();
+        assert!(
+            documents["landlock-session-temporal"]
+                .get("controller_consistency")
+                .is_none()
+        );
+        assert!(!html.contains("Controller capture receipt matches this run"));
+        let mut stale = run.clone();
+        stale["task"]["attempt_id"] = serde_json::json!("other");
+        let (documents, html) =
+            crate::compare::test_capture_consistency_report(&root, &stale).unwrap();
+        assert_eq!(
+            documents["landlock-session-temporal"]["controller_consistency"]["status"],
+            "unavailable"
+        );
+        assert!(!html.contains("Controller capture receipt matches this run"));
+        std::fs::remove_file(root.join("landlock-capture-admission.json")).unwrap();
+        let (documents, _) = crate::compare::test_capture_consistency_report(&root, &run).unwrap();
+        assert_eq!(
+            documents["landlock-session-temporal"]["controller_consistency"]["status"],
+            "unavailable"
+        );
+        std::fs::write(root.join("landlock-capture-admission.json"), b"malformed").unwrap();
+        let (documents, _) = crate::compare::test_capture_consistency_report(&root, &run).unwrap();
+        assert_eq!(
+            documents["landlock-session-temporal"]["controller_consistency"]["status"],
+            "unavailable"
+        );
+        std::fs::remove_file(root.join("landlock-capture-admission.json")).unwrap();
+        crate::measurements::capture_consistency::Admission::fixture(target, "attempt-1", "first")
+            .publish(&root, "landlock")
+            .unwrap();
+        let mut changed = run.clone();
+        changed["agent_temporal_observations"]["landlock"]["process_lifecycle"]["capture_receipt"]
+            ["raw_sha256"] = serde_json::json!("c".repeat(64));
+        let (documents, _) =
+            crate::compare::test_capture_consistency_report(&root, &changed).unwrap();
+        assert_eq!(
+            documents["landlock-session-temporal"]["controller_consistency"]["status"],
+            "unavailable"
+        );
         assert_eq!(evidence["observed_forks"], 1);
         assert_eq!(evidence["observed_exits"], 1);
         assert_eq!(evidence["records"][0]["parent"]["tgid"], 42);

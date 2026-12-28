@@ -2578,8 +2578,15 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
                 })
         })
         .unwrap_or_default();
+    let capture_consistency = match document["controller_consistency"]["status"].as_str() {
+        Some("matched-retained-raw-and-run") => {
+            "<p>Controller capture receipt matches this run and the retained raw capture. This is a consistency check, not authentication, complete coverage or causal attribution.</p>"
+        }
+        Some("unavailable") => "<p>Controller capture consistency unavailable.</p>",
+        _ => "",
+    };
     Some(format!(
-        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; incomplete-session uncertainty: {incomplete_uncertain}; invalid clock or interval: {invalid}.</p>{quality}{spool}{incomplete_sessions}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>{processes}{callbacks}{replay}"
+        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; incomplete-session uncertainty: {incomplete_uncertain}; invalid clock or interval: {invalid}.</p>{quality}{spool}{capture_consistency}{incomplete_sessions}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>{processes}{callbacks}{replay}"
     ))
 }
 
@@ -4660,6 +4667,14 @@ mod tests {
         assert!(!html.contains("<script>"));
         assert!(!html.contains("private"));
         assert!(html.contains("do not establish causal ownership"));
+        let mut matched = valid.clone();
+        matched["controller_consistency"] = json!({"status":"matched-retained-raw-and-run"});
+        let html = render_session_temporal_summaries(&BTreeMap::from([(
+            "apparmor-session-temporal".to_owned(),
+            matched,
+        )]));
+        assert!(html.contains("matches this run and the retained raw capture"));
+        assert!(html.contains("not authentication, complete coverage or causal attribution"));
         assert!(render_session_temporal_summaries(&BTreeMap::new()).is_empty());
         let unavailable = BTreeMap::from([(
             "apparmor-supervisor-session-temporal".to_owned(),
