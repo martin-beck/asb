@@ -3053,8 +3053,9 @@ fn render_streamed_apply_observation(value: &Value) -> String {
             let mut rows = String::new();
             for item in items.as_array()? {
                 rows.push_str(&format!(
-                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                    "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                     item["turn"].as_u64()?,
+                    escape(item["semantic_operation"].as_str().unwrap_or("unavailable")),
                     item["ordinal"].as_u64()?,
                     item["snapshot_sequence"].as_u64()?,
                     item["hook"].as_u64()?,
@@ -3062,7 +3063,7 @@ fn render_streamed_apply_observation(value: &Value) -> String {
                 ));
             }
             format!(
-                "<h5>Observed apply operations</h5><table><thead><tr><th>Turn</th><th>Replay ordinal</th><th>Snapshot sequence</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+                "<h5>Observed replay apply operations</h5><p>These are snapshot-apply observations associated with the listed semantic operation, not observations of the original agent tool or proof of causal ownership.</p><table><thead><tr><th>Turn</th><th>Semantic operation</th><th>Replay ordinal</th><th>Snapshot sequence</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
             )
         } else {
             String::new()
@@ -6830,14 +6831,25 @@ mod tests {
     fn replay_apply_report_renders_operation_counts_and_receipt_as_unverified() {
         let join = serde_json::json!({"status":"partial","marker_quality":"unqualified-live-attach",
             "observed":1,"assigned":[{"turn":1,"hook":7,"count":1}],"unmatched":{},
-            "operations":[{"turn":1,"ordinal":0,"snapshot_sequence":2,"hook":7,"count":1}],
+            "operations":[{"turn":1,"semantic_operation":"turn-1-tool-1","ordinal":0,"snapshot_sequence":2,"hook":7,"count":1}],
             "apply_receipt":{"status":"observed-operations-matched-unverified","matching_operations":1,"observed_operations":1,"receipt_without_observed_hooks":2,"receipt_completed_without_ordinal":3}});
         let html = render_streamed_apply_observation(&join);
-        assert!(html.contains("<td>1</td><td>0</td><td>2</td><td>7</td><td>1</td>"));
+        assert!(
+            html.contains(
+                "<td>1</td><td>turn-1-tool-1</td><td>0</td><td>2</td><td>7</td><td>1</td>"
+            )
+        );
+        assert!(html.contains("not observations of the original agent tool"));
         assert!(html.contains("Previously recorded, unverified apply receipt comparison"));
         assert!(html.contains("receipt is not revalidated when this report is generated"));
         assert!(html.contains("matched 1 of 1 operations with observed hooks; 2 completed receipt operations with known ordinals had no matched observed hooks; 3 completed receipt operations had unknown ordinals"));
         assert!(html.contains("not proof of completeness or causality"));
+        let mut legacy = join;
+        legacy["operations"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("semantic_operation");
+        assert!(render_streamed_apply_observation(&legacy).contains("<td>unavailable</td>"));
     }
 
     #[test]

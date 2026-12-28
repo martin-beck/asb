@@ -3477,6 +3477,13 @@ pub(super) fn attach_supervisor_run_observation(
             sequence.map(|sequence| (turn, ordinal, sequence))
         })
         .collect();
+    let semantic_operations: BTreeMap<(u64, u64, u64), String> = valid_identity
+        .into_iter()
+        .flat_map(|(_, identity)| identity.join_assignments())
+        .filter_map(|(ordinal, id, turn, sequence)| {
+            sequence.map(|sequence| ((turn, ordinal, sequence), id.to_owned()))
+        })
+        .collect();
     for (collector, name) in [
         ("apparmor", "apparmor-supervisor-session-temporal"),
         ("landlock", "landlock-supervisor-session-temporal"),
@@ -3761,6 +3768,23 @@ pub(super) fn attach_supervisor_run_observation(
                 // including when a historical document omitted the parent flag.
                 value["replay_apply_observation"]["recorded_hook_loss"] =
                     serde_json::json!(hook_loss);
+                // Never trust a saved display label: derive each semantic ID
+                // from the current, independently validated replay identity.
+                if let Some(rows) = value["replay_apply_observation"]["operations"].as_array_mut() {
+                    for row in rows {
+                        if let Some(object) = row.as_object_mut() {
+                            let key = object
+                                .get("turn")
+                                .and_then(Value::as_u64)
+                                .zip(object.get("ordinal").and_then(Value::as_u64))
+                                .zip(object.get("snapshot_sequence").and_then(Value::as_u64))
+                                .map(|((turn, ordinal), sequence)| (turn, ordinal, sequence));
+                            if let Some(id) = key.and_then(|key| semantic_operations.get(&key)) {
+                                object.insert("semantic_operation".into(), serde_json::json!(id));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -4919,7 +4943,24 @@ mod landlock_qualification_tests {
                 documents["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],
                 status
             );
+            if ordinal == 0 {
+                assert_eq!(
+                    documents["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["operations"]
+                        [0]["semantic_operation"],
+                    "turn-1-tool-1"
+                );
+            }
         }
+        let mut forged = initial.clone();
+        forged
+            .get_mut("landlock-supervisor-session-temporal")
+            .unwrap()["replay_apply_observation"]["operations"] = serde_json::json!([{"turn":1,"ordinal":0,"snapshot_sequence":2,"hook":7,"count":1,"semantic_operation":"private-forged-value"}]);
+        attach_supervisor_run_observation(&run, &mut forged);
+        assert_eq!(
+            forged["landlock-supervisor-session-temporal"]["replay_apply_observation"]["operations"]
+                [0]["semantic_operation"],
+            "turn-1-tool-1"
+        );
         assert_eq!(
             valid["apparmor-supervisor-session-temporal"]["replay_apply_observation"]["status"],
             "partial"
