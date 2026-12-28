@@ -1,5 +1,11 @@
 # Development
 
+Run the `test_snapshot_sync_preexec` Python tests and the focused
+`launch_requires_live_matching_operation_and_generation` Rust test for the
+optional supervisor sync pre-exec observation. Collector records remain
+provisional until stream settlement; their child namespace is not yet joined
+to full kernel lifecycle generations.
+
 Run the focused `phase_task_accounting`,
 `turn_observations_reconcile_full_raw_counts_and_unavailable_attribution`, and
 `session_temporal_publication_consumes_the_validated_capture` tests for shared
