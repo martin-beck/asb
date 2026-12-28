@@ -1097,10 +1097,8 @@ fn summarize_with_binding(
                 if last
                     .get(&record.child_tid)
                     .is_some_and(|(generation, timestamp, exited)| {
-                        (record.fork && *generation == record.child_generation)
-                            || (!record.fork
-                                && *generation == record.child_generation
-                                && (*exited || record.timestamp_ns < *timestamp))
+                        (*generation == record.child_generation
+                            && (record.fork || *exited || record.timestamp_ns < *timestamp))
                             || (*generation != record.child_generation
                                 && (!*exited || record.timestamp_ns <= *timestamp))
                     })
@@ -1167,7 +1165,6 @@ fn summarize_with_binding(
     let (joined, second) = summarize_marker_join(
         file,
         target,
-        binding,
         &marker_joins,
         marker_quality,
         losses,
@@ -1205,7 +1202,6 @@ fn summarize_with_binding(
 fn summarize_marker_join(
     file: &std::fs::File,
     target: ProcessIdentity,
-    _binding: &JoinBinding,
     joins: &[MarkerJoin; 2],
     quality: [u8; 2],
     hook_loss: [bool; 2],
@@ -1224,103 +1220,100 @@ fn summarize_marker_join(
     });
     // A fork in a marker window is an observed temporal relationship, not an
     // operation-specific launch witness. Preserve it separately from assignments.
-    let child_windows: [BTreeMap<Task, Vec<(Interval, Option<u64>)>>; 2] =
-        std::array::from_fn(|i| {
-            let mut children = BTreeMap::<Task, Vec<(Interval, Option<u64>)>>::new();
-            if !joins[i].has_lifecycle_format
-                || joins[i].lifecycle_invalid
-                || quality[i] != 0
-                || hook_loss[i]
-                || joins[i].invalid
-                || !joins[i].active.is_empty()
+    let child_windows: [JoinWindows; 2] = std::array::from_fn(|i| {
+        let mut children = BTreeMap::<Task, Vec<(Interval, Option<u64>)>>::new();
+        if !joins[i].has_lifecycle_format
+            || joins[i].lifecycle_invalid
+            || quality[i] != 0
+            || hook_loss[i]
+            || joins[i].invalid
+            || !joins[i].active.is_empty()
+        {
+            return children;
+        }
+        let mut forks = BTreeMap::<(u32, u64), usize>::new();
+        let mut exits = BTreeMap::<(u32, u64), Vec<&super::SupervisorLifecycleObservation>>::new();
+        for item in &joins[i].lifecycle {
+            let key = (item.child_tid, item.child_generation);
+            if item.fork {
+                *forks.entry(key).or_default() += 1;
+            } else {
+                exits.entry(key).or_default().push(item);
+            }
+        }
+        let mut last_exit_by_tid = BTreeMap::<u32, u64>::new();
+        let mut ambiguous_tids = std::collections::BTreeSet::new();
+        for item in &joins[i].lifecycle {
+            if item.fork {
+                if last_exit_by_tid
+                    .get(&item.child_tid)
+                    .is_some_and(|end| *end >= item.timestamp_ns)
+                {
+                    ambiguous_tids.insert(item.child_tid);
+                }
+            } else {
+                last_exit_by_tid.insert(item.child_tid, item.timestamp_ns);
+            }
+        }
+        for fork in joins[i].lifecycle.iter().filter(|item| item.fork) {
+            if fork.parent_leader_generation == 0
+                || fork.child_leader_generation == 0
+                || ambiguous_tids.contains(&fork.child_tid)
             {
-                return children;
+                continue;
             }
-            let mut forks = BTreeMap::<(u32, u64), usize>::new();
-            let mut exits =
-                BTreeMap::<(u32, u64), Vec<&super::SupervisorLifecycleObservation>>::new();
-            for item in &joins[i].lifecycle {
-                let key = (item.child_tid, item.child_generation);
-                if item.fork {
-                    *forks.entry(key).or_default() += 1;
-                } else {
-                    exits.entry(key).or_default().push(item);
-                }
+            let parent = Task {
+                tgid: fork.parent_pid,
+                tid: fork.parent_tid,
+                task_start_boottime_ns: fork.parent_generation,
+                leader_start_boottime_ns: fork.parent_leader_generation,
+            };
+            let child = Task {
+                tgid: fork.child_pid,
+                tid: fork.child_tid,
+                task_start_boottime_ns: fork.child_generation,
+                leader_start_boottime_ns: fork.child_leader_generation,
+            };
+            if forks.get(&(fork.child_tid, fork.child_generation)) != Some(&1) {
+                continue;
             }
-            let mut last_exit_by_tid = BTreeMap::<u32, u64>::new();
-            let mut ambiguous_tids = std::collections::BTreeSet::new();
-            for item in &joins[i].lifecycle {
-                if item.fork {
-                    if last_exit_by_tid
-                        .get(&item.child_tid)
-                        .is_some_and(|end| *end >= item.timestamp_ns)
-                    {
-                        ambiguous_tids.insert(item.child_tid);
-                    }
-                } else {
-                    last_exit_by_tid.insert(item.child_tid, item.timestamp_ns);
-                }
+            let Some(exits) = exits.get(&(fork.child_tid, fork.child_generation)) else {
+                continue;
+            };
+            if exits.len() != 1
+                || exits[0].child_pid != fork.child_pid
+                || exits[0].child_leader_generation != fork.child_leader_generation
+                || exits[0].sequence <= fork.sequence
+                || exits[0].timestamp_ns <= fork.timestamp_ns
+            {
+                continue;
             }
-            for fork in joins[i].lifecycle.iter().filter(|item| item.fork) {
-                if fork.parent_leader_generation == 0
-                    || fork.child_leader_generation == 0
-                    || ambiguous_tids.contains(&fork.child_tid)
+            let Some(windows) = joins[i].windows.get(&parent) else {
+                continue;
+            };
+            if windows.len() != 1 {
+                continue;
+            }
+            let Some(begin) = joins[i].validator_for_task_sequence(&parent, fork.sequence) else {
+                continue;
+            };
+            for (window, turn) in windows {
+                if *window == begin
+                    && window.start < fork.timestamp_ns
+                    && fork.timestamp_ns < window.end
                 {
-                    continue;
-                }
-                let parent = Task {
-                    tgid: fork.parent_pid,
-                    tid: fork.parent_tid,
-                    task_start_boottime_ns: fork.parent_generation,
-                    leader_start_boottime_ns: fork.parent_leader_generation,
-                };
-                let child = Task {
-                    tgid: fork.child_pid,
-                    tid: fork.child_tid,
-                    task_start_boottime_ns: fork.child_generation,
-                    leader_start_boottime_ns: fork.child_leader_generation,
-                };
-                if forks.get(&(fork.child_tid, fork.child_generation)) != Some(&1) {
-                    continue;
-                }
-                let Some(exits) = exits.get(&(fork.child_tid, fork.child_generation)) else {
-                    continue;
-                };
-                if exits.len() != 1
-                    || exits[0].child_pid != fork.child_pid
-                    || exits[0].child_leader_generation != fork.child_leader_generation
-                    || exits[0].sequence <= fork.sequence
-                    || exits[0].timestamp_ns <= fork.timestamp_ns
-                {
-                    continue;
-                }
-                let Some(windows) = joins[i].windows.get(&parent) else {
-                    continue;
-                };
-                if windows.len() != 1 {
-                    continue;
-                }
-                let Some(begin) = joins[i].validator_for_task_sequence(&parent, fork.sequence)
-                else {
-                    continue;
-                };
-                for (window, turn) in windows {
-                    if *window == begin
-                        && window.start < fork.timestamp_ns
-                        && fork.timestamp_ns < window.end
-                    {
-                        children.entry(child).or_default().push((
-                            Interval {
-                                start: fork.timestamp_ns,
-                                end: window.end.min(exits[0].timestamp_ns),
-                            },
-                            *turn,
-                        ));
-                    }
+                    children.entry(child).or_default().push((
+                        Interval {
+                            start: fork.timestamp_ns,
+                            end: window.end.min(exits[0].timestamp_ns),
+                        },
+                        *turn,
+                    ));
                 }
             }
-            children
-        });
+        }
+        children
+    });
     let child_indexes: [BTreeMap<Task, WindowIndex<Option<u64>>>; 2] = std::array::from_fn(|i| {
         child_windows[i]
             .iter()
