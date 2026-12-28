@@ -1165,6 +1165,7 @@ impl CollectorAdapter for LandlockCoreCollector {
         sessions: Option<&turns::SessionTimeline>,
         publication: &str,
         callbacks: Option<&measurements::callback_windows::Projection>,
+        execution: Option<&turns::EdgeAttributionEnvelope>,
     ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
         if !session.state::<CoreState>().borrow().enabled {
             return Ok(None);
@@ -1182,6 +1183,7 @@ impl CollectorAdapter for LandlockCoreCollector {
             .ok_or("Landlock raw capture unavailable")?
             .duplicate_stopped()?;
         let callbacks = callbacks.cloned();
+        let execution = execution.cloned();
         let attached = state.attached;
         let attach = state.attach;
         let expected = state.capture_summary.clone();
@@ -1192,6 +1194,11 @@ impl CollectorAdapter for LandlockCoreCollector {
             capture.verify_stopped()?;
             let mut counter =
                 measurements::turn_attribution::SessionCounter::new(&boundaries, &sessions)?;
+            let mut phases = measurements::turn_attribution::PhaseTaskCounter::new(
+                &boundaries,
+                &sessions,
+                execution.as_ref(),
+            );
             let mut candidates = callbacks.as_ref().map(|projection| {
                 measurements::callback_windows::CandidateCounter::new(projection, &sessions)
             });
@@ -1216,6 +1223,9 @@ impl CollectorAdapter for LandlockCoreCollector {
                         root,
                         target.map(|target| target.ticks_per_second),
                     );
+                    if let Some(phases) = &mut phases {
+                        phases.observe(start, end, event.attribution_task());
+                    }
                     if let Some(candidates) = &mut candidates {
                         candidates.observe(start, end)?;
                     }
@@ -1233,6 +1243,10 @@ impl CollectorAdapter for LandlockCoreCollector {
             }
             let mut document = counter.document("landlock");
             document["process_generations"] = counter.process_document();
+            document["phase_task_accounting"] = phases.map_or_else(
+                || serde_json::json!({"schema_version":1,"status":"unavailable"}),
+                |counter| counter.document(),
+            );
             document["process_lifecycle"] = if summary.lifecycle.is_some() {
                 let mut diagnostic = lifecycle_diagnostic(&summary, attach, &lifecycle_evidence);
                 if let Some(receipt) = capture

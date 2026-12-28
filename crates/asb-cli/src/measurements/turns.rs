@@ -2500,6 +2500,7 @@ pub(crate) fn publish(
                     published_sessions,
                     &temporal_publication,
                     callback_projection.as_ref(),
+                    controller_execution_envelope.as_ref(),
                 )
                 .and_then(|job| job.ok_or_else(|| "collector unavailable".to_owned()))
                 .and_then(|job| {
@@ -6006,6 +6007,7 @@ mod tests {
                 _: Option<&SessionTimeline>,
                 _: &str,
                 _: Option<&super::super::callback_windows::Projection>,
+                _: Option<&EdgeAttributionEnvelope>,
             ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
                 Ok(Some(Box::new(|| {
                     Err("simulated optional read failure".into())
@@ -6055,6 +6057,7 @@ mod tests {
                 _: Option<&SessionTimeline>,
                 _: &str,
                 _: Option<&super::super::callback_windows::Projection>,
+                _: Option<&EdgeAttributionEnvelope>,
             ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
                 Ok(Some(Box::new(|| {
                     while !RELEASED.load(std::sync::atomic::Ordering::Acquire) {
@@ -6114,6 +6117,7 @@ mod tests {
                 sessions: Option<&SessionTimeline>,
                 publication: &str,
                 _: Option<&super::super::callback_windows::Projection>,
+                _: Option<&EdgeAttributionEnvelope>,
             ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
                 let sessions = sessions.ok_or("timeline unavailable")?.clone();
                 let publication = publication.to_owned();
