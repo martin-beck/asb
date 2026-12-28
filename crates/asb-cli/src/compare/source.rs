@@ -3697,6 +3697,52 @@ pub(super) fn attach_supervisor_run_observation(
                         })
                     })
                 });
+            // These are disjoint task populations, even though each may
+            // overlap the primary assigned/unmatched partition.
+            let descendant_union_valid = join
+                .get("preexec_launch")
+                .zip(join.get("replay_descendants"))
+                .is_none_or(|(child, descendants)| {
+                    let limits = observation["schema_version"]
+                        .as_u64()
+                        .zip(
+                            observation["target"]["pid"]
+                                .as_u64()
+                                .and_then(|pid| u32::try_from(pid).ok()),
+                        )
+                        .and_then(|(version, pid)| {
+                            crate::measurements::supervisor_observation::receipt_hook_distribution(
+                                version, pid, receipt,
+                            )
+                        })
+                        .map(|(_, limits)| limits);
+                    let Some(limits) = limits else { return false };
+                    let mut totals = BTreeMap::<u64, u64>::new();
+                    // Legacy pre-exec reports marked unavailable predate
+                    // the assigned array and are equivalent to an empty one.
+                    let legacy_empty = Vec::new();
+                    let child_rows = child["assigned"].as_array().or_else(|| {
+                        (child["status"] == "unavailable" && child.get("assigned").is_none())
+                            .then_some(&legacy_empty)
+                    });
+                    child_rows
+                        .zip(descendants["assigned"].as_array())
+                        .is_some_and(|(children, descendants)| {
+                            children.iter().chain(descendants).all(|row| {
+                                let Some((hook, count)) =
+                                    row["hook"].as_u64().zip(row["count"].as_u64())
+                                else {
+                                    return false;
+                                };
+                                let total = totals.entry(hook).or_default();
+                                let Some(next) = total.checked_add(count) else {
+                                    return false;
+                                };
+                                *total = next;
+                                limits.get(&hook).is_some_and(|limit| next <= *limit)
+                            })
+                        })
+                });
             if !current_attempt
                 || !collector_valid
                 || !totals_valid
@@ -3706,6 +3752,7 @@ pub(super) fn attach_supervisor_run_observation(
                 || !child_valid
                 || !acknowledged_subset_valid
                 || !acknowledged_descendants_valid
+                || !descendant_union_valid
                 || !identity_valid
             {
                 value["replay_apply_observation"] = serde_json::json!({"status":"unavailable","reason":"current replay identity or turn binding unavailable"});
@@ -4949,6 +4996,40 @@ mod landlock_qualification_tests {
                 } else {
                     "unavailable"
                 }
+            );
+        }
+        for collector in ["apparmor", "landlock"] {
+            let name = format!("{collector}-supervisor-session-temporal");
+            for descendant_count in [0, 1] {
+                let mut documents = initial.clone();
+                let join = &mut documents.get_mut(&name).unwrap()["replay_apply_observation"];
+                join["preexec_launch"] = serde_json::json!({"status":"partial",
+                    "assigned":[{"turn":1,"hook":7,"count":1}]});
+                join["replay_descendants"] = if descendant_count == 0 {
+                    serde_json::json!({"status":"unavailable","assigned":[]})
+                } else {
+                    serde_json::json!({"status":"partial",
+                        "assigned":[{"turn":1,"hook":7,"count":descendant_count}]})
+                };
+                attach_supervisor_run_observation(&run, &mut documents);
+                assert_eq!(
+                    documents[&name]["replay_apply_observation"]["status"],
+                    if descendant_count == 0 {
+                        "partial"
+                    } else {
+                        "unavailable"
+                    }
+                );
+            }
+            let mut legacy = initial.clone();
+            let join = &mut legacy.get_mut(&name).unwrap()["replay_apply_observation"];
+            join["preexec_launch"] = serde_json::json!({"status":"unavailable"});
+            join["replay_descendants"] = serde_json::json!({"status":"partial",
+                "assigned":[{"turn":1,"hook":7,"count":1}]});
+            attach_supervisor_run_observation(&run, &mut legacy);
+            assert_eq!(
+                legacy[&name]["replay_apply_observation"]["status"],
+                "partial"
             );
         }
         for collector in ["apparmor", "landlock"] {
