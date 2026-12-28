@@ -803,6 +803,11 @@ type JoinIndex = std::collections::BTreeMap<
     super::turn_attribution::Task,
     super::turn_attribution::WindowIndex<JoinOperation>,
 >;
+type LaunchKey = (u64, u64, u64, u64);
+type LaunchIndex<'a> = std::collections::BTreeMap<LaunchKey, &'a super::replay_marker::Launch>;
+type NonceIndex<'a> = std::collections::BTreeMap<u64, Vec<&'a super::replay_marker::LaunchNonce>>;
+type ExitIndex<'a> =
+    std::collections::BTreeMap<(u32, u32, u64, u64), &'a super::SupervisorLifecycleObservation>;
 
 #[derive(Default)]
 struct MarkerJoin {
@@ -1627,6 +1632,66 @@ fn summarize_marker_join(
             .map(|(task, windows)| (*task, WindowIndex::new(windows.clone())))
             .collect()
     });
+    // Keep the first launch/exit just as the original ordered scans did.
+    // Nonces are indexed by identity and operation to avoid scanning the
+    // entire marker stream for every observed child.
+    let launch_indexes: [LaunchIndex<'_>; 2] = std::array::from_fn(|i| {
+        let mut index = BTreeMap::new();
+        for launch in &joins[i].launch_observations {
+            index
+                .entry((
+                    launch.attempt_hi,
+                    launch.attempt_lo,
+                    launch.ordinal,
+                    launch.operation,
+                ))
+                .or_insert(launch);
+        }
+        index
+    });
+    let nonce_indexes: [NonceIndex<'_>; 2] = std::array::from_fn(|i| {
+        let mut index = NonceIndex::new();
+        for nonce in &joins[i].nonce_observations {
+            index.entry(nonce.nonce).or_default().push(nonce);
+        }
+        index
+    });
+    let parent_nonce_indexes: [std::collections::BTreeMap<
+        LaunchKey,
+        Vec<&super::replay_marker::LaunchNonce>,
+    >; 2] = std::array::from_fn(|i| {
+        let mut index = std::collections::BTreeMap::<LaunchKey, Vec<_>>::new();
+        for nonce in joins[i]
+            .nonce_observations
+            .iter()
+            .filter(|nonce| nonce.parent)
+        {
+            index
+                .entry((
+                    nonce.attempt_hi,
+                    nonce.attempt_lo,
+                    nonce.ordinal,
+                    nonce.operation,
+                ))
+                .or_default()
+                .push(nonce);
+        }
+        index
+    });
+    let exit_indexes: [ExitIndex<'_>; 2] = std::array::from_fn(|i| {
+        let mut index = BTreeMap::new();
+        for exit in joins[i].lifecycle.iter().filter(|item| !item.fork) {
+            index
+                .entry((
+                    exit.child_pid,
+                    exit.child_tid,
+                    exit.child_generation,
+                    exit.child_leader_generation,
+                ))
+                .or_insert(exit);
+        }
+        index
+    });
     let qualified_children: [BTreeMap<Task, (u64, u64)>; 2] = std::array::from_fn(|i| {
         let join = &joins[i];
         let Some(hz) = clock_ticks[i] else {
@@ -1644,17 +1709,14 @@ fn summarize_marker_join(
         {
             return qualified;
         }
-        let mut nonce_counts = BTreeMap::<u64, usize>::new();
-        for nonce in &join.nonce_observations {
-            *nonce_counts.entry(nonce.nonce).or_default() += 1;
-        }
         for child in &join.child_observations {
-            let Some(receipt) = join.launch_observations.iter().find(|receipt| {
-                receipt.attempt_hi == child.attempt_hi
-                    && receipt.attempt_lo == child.attempt_lo
-                    && receipt.ordinal == child.ordinal
-                    && receipt.operation == child.operation
-            }) else {
+            let launch_key = (
+                child.attempt_hi,
+                child.attempt_lo,
+                child.ordinal,
+                child.operation,
+            );
+            let Some(receipt) = launch_indexes[i].get(&launch_key).copied() else {
                 continue;
             };
             let key = (
@@ -1666,28 +1728,31 @@ fn summarize_marker_join(
             let Some(fork) = join.fork_index.get(&key).and_then(Option::as_ref) else {
                 continue;
             };
-            let mut candidates = join.nonce_observations.iter().filter(|nonce| {
-                nonce.parent
-                    && nonce.attempt_hi == child.attempt_hi
-                    && nonce.attempt_lo == child.attempt_lo
-                    && nonce.ordinal == child.ordinal
-                    && nonce.operation == child.operation
-                    && nonce.pid == receipt.pid
-                    && nonce.tid == receipt.tid
-                    && nonce.generation == receipt.parent_generation
-                    && nonce.leader_generation == receipt.parent_leader_generation
-                    && receipt.sequence < nonce.sequence
-                    && receipt.monotonic_ns <= nonce.monotonic_ns
-                    && nonce.sequence < child.sequence
-                    && nonce.monotonic_ns <= child.monotonic_ns
-            });
+            let mut candidates = parent_nonce_indexes[i]
+                .get(&launch_key)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|nonce| {
+                    nonce.pid == receipt.pid
+                        && nonce.tid == receipt.tid
+                        && nonce.generation == receipt.parent_generation
+                        && nonce.leader_generation == receipt.parent_leader_generation
+                        && receipt.sequence < nonce.sequence
+                        && receipt.monotonic_ns <= nonce.monotonic_ns
+                        && nonce.sequence < child.sequence
+                        && nonce.monotonic_ns <= child.monotonic_ns
+                });
             let Some(parent_nonce) = candidates.next() else {
                 continue;
             };
-            if candidates.next().is_some() || nonce_counts.get(&parent_nonce.nonce) != Some(&2) {
+            let Some(nonce_pair) = nonce_indexes[i].get(&parent_nonce.nonce) else {
+                continue;
+            };
+            if candidates.next().is_some() || nonce_pair.len() != 2 {
                 continue;
             }
-            let mut matches = join.nonce_observations.iter().filter(|nonce| {
+            let mut matches = nonce_pair.iter().copied().filter(|nonce| {
                 !nonce.parent
                     && nonce.nonce == parent_nonce.nonce
                     && nonce.attempt_hi == child.attempt_hi
@@ -1771,12 +1836,15 @@ fn summarize_marker_join(
                 // The staging child can run before its parent receives the
                 // handshake. A matching receipt is necessary for this
                 // correlation but does not prove it names this same child.
-                let Some(parent_receipt) = join.launch_observations.iter().find(|launch| {
-                    launch.attempt_hi == child.attempt_hi
-                        && launch.attempt_lo == child.attempt_lo
-                        && launch.ordinal == child.ordinal
-                        && launch.operation == child.operation
-                }) else {
+                let Some(parent_receipt) = launch_indexes[i]
+                    .get(&(
+                        child.attempt_hi,
+                        child.attempt_lo,
+                        child.ordinal,
+                        child.operation,
+                    ))
+                    .copied()
+                else {
                     continue;
                 };
                 let Some(fork) = join
@@ -1823,13 +1891,15 @@ fn summarize_marker_join(
                     continue;
                 }
                 let (window, _) = child_windows[i][&task][0];
-                let Some(exit) = join.lifecycle.iter().find(|item| {
-                    !item.fork
-                        && item.child_pid == child.pid
-                        && item.child_tid == child.tid
-                        && item.child_generation == child.generation
-                        && item.child_leader_generation == child.leader_generation
-                }) else {
+                let Some(exit) = exit_indexes[i]
+                    .get(&(
+                        child.pid,
+                        child.tid,
+                        child.generation,
+                        child.leader_generation,
+                    ))
+                    .copied()
+                else {
                     continue;
                 };
                 if child.sequence >= exit.sequence || child.monotonic_ns >= window.end {
@@ -2395,6 +2465,74 @@ pub(crate) fn cleanup_bounded<O: Send + 'static>(
 mod tests {
     use super::*;
     use crate::measurements::turns::{self, Turn};
+
+    #[test]
+    fn indexed_nonce_candidates_preserve_order_and_duplicates() {
+        use super::super::replay_marker::LaunchNonce;
+        let make = |sequence, parent, nonce, operation| LaunchNonce {
+            sequence,
+            parent,
+            attempt_hi: 1,
+            attempt_lo: 2,
+            ordinal: 3,
+            operation,
+            nonce,
+            generation: 1,
+            leader_generation: 1,
+            monotonic_ns: sequence,
+            pid: 42,
+            tid: 42,
+        };
+        let mut join = MarkerJoin::default();
+        for operation in 1..=4096 {
+            join.nonce_observations
+                .push(make(operation * 2, true, operation, operation));
+            join.nonce_observations
+                .push(make(operation * 2 + 1, false, operation, operation));
+        }
+        join.nonce_observations.push(make(9000, true, 12, 12));
+        let mut by_nonce = NonceIndex::new();
+        let mut by_parent = std::collections::BTreeMap::<LaunchKey, Vec<_>>::new();
+        for nonce in &join.nonce_observations {
+            by_nonce.entry(nonce.nonce).or_default().push(nonce);
+            if nonce.parent {
+                by_parent
+                    .entry((
+                        nonce.attempt_hi,
+                        nonce.attempt_lo,
+                        nonce.ordinal,
+                        nonce.operation,
+                    ))
+                    .or_default()
+                    .push(nonce);
+            }
+        }
+        for operation in 1..=4096 {
+            let key = (1, 2, 3, operation);
+            let original: Vec<_> = join
+                .nonce_observations
+                .iter()
+                .filter(|nonce| {
+                    nonce.parent
+                        && (
+                            nonce.attempt_hi,
+                            nonce.attempt_lo,
+                            nonce.ordinal,
+                            nonce.operation,
+                        ) == key
+                })
+                .collect();
+            assert_eq!(by_parent[&key], original);
+            let original: Vec<_> = join
+                .nonce_observations
+                .iter()
+                .filter(|nonce| nonce.nonce == operation)
+                .collect();
+            assert_eq!(by_nonce[&operation], original);
+        }
+        assert_eq!(by_nonce[&12].len(), 3);
+        assert_eq!(by_parent[&(1, 2, 3, 12)].len(), 2);
+    }
 
     #[test]
     fn child_launch_join_requires_exact_unique_parent_fork() {
