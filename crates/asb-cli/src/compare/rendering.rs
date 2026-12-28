@@ -2899,7 +2899,7 @@ fn render_streamed_apply_observation(value: &Value) -> String {
                     ));
                 }
                 format!(
-                    "<h5>Observed snapshot replay children</h5><p>Hooks after a child-origin marker matched to the same collector's fork and a replay apply. These are replay-helper observations, not the original agent tool; successful exec, causality and complete coverage are not established.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{child_rows}</tbody></table>"
+                    "<h5>Correlated child-origin observations</h5><p>A child-origin marker and collector-local fork are correlated with an apply and parent receipt. The receipt's namespace PID and start ticks are not reconciled with that child generation, so launch identity is unverified. These observations do not establish the original agent tool, successful exec, causality or complete coverage.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{child_rows}</tbody></table>"
                 )
             }
             Some(_) => return None,
@@ -2922,13 +2922,13 @@ fn render_streamed_apply_observation(value: &Value) -> String {
                     ));
                 }
                 format!(
-                    "<h5>Observed replay descendants</h5><p>Hooks in observed descendants of a staged replay child during its apply window. Process ancestry does not prove original agent-tool execution or causal ownership; coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+                    "<h5>Correlated descendant observations</h5><p>Hooks in observed descendants of a child correlated to an apply. The root child's launch identity is unverified; process ancestry does not prove original agent-tool execution or causal ownership, and coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
                 )
             }
             Some(_) => return None,
         };
         Some(format!(
-            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}; recorded hook loss: {hook_loss}. Matches are temporal observations, not causal ownership; coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>{child}{replay_child}{descendants}"
+            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}; recorded hook loss: {hook_loss}. Matches are temporal observations, not causal ownership; coverage is incomplete. Child and descendant diagnostic views can overlap each other and the primary assigned or unmatched counts; do not add them.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>{child}{replay_child}{descendants}"
         ))
     }
     checked(value).unwrap_or_else(|| {
@@ -4799,9 +4799,17 @@ mod tests {
         let mut replay_child = valid.clone();
         replay_child["preexec_launch"] = serde_json::json!({"status":"partial",
             "scope":"<script>untrusted</script>","assigned":[{"turn":1,"hook":7,"count":1}]});
+        replay_child["direct_child_temporal"] = serde_json::json!({"status":"partial",
+            "assigned":[{"turn":1,"hook":7,"count":1}]});
+        replay_child["replay_descendants"] = serde_json::json!({"status":"partial",
+            "assigned":[{"turn":1,"hook":7,"count":1}]});
         let html = render_streamed_apply_observation(&replay_child);
-        assert!(html.contains("Observed snapshot replay children"));
-        assert!(html.contains("not the original agent tool"));
+        assert!(html.contains("Correlated child-origin observations"));
+        assert!(html.contains("namespace PID and start ticks are not reconciled"));
+        assert!(html.contains("launch identity is unverified"));
+        assert!(html.contains("The root child's launch identity is unverified"));
+        assert!(html.contains("diagnostic views can overlap each other"));
+        assert!(html.contains("primary assigned or unmatched counts; do not add them"));
         assert!(html.contains("<td>1</td><td>7</td><td>1</td>"));
         assert!(!html.contains("<script>"));
         let mut lost_hooks = valid.clone();

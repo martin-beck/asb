@@ -1,5 +1,11 @@
 # Development
 
+Run the focused `replay_child_marker_is_bound_to_fork_turn_and_loss_free_collector`,
+`replay_descendants_require_complete_ordered_generation_chain`, and
+`streamed_replay_apply_report_checks_counts_and_does_not_render_untrusted_text`
+tests for supervisor child and descendant diagnostics. Their launch identity
+is unverified and their counts overlap primary and other diagnostic views.
+
 Run the `test_snapshot_sync_preexec` Python tests and the focused
 `launch_requires_live_matching_operation_and_generation` Rust test for the
 optional supervisor sync pre-exec observation. Collector records remain
