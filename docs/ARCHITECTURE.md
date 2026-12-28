@@ -11,8 +11,8 @@ exit records are unavailable. Neither stream exports individual exec events.
 Loss, reconciliation, live-attach, and drainage qualifications remain attached.
 Attempt, boot, PID namespace and capture identities are not bound: this sample
 must not be used for attribution, ancestry or cross-run joins. Report loading
-discards it because it is not independently reconciled against the raw capture.
-New Landlock samples carry an unverified capture receipt with the stopped
+discards AppArmor and legacy Landlock samples because they are not independently
+reconciled against the raw capture. New Landlock samples carry an unverified capture receipt with the stopped
 stream digest, length and target. Report loading can independently compare the
 sample with the retained stream and reports only a consistency status. This
 does not identify the capture owner, boot, namespace or attempt, authenticate
