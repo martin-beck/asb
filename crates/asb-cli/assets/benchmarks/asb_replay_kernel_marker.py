@@ -22,8 +22,8 @@ _RECEIPT_LIMIT = 8192
 
 
 def optional_receipt_pair():
-    """Independent packet transport; caller retains ownership of both ends."""
-    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    """Independent framed stream; caller retains ownership of both ends."""
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     left.setblocking(False)
     right.setblocking(False)
     return left, right
@@ -59,8 +59,8 @@ def receive_receipt_descriptor(channel, deadline):
         except BaseException:
             os.close(descriptor);raise
         try:
-            if candidate.family != socket.AF_UNIX or candidate.getsockopt(socket.SOL_SOCKET,socket.SO_TYPE) != socket.SOCK_SEQPACKET:
-                raise ValueError('receipt descriptor is not a Unix packet socket')
+            if candidate.family != socket.AF_UNIX or candidate.getsockopt(socket.SOL_SOCKET,socket.SO_TYPE) != socket.SOCK_STREAM:
+                raise ValueError('receipt descriptor is not a Unix stream socket')
             candidate.setblocking(False)
             return candidate
         except BaseException:
@@ -70,7 +70,7 @@ def receive_receipt_descriptor(channel, deadline):
 
 
 class ApplyReceiptSender:
-    """Best-effort packets. No packet or terminal frame proves completeness."""
+    """Best-effort frames. No frame or terminal proves completeness."""
     def __init__(self, channel, limit=_RECEIPT_LIMIT):
         if type(limit) is not int or not 0 <= limit <= _RECEIPT_LIMIT:raise ValueError('invalid receipt limit')
         self.channel=channel;self.limit=limit;self.sequence=0;self.dropped=0;self.closed=False
@@ -88,8 +88,9 @@ class ApplyReceiptSender:
         if self.sequence > self.limit:self.dropped+=1;return
         frame=f'E {self.sequence} {phase} {sequence} {ordinal if ordinal is not None else "-"} {outcome or "-"}\n'.encode('ascii')
         try:
-            if self.channel.send(frame,socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) != len(frame):self.dropped+=1
-        except OSError:self.dropped+=1
+            if self.channel.send(frame,socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) != len(frame):
+                self.dropped+=1;self.abort()
+        except OSError:self.dropped+=1;self.abort()
 
     def finish(self):
         if self.closed:return
@@ -134,6 +135,15 @@ class _ApplyReceiptParser:
         if end:self.terminal=(int(end.group(1)),int(end.group(2)))
         else:self.invalid=True
 
+    def feed(self, buffer, data):
+        buffer.extend(data)
+        while b'\n' in buffer and not self.invalid:
+            end=buffer.index(b'\n')+1
+            if end > 256:self.invalid=True;buffer.clear();return
+            self.packet(bytes(buffer[:end]),0);del buffer[:end]
+        if len(buffer) > 256:self.invalid=True
+        if self.invalid:buffer.clear()
+
     def result(self):
         complete=not self.invalid and self.eof and self.terminal == (self.previous,0) and not self.active
         return {'schema_version':1,'status':'observed-unverified' if complete else 'unavailable',
@@ -145,13 +155,16 @@ class _ApplyReceiptParser:
 
 
 def receive_apply_receipt(channel, *, limit=_RECEIPT_LIMIT):
-    """Read available packets without waiting; absent end, loss or errors are unavailable."""
-    parser=_ApplyReceiptParser(limit)
+    """Read available frames without waiting; absent end, loss or errors are unavailable."""
+    parser=_ApplyReceiptParser(limit);buffer=bytearray()
     while not parser.eof and not parser.invalid:
-        try:frame,_,flags,_=channel.recvmsg(256,0,socket.MSG_DONTWAIT)
+        try:frame=channel.recv(4096,socket.MSG_DONTWAIT)
         except BlockingIOError:break
         except OSError:parser.invalid=True;break
-        parser.packet(frame,flags)
+        if not frame:
+            if buffer:parser.invalid=True
+            parser.packet(frame,0)
+        else:parser.feed(buffer,frame)
     return parser.result()
 
 
@@ -164,19 +177,26 @@ class ApplyReceiptCollector:
         self.thread.start()
 
     def _run(self):
+        terminal_deadline=None;buffer=bytearray()
         try:
             while not self.stop.is_set() and not self.parser.invalid and not self.parser.eof:
+                if terminal_deadline is not None:
+                    import time
+                    if time.monotonic() >= terminal_deadline:self.parser.invalid=True;break
                 ready,_,_=select.select([self.channel],[],[],.05)
                 if not ready:continue
-                try:frame,_,flags,_=self.channel.recvmsg(256,0,socket.MSG_DONTWAIT)
+                try:frame=self.channel.recv(4096,socket.MSG_DONTWAIT)
                 except BlockingIOError:continue
                 if self.stop.is_set():break
-                self.parser.packet(frame,flags)
+                if not frame:
+                    if buffer:self.parser.invalid=True
+                    self.parser.packet(frame,0)
+                else:self.parser.feed(buffer,frame)
                 if self.parser.terminal is not None and not self.parser.invalid:
                     # The sender has finished producing packets; bound the EOF
                     # wait even if a duplicate writer descriptor is held open.
-                    ready,_,_=select.select([self.channel],[],[],.25)
-                    if not ready:self.parser.invalid=True
+                    import time
+                    terminal_deadline=time.monotonic()+.25
         except Exception:self.parser.invalid=True
         finally:
             if self.stop.is_set():self.parser.invalid=True
@@ -454,12 +474,21 @@ def supervisor_handshake(channel, deadline, receipt_sink=None):
         _send_frame(channel, f'MARKER:{info.st_dev}:{info.st_ino}:{os.getpid()}\n'.encode('ascii'), deadline)
         request = read_control_frame(channel, deadline).decode('ascii')
         if re.fullmatch(r'RECEIPT:[0-9a-f]{32}\n', request):
-            receipt=receive_receipt_descriptor(channel,deadline)
             attempt=bytes.fromhex(request[8:40])
+            marker=ReplayKernelMarker(fd,attempt) if any(attempt) else None
+            receipt=None
             try:
-                marker=ReplayKernelMarker(fd,attempt) if any(attempt) else None
+                try:receipt=receive_receipt_descriptor(channel,deadline)
+                except Exception:
+                    try:_send_frame(channel,b'RECEIPT-NO\n',deadline)
+                    except Exception:pass
+                    return marker
+                accepted=False
                 if marker is not None and receipt_sink is not None:
-                    receipt_sink.append(ApplyReceiptSender(receipt));receipt=None
+                    try:receipt_sink.append(ApplyReceiptSender(receipt));receipt=None;accepted=True
+                    except Exception:pass
+                try:_send_frame(channel,b'RECEIPT-OK\n' if accepted else b'RECEIPT-NO\n',deadline)
+                except Exception:pass
                 return marker
             finally:
                 if receipt is not None:receipt.close()
@@ -494,13 +523,17 @@ def controller_handshake(frame, fd, channel, deadline, *, attempt=None, observer
     try:
         if enabled and receipt_descriptor is not None:
             _send_frame(channel,b'RECEIPT:'+attempt.hex().encode('ascii')+b'\n',deadline)
-            send_receipt_descriptor(channel,receipt_descriptor,deadline)
+            try:
+                send_receipt_descriptor(channel,receipt_descriptor,deadline)
+                marker_acknowledged=read_control_frame(channel,deadline) in (b'RECEIPT-OK\n',b'RECEIPT-NO\n')
+            except Exception:marker_acknowledged=False
         else:
             _send_frame(channel, b'ENABLE:' + attempt.hex().encode('ascii') + b'\n' if enabled else b'DISABLE\n', deadline)
     except Exception:
         try:channel.shutdown(socket.SHUT_RDWR)
         except OSError:pass
         raise
+    if enabled and receipt_descriptor is not None and not marker_acknowledged:enabled=False
     return {'status':status,'kernel_observer':'attached-unqualified' if enabled else 'unavailable',
             'causal_attribution':False}
 
