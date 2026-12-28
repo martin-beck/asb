@@ -539,6 +539,25 @@ struct PrivateArtifactIdentities {
 }
 
 impl PrivateArtifactIdentities {
+    fn contains_opened(&self, file: &fs::File) -> std::io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = file.metadata()?;
+            Ok(self.inodes.contains(&(metadata.dev(), metadata.ino())))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            if self.paths.is_empty() {
+                Ok(false)
+            } else {
+                Err(std::io::Error::other(
+                    "private artifact identity unavailable",
+                ))
+            }
+        }
+    }
     fn contains(&self, path: &Path) -> std::io::Result<bool> {
         let physical = path.canonicalize()?;
         if self.paths.contains(&physical) {

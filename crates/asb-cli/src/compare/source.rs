@@ -187,6 +187,15 @@ fn read_text_limit_with_policy(
     limit: u64,
     nofollow: bool,
 ) -> Result<String, Error> {
+    read_text_checked(path, kind, limit, nofollow, None)
+}
+fn read_text_checked(
+    path: &Path,
+    kind: &str,
+    limit: u64,
+    nofollow: bool,
+    private: Option<&super::PrivateArtifactIdentities>,
+) -> Result<String, Error> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -199,6 +208,15 @@ fn read_text_limit_with_policy(
     let file = options
         .open(path)
         .map_err(|error| Error::Input(format!("cannot read {kind} {}: {error}", path.display())))?;
+    if let Some(private) = private {
+        if private.contains_opened(&file).map_err(|error| {
+            Error::Input(format!("cannot inspect measurement identity: {error}"))
+        })? {
+            return Err(Error::Input(
+                "private measurement artifact cannot be parsed".into(),
+            ));
+        }
+    }
     let metadata = file.metadata().map_err(|error| {
         Error::Input(format!("cannot inspect {kind} {}: {error}", path.display()))
     })?;
@@ -3252,26 +3270,27 @@ fn load_collectors_inner(
         {
             continue;
         }
-        if private_identities
+        let private = private_identities
             .as_ref()
-            .expect("measured collector files have private identities")
-            .contains(&file)
-            .map_err(|error| {
-                Error::Input(format!("cannot inspect measurement identity: {error}"))
-            })?
-        {
+            .expect("measured collector files have private identities");
+        if private.contains(&file).map_err(|error| {
+            Error::Input(format!("cannot inspect measurement identity: {error}"))
+        })? {
             continue;
         }
+        #[cfg(test)]
+        super::pipeline_tests::before_collector_open(&file);
         let name = file
             .file_stem()
             .and_then(|value| value.to_str())
             .unwrap_or("collector");
         if matches!(name, "agent-sessions" | "callback-window-evidence") {
-            let value = read_text_limit_with_policy(
+            let value = read_text_checked(
                 &file,
                 "optional session timeline",
                 crate::measurements::callback_windows::Evidence::MAX_BYTES as u64,
                 true,
+                Some(private),
             )
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok());
@@ -3287,11 +3306,12 @@ fn load_collectors_inner(
                 | "apparmor-supervisor-session-temporal"
                 | "landlock-supervisor-session-temporal"
         ) {
-            let value = read_text_limit_with_policy(
+            let value = read_text_checked(
                 &file,
                 "optional session temporal evidence",
                 1024 * 1024,
                 true,
+                Some(private),
             )
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -3321,7 +3341,7 @@ fn load_collectors_inner(
             } else {
                 MAX_BYTES
             };
-            let text = read_text_limit_with_policy(&file, "measurement file", limit, true)?;
+            let text = read_text_checked(&file, "measurement file", limit, true, Some(private))?;
             snapshot_sizes.insert(name.to_owned(), text.len());
             let value = serde_json::from_str(&text).map_err(|error| {
                 Error::Input(format!(
@@ -3333,7 +3353,17 @@ fn load_collectors_inner(
                 .map_err(|error| Error::Input(error.into()))?;
             value
         } else {
-            read_json(&file)?
+            let text =
+                read_text_checked(&file, "measurement file", MAX_BYTES, false, Some(private))?;
+            let value = serde_json::from_str(&text).map_err(|error| {
+                Error::Input(format!(
+                    "invalid measurement JSON {}: {error}",
+                    file.display()
+                ))
+            })?;
+            crate::process_termination::recorded(&value)
+                .map_err(|error| Error::Input(error.into()))?;
+            value
         };
         documents.insert(name.to_owned(), collector.clone());
         if name == "apparmor-analysis" {

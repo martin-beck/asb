@@ -5,6 +5,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 type ReadHook = Box<dyn FnOnce(&fs::File, &Path)>;
 thread_local! { static READ_HOOK: std::cell::RefCell<Option<ReadHook>>=const {std::cell::RefCell::new(None)}; }
+thread_local! { static BEFORE_COLLECTOR_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> = const {std::cell::RefCell::new(None)}; }
 thread_local! {static FAIL_SYNC: std::cell::Cell<bool>=const {std::cell::Cell::new(false)};}
 pub(super) fn fail_post_commit_sync() -> bool {
     FAIL_SYNC.get()
@@ -13,6 +14,35 @@ pub(super) fn after_open(file: &fs::File, path: &Path) {
     if let Some(hook) = READ_HOOK.take() {
         hook(file, path);
     }
+}
+pub(super) fn before_collector_open(path: &Path) {
+    if let Some(hook) = BEFORE_COLLECTOR_OPEN.take() {
+        hook(path);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn private_collector_replacement_between_check_and_open_is_rejected() {
+    let fixture = Fixture::new();
+    let private = fixture.write(
+        "measurements/opencode-tool-hook-diagnostic-owned/diagnostic.json",
+        r#"{"clock_domain":"private-clock"}"#,
+    );
+    let public = fixture.write("measurements/arm-platform.json", r#"{"status":"public"}"#);
+    BEFORE_COLLECTOR_OPEN.set(Some(Box::new(move |path| {
+        assert_eq!(path, public);
+        fs::remove_file(path).unwrap();
+        fs::hard_link(private, path).unwrap();
+    })));
+    let error =
+        source::load_collectors(&fixture.0.join("measurements"), true, &mut BTreeMap::new())
+            .unwrap_err()
+            .to_string();
+    assert!(
+        error.contains("private measurement artifact cannot be parsed"),
+        "{error}"
+    );
 }
 struct Fixture(PathBuf);
 impl Fixture {
