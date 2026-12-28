@@ -2732,6 +2732,35 @@ class SnapshotServiceTest(unittest.TestCase):
                 applier(2)
             self.assertEqual(applier.previous,2)
 
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
+    def test_snapshot_sync_retained_pipe_writer_preserves_result_without_waiting(self):
+        # A separate holder duplicates the same writer a faulty descendant
+        # could retain, but stays under the test's explicit cleanup control.
+        original_pipe=os.pipe2
+        for missing in (True,False):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+                root=Path(directory);store=root/'store';workspace=root/'workspace'
+                workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+                (store/'snapshot-00000002').mkdir()
+                command=[str(root/'missing')] if missing else [sys.executable,'-c','exit(9)']
+                applier=SnapshotApplier(store,workspace,command)
+                applier.launch_context='pi-1';applier.launch_marker=lambda *_:None
+                holders=[]
+                def retained_writer(flags):
+                    read_fd,write_fd=original_pipe(flags)
+                    holders.append(os.dup(write_fd))
+                    return read_fd,write_fd
+                try:
+                    start=time.monotonic()
+                    with patch('asb_snapshot_service.os.pipe2',side_effect=retained_writer):
+                        expected='could not start \\(errno 2\\)' if missing else 'exited with status 9'
+                        with self.assertRaisesRegex(RuntimeError,expected):applier(2)
+                    self.assertLess(time.monotonic()-start,5)
+                    self.assertEqual(applier.previous,1)
+                    self.assertEqual(len(holders),1)
+                finally:
+                    for fd in holders:os.close(fd)
+
     def test_replay_apply_witness_orders_overlapping_markers(self):
         witness=ReplayApplyWitness();waiting=threading.Event()
         service=SnapshotReplay([('pi-4',2),('pi-1',3)],lambda _:None,witness=witness)
