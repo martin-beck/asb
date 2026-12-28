@@ -668,6 +668,134 @@ pub(crate) struct SessionCounter {
     process: ProcessObservations,
 }
 
+pub(crate) const PHASE_NAMES: [&str; 10] = [
+    "turn",
+    "inter-turn",
+    "before-first-turn",
+    "after-last-turn",
+    "startup",
+    "teardown",
+    "boundary-crossing",
+    "outside-execution",
+    "session-uncertain",
+    "unknown",
+];
+
+/// A primary-turn phase is an accounting context, not a causal or task owner.
+pub(crate) struct PhaseTaskCounter {
+    timeline: super::turns::ContextTimeline,
+    domain: String,
+    sessions: WindowIndex<TurnId>,
+    incomplete_sessions: bool,
+    observed: u64,
+    phases: [u64; PHASE_NAMES.len()],
+    generations: BTreeMap<ProcessGeneration, [u64; PHASE_NAMES.len()]>,
+    unknown_identity: u64,
+    unretained: u64,
+    overflowed: bool,
+}
+
+impl PhaseTaskCounter {
+    pub(crate) fn new(
+        boundaries: &super::turns::Boundaries,
+        sessions: &super::turns::SessionTimeline,
+        execution: Option<&super::turns::EdgeAttributionEnvelope>,
+    ) -> Option<Self> {
+        let windows = sessions.observed_temporal_windows(boundaries).ok()?;
+        if windows.len() > MAX_WINDOWS {
+            return None;
+        }
+        Some(Self {
+            timeline: super::turns::ContextTimeline::new(boundaries, execution.cloned())?,
+            domain: boundaries.clock_domain.clone(),
+            sessions: WindowIndex::new(windows.into_iter().map(|w| (w.interval, w.id)).collect()),
+            incomplete_sessions: sessions.incomplete_sessions(),
+            observed: 0,
+            phases: [0; PHASE_NAMES.len()],
+            generations: BTreeMap::new(),
+            unknown_identity: 0,
+            unretained: 0,
+            overflowed: false,
+        })
+    }
+
+    pub(crate) fn observe(&mut self, start: Option<u64>, end: Option<u64>, task: Option<Task>) {
+        let phase = start
+            .zip(end)
+            .filter(|(start, end)| *start > 0 && start < end)
+            .map(|(start, end)| {
+                let context = self.timeline.classify(&self.domain, start, end);
+                let session = self.sessions.classify(Interval { start, end });
+                if self.incomplete_sessions
+                    || matches!(
+                        session,
+                        Association::Unattributed(Unattributed::OverlappingWindows)
+                    )
+                {
+                    "session-uncertain"
+                } else if matches!(session, Association::Unattributed(Unattributed::Boundary)) {
+                    "boundary-crossing"
+                } else if matches!(session, Association::Associated(id) if id.session != 1) {
+                    "session-uncertain"
+                } else {
+                    match context.phase {
+                        "execution-boundary-crossing" => "boundary-crossing",
+                        name if PHASE_NAMES.contains(&name) => name,
+                        _ => "unknown",
+                    }
+                }
+            })
+            .unwrap_or("unknown");
+        let index = PHASE_NAMES
+            .iter()
+            .position(|name| *name == phase)
+            .unwrap_or(PHASE_NAMES.len() - 1);
+        let Some(observed) = self.observed.checked_add(1) else {
+            self.overflowed = true;
+            return;
+        };
+        self.observed = observed;
+        self.phases[index] += 1;
+        let Some(task) = task.filter(|task| task.valid()) else {
+            self.unknown_identity += 1;
+            return;
+        };
+        let key = ProcessGeneration {
+            pid: task.tgid,
+            start_boottime_ns: task.leader_start_boottime_ns,
+        };
+        if !self.generations.contains_key(&key) && self.generations.len() >= MAX_PROCESS_GENERATIONS
+        {
+            self.unretained += 1;
+            return;
+        }
+        let counts = self
+            .generations
+            .entry(key)
+            .or_insert([0; PHASE_NAMES.len()]);
+        counts[index] += 1;
+    }
+
+    pub(crate) fn document(&self) -> serde_json::Value {
+        if self.overflowed {
+            return serde_json::json!({"schema_version":1,"status":"unavailable",
+                "reason":"phase accounting overflow"});
+        }
+        let phases = |counts: &[u64; PHASE_NAMES.len()]| -> BTreeMap<&str, u64> {
+            PHASE_NAMES.into_iter().zip(*counts).collect()
+        };
+        let rows: Vec<_> = self.generations.iter().map(|(key, counts)| serde_json::json!({
+            "pid":key.pid, "process_start_boottime_ns":key.start_boottime_ns, "phases":phases(counts)
+        })).collect();
+        serde_json::json!({"schema_version":1,"status":"temporal-accounting",
+            "scope":"retained primary-session phase context by observed process generation; not causal ownership",
+            "causal_ownership":"unknown", "session_scope":"primary-session",
+            "incomplete_sessions":self.incomplete_sessions, "observed":self.observed,
+            "phases":phases(&self.phases), "unknown_identity":self.unknown_identity,
+            "unretained_generation_events":self.unretained, "generations":rows})
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct ProcessGeneration {
     pid: u32,
@@ -1194,6 +1322,123 @@ mod tests {
         assert_eq!(process["generations"][0]["outside_observed_windows"], 1);
         assert_eq!(process["generations"][0]["other_or_unretained"], 1);
         assert_eq!(process["unknown_identity"], 1);
+    }
+
+    #[test]
+    fn phase_task_accounting_reconciles_temporal_intervals_and_generations() {
+        let boundaries: super::super::turns::Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":2,"total_turns":2,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20},{"index":2,"start_ns":30,"end_ns":40}]
+        })).unwrap();
+        let sessions = super::super::turns::SessionTimeline::pi_root(&boundaries);
+        let mut phases = PhaseTaskCounter::new(&boundaries, &sessions, None).unwrap();
+        let first = Task::from_parts(7, 7, 1, 1).unwrap();
+        let reused = Task::from_parts(7, 7, 2, 2).unwrap();
+        for (start, end, task) in [
+            (Some(1), Some(2), Some(first)),
+            (Some(11), Some(12), Some(first)),
+            (Some(20), Some(21), Some(first)),
+            (Some(22), Some(23), Some(reused)),
+            (Some(41), Some(42), Some(reused)),
+            (None, None, None),
+        ] {
+            phases.observe(start, end, task);
+        }
+        let doc = phases.document();
+        assert_eq!(doc["observed"], 6);
+        assert_eq!(doc["phases"]["before-first-turn"], 1);
+        assert_eq!(doc["phases"]["turn"], 1);
+        assert_eq!(doc["phases"]["boundary-crossing"], 1);
+        assert_eq!(doc["phases"]["inter-turn"], 1);
+        assert_eq!(doc["phases"]["after-last-turn"], 1);
+        assert_eq!(doc["phases"]["unknown"], 1);
+        assert_eq!(doc["unknown_identity"], 1);
+        assert_eq!(doc["generations"].as_array().unwrap().len(), 2);
+        assert_eq!(doc["causal_ownership"], "unknown");
+        phases.observed = u64::MAX;
+        phases.observe(Some(11), Some(12), Some(first));
+        assert_eq!(phases.document()["status"], "unavailable");
+    }
+
+    #[test]
+    fn phase_task_accounting_bounds_generations_and_preserves_incomplete_uncertainty() {
+        let boundaries: super::super::turns::Boundaries =
+            serde_json::from_value(serde_json::json!({
+                "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+                "completed":true,"turn_end_events":1,"total_turns":1,
+                "turns":[{"index":1,"start_ns":10,"end_ns":20}]
+            }))
+            .unwrap();
+        let sessions: super::super::turns::SessionTimeline = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"source":"pi-extension-turn-end-v1","clock":"CLOCK_MONOTONIC",
+            "clock_domain":"a".repeat(64),"sessions":[
+                {"id":1,"parent":null,"completed":true,"turns":[{"index":1,"start_ns":10,"end_ns":20}]},
+                {"id":2,"parent":1,"completed":false,"turns":[]}
+            ]
+        })).unwrap();
+        let mut phases = PhaseTaskCounter::new(&boundaries, &sessions, None).unwrap();
+        for pid in 1..=MAX_PROCESS_GENERATIONS as u32 + 1 {
+            phases.observe(Some(11), Some(12), Task::from_parts(pid, pid, 1, 1));
+        }
+        let doc = phases.document();
+        assert_eq!(
+            doc["phases"]["session-uncertain"],
+            MAX_PROCESS_GENERATIONS + 1
+        );
+        assert_eq!(
+            doc["generations"].as_array().unwrap().len(),
+            MAX_PROCESS_GENERATIONS
+        );
+        assert_eq!(doc["unretained_generation_events"], 1);
+    }
+
+    #[test]
+    fn phase_task_accounting_keeps_delegation_and_execution_edges_distinct() {
+        let boundaries: super::super::turns::Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":2,"total_turns":2,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20},{"index":2,"start_ns":30,"end_ns":40}]
+        })).unwrap();
+        let sessions: super::super::turns::SessionTimeline = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"source":"opencode-step-finish-v1","clock":"CLOCK_MONOTONIC",
+            "clock_domain":"a".repeat(64),"sessions":[
+                {"id":1,"parent":null,"completed":true,"turns":[
+                    {"index":1,"start_ns":10,"end_ns":20},{"index":2,"start_ns":30,"end_ns":40}]},
+                {"id":2,"parent":1,"completed":true,"turns":[
+                    {"index":1,"start_ns":12,"end_ns":16},{"index":2,"start_ns":22,"end_ns":25}]}
+            ]
+        })).unwrap();
+        let execution = super::super::turns::EdgeAttributionEnvelope {
+            source: "asb-controller-execution-phase-v1".into(),
+            start_ns: 5,
+            end_ns: 50,
+        };
+        let mut phases = PhaseTaskCounter::new(&boundaries, &sessions, Some(&execution)).unwrap();
+        let task = Task::from_parts(7, 7, 1, 1);
+        for (start, end) in [
+            (1, 2),
+            (4, 6),
+            (6, 7),
+            (13, 14),
+            (17, 18),
+            (23, 24),
+            (26, 27),
+            (41, 42),
+            (51, 52),
+        ] {
+            phases.observe(Some(start), Some(end), task);
+        }
+        let doc = phases.document();
+        assert_eq!(doc["observed"], 9);
+        assert_eq!(doc["phases"]["outside-execution"], 2);
+        assert_eq!(doc["phases"]["boundary-crossing"], 1);
+        assert_eq!(doc["phases"]["startup"], 1);
+        assert_eq!(doc["phases"]["session-uncertain"], 2);
+        assert_eq!(doc["phases"]["turn"], 1);
+        assert_eq!(doc["phases"]["inter-turn"], 1);
+        assert_eq!(doc["phases"]["teardown"], 1);
+        assert_eq!(doc["causal_ownership"], "unknown");
     }
 
     fn random(seed: &mut u64) -> u64 {

@@ -1746,6 +1746,10 @@ fn drop_process_summaries_when_oversized(record: &mut serde_json::Value) {
                 summary["process_lifecycle"] = serde_json::json!({"schema_version":1,
                     "status":"unavailable","reason":"process summary size limit exceeded"});
             }
+            if summary.get("phase_task_accounting").is_some() {
+                summary["phase_task_accounting"] = serde_json::json!({"schema_version":1,
+                    "status":"unavailable","reason":"process summary size limit exceeded"});
+            }
         }
     }
 }
@@ -1755,7 +1759,7 @@ fn drop_process_summaries_when_oversized(record: &mut serde_json::Value) {
 fn oversized_process_summary_preserves_existing_temporal_evidence() {
     let mut record = serde_json::json!({"agent_temporal_observations":{"apparmor":{
         "observed":1,"process_generations":{"data":"x".repeat(1024 * 1024)},
-        "process_lifecycle":{"records":[1]}}}});
+        "process_lifecycle":{"records":[1]},"phase_task_accounting":{"observed":1}}}});
     drop_process_summaries_when_oversized(&mut record);
     assert_eq!(
         record["agent_temporal_observations"]["apparmor"]["observed"],
@@ -1767,6 +1771,10 @@ fn oversized_process_summary_preserves_existing_temporal_evidence() {
     );
     assert_eq!(
         record["agent_temporal_observations"]["apparmor"]["process_lifecycle"]["status"],
+        "unavailable"
+    );
+    assert_eq!(
+        record["agent_temporal_observations"]["apparmor"]["phase_task_accounting"]["status"],
         "unavailable"
     );
     let mut small = serde_json::json!({"agent_temporal_observations":{"landlock":{

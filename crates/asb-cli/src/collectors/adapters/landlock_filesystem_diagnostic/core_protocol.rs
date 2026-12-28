@@ -2121,11 +2121,17 @@ mod tests {
                 Some(&crate::measurements::callback_windows::fixture_projection(
                     10, 40,
                 )),
+                None,
             )
             .unwrap()
             .unwrap();
         let output = job().unwrap();
         assert_eq!(output["observed"], 1);
+        assert_eq!(output["phase_task_accounting"]["observed"], 1);
+        assert_eq!(
+            output["phase_task_accounting"]["causal_ownership"],
+            "unknown"
+        );
         assert_eq!(output["process_generations"]["unknown_identity"], 1);
         assert_eq!(output["process_generations"]["causal_ownership"], "unknown");
         assert_eq!(output["process_lifecycle"]["status"], "unavailable");
@@ -2146,7 +2152,14 @@ mod tests {
             .borrow_mut()
             .capture_summary = None;
         let job = super::super::CORE_ADAPTER
-            .session_temporal_job(&mut session, &boundaries, Some(&sessions), "second", None)
+            .session_temporal_job(
+                &mut session,
+                &boundaries,
+                Some(&sessions),
+                "second",
+                None,
+                None,
+            )
             .unwrap()
             .unwrap();
         assert!(job().is_err());
@@ -2206,7 +2219,14 @@ mod tests {
         }
         let sessions = crate::measurements::turns::SessionTimeline::pi_root(&boundaries);
         let output = super::super::CORE_ADAPTER
-            .session_temporal_job(&mut session, &boundaries, Some(&sessions), "first", None)
+            .session_temporal_job(
+                &mut session,
+                &boundaries,
+                Some(&sessions),
+                "first",
+                None,
+                None,
+            )
             .unwrap()
             .unwrap()()
         .unwrap();
@@ -2280,7 +2300,14 @@ mod tests {
             .unwrap();
         let sessions = crate::measurements::turns::SessionTimeline::pi_root(&boundaries);
         let output = super::super::CORE_ADAPTER
-            .session_temporal_job(&mut session, &boundaries, Some(&sessions), "first", None)
+            .session_temporal_job(
+                &mut session,
+                &boundaries,
+                Some(&sessions),
+                "first",
+                None,
+                None,
+            )
             .unwrap()
             .unwrap()()
         .unwrap();
