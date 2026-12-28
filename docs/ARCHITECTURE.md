@@ -12,6 +12,11 @@ Loss, reconciliation, live-attach, and drainage qualifications remain attached.
 Attempt, boot, PID namespace and capture identities are not bound: this sample
 must not be used for attribution, ancestry or cross-run joins. Report loading
 discards it because it is not independently reconciled against the raw capture.
+New AppArmor diagnostics include a byte digest and target receipt. Report
+loading may check the bounded sample against the same opened capture used by
+page verification, then report consistency only. This does not authenticate
+capture ownership, attempt, boot or namespace, or establish attribution. The
+checks detect changes during observed reads, not all concurrent mutations.
 
 Agent-tree AppArmor and Landlock session summaries group captured hook intervals
 by the observed PID and process-start boottime generation, with per-session-turn,

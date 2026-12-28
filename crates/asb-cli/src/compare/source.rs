@@ -698,6 +698,41 @@ mod tests {
     }
 
     #[test]
+    fn apparmor_lifecycle_candidate_requires_matching_publication() {
+        let token = "current";
+        let (boundaries, timeline, _, _) =
+            crate::measurements::callback_windows::tests::report_fixture(token);
+        let sample = serde_json::json!({"schema_version":1,"status":"unverified-diagnostic"});
+        let summary = serde_json::json!({"publication":token,"incomplete_sessions":true,
+            "status":"temporal-observation","by_session_turn":[],"process_lifecycle":sample});
+        let run = serde_json::json!({"agent_temporal_schema":1,
+            "session_temporal_publication":token,"agent_temporal_timeline":timeline,
+            "agent_temporal_observations":{"apparmor":summary}});
+        let documents = BTreeMap::from([
+            ("agent-turns".into(), boundaries),
+            (
+                "turn-measurements".into(),
+                serde_json::json!({"session_temporal_publication":token}),
+            ),
+        ]);
+        let mut valid = documents.clone();
+        assert_eq!(
+            validate_session_temporal_publication(&mut valid, Some(&run)),
+            Some(sample)
+        );
+        assert_eq!(
+            valid["apparmor-session-temporal"]["process_lifecycle"]["status"],
+            "unavailable"
+        );
+        let mut stale = run.clone();
+        stale["agent_temporal_observations"]["apparmor"]["publication"] = serde_json::json!("old");
+        assert_eq!(
+            validate_session_temporal_publication(&mut documents.clone(), Some(&stale)),
+            None
+        );
+    }
+
+    #[test]
     fn callback_candidates_actual_loader_and_report_reject_private_and_stale_sources() {
         use serde_json::json;
         let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-callback-load-")
@@ -2734,7 +2769,8 @@ fn validate_historical_semantic_operations(
 fn validate_session_temporal_publication(
     documents: &mut BTreeMap<String, Value>,
     run: Option<&Value>,
-) {
+) -> Option<Value> {
+    let mut apparmor_lifecycle = None;
     let embedded = run
         .and_then(|run| run.get("agent_temporal_observations"))
         .and_then(Value::as_object);
@@ -2831,6 +2867,9 @@ fn validate_session_temporal_publication(
         if let Some(value) = documents.get_mut(name)
             && value.get("process_lifecycle").is_some()
         {
+            if name == "apparmor-session-temporal" && value["status"] == "temporal-observation" {
+                apparmor_lifecycle = value.get("process_lifecycle").cloned();
+            }
             value["process_lifecycle"] = serde_json::json!({"schema_version":1,
                 "status":"unavailable","reason":"diagnostic sample not reconciled against capture"});
         }
@@ -2864,6 +2903,7 @@ fn validate_session_temporal_publication(
                 serde_json::json!({"schema_version":1,"status":"unavailable"});
         }
     }
+    apparmor_lifecycle
 }
 
 fn discard_stale_replay_identity(run: &Value, documents: &mut BTreeMap<String, Value>) {
@@ -3292,7 +3332,8 @@ fn load_collectors_inner(
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         });
-    validate_session_temporal_publication(&mut documents, temporal_run.as_ref());
+    let apparmor_lifecycle =
+        validate_session_temporal_publication(&mut documents, temporal_run.as_ref());
     documents.remove("callback-window-evidence");
     validate_recorded_semantic_operations(&mut documents)?;
     let mut apparmor_details_verified = false;
@@ -3431,16 +3472,25 @@ fn load_collectors_inner(
                 "AppArmor detail page partition is incomplete".into(),
             ));
         }
-        let clock_verified =
-            crate::collectors::adapters::apparmor::verify_report_details_with_analysis(
+        let (clock_verified, lifecycle_matches) =
+            crate::collectors::adapters::apparmor::verify_report_details_with_lifecycle(
                 measurement_dir,
                 manifest,
                 &collector,
                 &documents,
+                apparmor_lifecycle.as_ref(),
             )
             .map_err(|reason| {
                 Error::Input(format!("AppArmor report validation failed: {reason}"))
             })?;
+        if lifecycle_matches && let Some(temporal) = documents.get_mut("apparmor-session-temporal")
+        {
+            temporal["process_lifecycle"] = serde_json::json!({"schema_version":1,
+                "status":"unverified-diagnostic","capture_consistency":"matched-retained-raw",
+                "attempt_identity":"unknown","boot_identity":"unknown","pid_namespace":"unknown",
+                "capture_identity":"unknown","join_qualification":"unavailable",
+                "roles":"unknown","causal_ownership":"unknown"});
+        }
         documents.insert(
             "apparmor-complete-event-details".into(),
             serde_json::json!({"manifest":manifest,"measurement_directory":measurement_dir,

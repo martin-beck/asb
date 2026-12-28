@@ -227,13 +227,21 @@ pub(crate) fn publish_test_details(directory: &Path, raw: &[u8]) -> serde_json::
         .manifest
 }
 
-pub(crate) fn verify_report_details_with_analysis(
+pub(crate) fn verify_report_details_with_lifecycle(
     directory: &Path,
     manifest: &serde_json::Value,
     analysis: &serde_json::Value,
     documents: &std::collections::BTreeMap<String, serde_json::Value>,
-) -> Result<bool, String> {
-    detail::verify_report_with_snapshots(directory, manifest, &hooks()?, Some(analysis), documents)
+    sample: Option<&serde_json::Value>,
+) -> Result<(bool, bool), String> {
+    detail::verify_report_with_lifecycle(
+        directory,
+        manifest,
+        &hooks()?,
+        Some(analysis),
+        documents,
+        sample,
+    )
 }
 
 pub(crate) struct AppArmorCollector;
@@ -743,6 +751,32 @@ fn lifecycle_document(stream: &protocol::Stream, attach: bool) -> serde_json::Va
     }))
 }
 
+fn lifecycle_capture_receipt(stream: &protocol::Stream) -> Option<serde_json::Value> {
+    let target = stream.target?;
+    (stream.version >= 19).then(|| {
+        serde_json::json!({"schema_version":1,
+        "collector":"apparmor","scope":"agent-tree","raw_bytes":stream.raw_bytes,
+        "raw_sha256":format!("{:x}", sha2::digest::Output::<sha2::Sha256>::from(stream.raw_sha256)),
+        "wire_version":stream.version,
+        "target":{"pid":target.pid,"start_time_ticks":target.start_ticks,
+            "attach":target.attach,"ticks_per_second":target.ticks_per_second},
+        "attempt_identity":"unknown","boot_identity":"unknown","pid_namespace":"unknown",
+        "capture_identity":"unknown"})
+    })
+}
+
+fn lifecycle_matches_stream(sample: &serde_json::Value, stream: &protocol::Stream) -> bool {
+    let Some(receipt) = lifecycle_capture_receipt(stream) else {
+        return false;
+    };
+    let Some(target) = stream.target else {
+        return false;
+    };
+    let mut expected = lifecycle_document(stream, target.attach);
+    expected["capture_receipt"] = receipt;
+    *sample == expected
+}
+
 impl CollectorAdapter for AppArmorCollector {
     fn standalone_qualifications(&self) -> Vec<crate::collectors::StandaloneQualification> {
         let release = kernel_release();
@@ -1202,7 +1236,10 @@ impl CollectorAdapter for AppArmorCollector {
             boundaries.as_ref(),
             state.root_clock.as_ref(),
         )?;
-        if detail.total != stream.total_events {
+        if detail.total != stream.total_events
+            || detail.raw_bytes != stream.raw_bytes
+            || detail.raw_sha256 != stream.raw_sha256
+        {
             return Err(
                 "AppArmor detail count does not match the validated capture; preserve raw evidence"
                     .into(),
@@ -1260,7 +1297,11 @@ impl CollectorAdapter for AppArmorCollector {
                 "AppArmor audit pages do not cover the raw capture; preserve evidence".into(),
             );
         }
-        state.lifecycle_evidence = Some(lifecycle_document(&stream, state.attach));
+        let mut lifecycle = lifecycle_document(&stream, state.attach);
+        if let Some(receipt) = lifecycle_capture_receipt(&stream) {
+            lifecycle["capture_receipt"] = receipt;
+        }
+        state.lifecycle_evidence = Some(lifecycle);
         state.forks = stream.forks;
         if let Some(counter) = counter {
             state.turn_counts = counter.observations(&inventory);
@@ -2316,6 +2357,32 @@ mod tests {
                 assert_eq!(evidence["records"][0]["child"]["tid"], 44);
                 assert_eq!(evidence["records"][1]["kind"], "exit");
                 assert_eq!(evidence["join_qualification"], "unavailable");
+                let stream =
+                    protocol::decode_reader_with_losses(&bytes[..], false, |_, _, _| Ok(()))
+                        .unwrap();
+                assert!(lifecycle_matches_stream(evidence, &stream));
+                let mut changed = evidence.clone();
+                changed["records"][0]["child"]["tid"] = serde_json::json!(999);
+                assert!(!lifecycle_matches_stream(&changed, &stream));
+                for field in [
+                    "raw_sha256",
+                    "raw_bytes",
+                    "wire_version",
+                    "attempt_identity",
+                    "boot_identity",
+                    "pid_namespace",
+                    "capture_identity",
+                ] {
+                    let mut changed = evidence.clone();
+                    changed["capture_receipt"][field] = serde_json::json!("incorrect");
+                    assert!(!lifecycle_matches_stream(&changed, &stream), "{field}");
+                }
+                let mut missing = evidence.clone();
+                missing.as_object_mut().unwrap().remove("capture_receipt");
+                assert!(!lifecycle_matches_stream(&missing, &stream));
+                let mut legacy = stream;
+                legacy.version = 18;
+                assert!(!lifecycle_matches_stream(evidence, &legacy));
             }
             drop(session);
             std::fs::remove_dir_all(dir).unwrap();

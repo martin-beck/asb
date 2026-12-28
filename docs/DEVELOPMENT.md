@@ -9,6 +9,11 @@ For shared security-collector lifecycle evidence, run the focused
 `session_temporal_publication_consumes_the_validated_capture`, and
 `oversized_process_summary_preserves_existing_temporal_evidence` tests.
 The v1 records are unverified diagnostics, not attribution or join evidence.
+AppArmor samples can carry an unverified raw-byte and target receipt; report
+loading compares the sample against the retained capture without qualifying
+attempt, boot, namespace or capture ownership. Run
+`apparmor_lifecycle_report_rejects_replaced_or_mutated_capture` and
+`apparmor_lifecycle_capture_to_session_publication` for this path.
 
 Agent-tree AppArmor and Landlock temporal summaries retain bounded process
 generation observations in the existing capture pass. Run the focused

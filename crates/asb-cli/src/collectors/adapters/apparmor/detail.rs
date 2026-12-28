@@ -92,6 +92,8 @@ fn check_page_limits(pages: usize, total_bytes: usize, next_bytes: usize) -> Res
 pub(super) struct Published {
     pub total: u64,
     pub manifest: Value,
+    pub raw_sha256: [u8; 32],
+    pub raw_bytes: u64,
 }
 
 type IntervalAttribution = (Option<u64>, &'static str, Vec<u64>, Option<(u64, u64)>);
@@ -340,6 +342,7 @@ pub(super) fn verify_report(
     verify_report_with_analysis(directory, manifest, inventory, None)
 }
 
+#[cfg(test)]
 pub(super) fn verify_report_with_analysis(
     directory: &Path,
     manifest: &Value,
@@ -361,6 +364,7 @@ pub(super) fn verify_report_with_analysis(
     verify_report_with_snapshots(directory, manifest, inventory, analysis, &documents)
 }
 
+#[cfg(test)]
 pub(super) fn verify_report_with_snapshots(
     directory: &Path,
     manifest: &Value,
@@ -368,6 +372,38 @@ pub(super) fn verify_report_with_snapshots(
     analysis: Option<&Value>,
     documents: &std::collections::BTreeMap<String, Value>,
 ) -> Result<bool, String> {
+    verify_report_with_lifecycle(directory, manifest, inventory, analysis, documents, None)
+        .map(|(clock, _)| clock)
+}
+
+pub(super) fn verify_report_with_lifecycle(
+    directory: &Path,
+    manifest: &Value,
+    inventory: &[String],
+    analysis: Option<&Value>,
+    documents: &std::collections::BTreeMap<String, Value>,
+    lifecycle_sample: Option<&Value>,
+) -> Result<(bool, bool), String> {
+    verify_report_with_lifecycle_hook(
+        directory,
+        manifest,
+        inventory,
+        analysis,
+        documents,
+        lifecycle_sample,
+        || {},
+    )
+}
+
+fn verify_report_with_lifecycle_hook(
+    directory: &Path,
+    manifest: &Value,
+    inventory: &[String],
+    analysis: Option<&Value>,
+    documents: &std::collections::BTreeMap<String, Value>,
+    lifecycle_sample: Option<&Value>,
+    before_consistency_check: impl FnOnce(),
+) -> Result<(bool, bool), String> {
     let pages = manifest["pages"]
         .as_array()
         .ok_or("AppArmor page manifest missing")?;
@@ -611,7 +647,8 @@ pub(super) fn verify_report_with_snapshots(
             }
         }
     }
-    let raw = crate::compare::open_apparmor_capture(directory)?;
+    let mut raw = crate::compare::open_apparmor_capture(directory)?;
+    let before = raw.metadata().map_err(|error| error.to_string())?;
     let mut page_index = 0usize;
     let mut position = 0usize;
     let mut entries = Vec::<Value>::new();
@@ -646,7 +683,7 @@ pub(super) fn verify_report_with_snapshots(
             return Err("AppArmor live-attach identity receipts disagree".into());
         }
     }
-    let stream = protocol::decode_reader_events_with_losses(raw, allow_losses, |event| {
+    let stream = protocol::decode_reader_events_with_losses(&mut raw, allow_losses, |event| {
         if let Some(counter) = counter.as_mut() {
             counter.observe(event.id, event.entry_ns, event.exit_ns)?;
             if counter.counts.len() > 65_536 {
@@ -1013,7 +1050,65 @@ pub(super) fn verify_report_with_snapshots(
     {
         return Err("AppArmor audit page partition differs from raw capture".into());
     }
-    Ok(independent_clock)
+    before_consistency_check();
+    let lifecycle_matches = lifecycle_sample.is_some_and(|sample| {
+        if !super::lifecycle_matches_stream(sample, &stream) {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::io::Seek;
+            use std::os::unix::fs::MetadataExt;
+            let Ok(after) = raw.metadata() else {
+                return false;
+            };
+            let Ok(current) = crate::compare::open_apparmor_capture(directory) else {
+                return false;
+            };
+            let Ok(current) = current.metadata() else {
+                return false;
+            };
+            if before.dev() != after.dev()
+                || before.ino() != after.ino()
+                || before.len() != after.len()
+                || before.modified().ok() != after.modified().ok()
+                || after.dev() != current.dev()
+                || after.ino() != current.ino()
+                || after.len() != current.len()
+                || after.modified().ok() != current.modified().ok()
+                || raw.rewind().is_err()
+            {
+                return false;
+            }
+            let Ok(replayed) =
+                protocol::decode_reader_events_with_losses(&mut raw, allow_losses, |_| Ok(()))
+            else {
+                return false;
+            };
+            let Ok(final_meta) = raw.metadata() else {
+                return false;
+            };
+            let Ok(final_path) = crate::compare::open_apparmor_capture(directory) else {
+                return false;
+            };
+            let Ok(final_path) = final_path.metadata() else {
+                return false;
+            };
+            stream.raw_sha256 == replayed.raw_sha256
+                && stream.raw_bytes == replayed.raw_bytes
+                && after.len() == final_meta.len()
+                && after.modified().ok() == final_meta.modified().ok()
+                && final_meta.dev() == final_path.dev()
+                && final_meta.ino() == final_path.ino()
+                && final_meta.len() == final_path.len()
+                && final_meta.modified().ok() == final_path.modified().ok()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    });
+    Ok((independent_clock, lifecycle_matches))
 }
 
 fn reconcile_lineage_note(
@@ -1211,6 +1306,8 @@ pub(super) fn publish(
     Ok(Published {
         total: count,
         manifest,
+        raw_sha256: stream.raw_sha256,
+        raw_bytes: stream.raw_bytes,
     })
 }
 
@@ -1583,6 +1680,87 @@ mod tests {
             },
             "candidate_rules":if partial { Value::Null } else { json!([]) }
         })
+    }
+
+    #[test]
+    fn apparmor_lifecycle_report_rejects_replaced_or_mutated_capture() {
+        let version = 19;
+        let inventory = super::super::hooks().unwrap();
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "apparmor-lifecycle-consistency-",
+        )
+        .unwrap();
+        let path = root.join("apparmor.stdout");
+        let old = root.join("apparmor.previous.stdout");
+        let bytes = receipt_test_stream(version);
+        std::fs::write(&path, &bytes).unwrap();
+        let published = publish(&root, &bytes[..], &inventory, None, None).unwrap();
+        let stream = protocol::decode_reader(&bytes[..]).unwrap();
+        let mut sample = super::super::lifecycle_document(&stream, false);
+        sample["capture_receipt"] = super::super::lifecycle_capture_receipt(&stream).unwrap();
+        let analysis = receipt_test_analysis(version, &inventory, &published.manifest);
+        let documents = std::collections::BTreeMap::new();
+        let verify = |sample: &Value| {
+            verify_report_with_lifecycle_hook(
+                &root,
+                &published.manifest,
+                &inventory,
+                Some(&analysis),
+                &documents,
+                Some(sample),
+                || {},
+            )
+        };
+        assert!(verify(&sample).unwrap().1);
+        let mut changed = sample.clone();
+        changed["capture_receipt"]["raw_sha256"] = json!("forged");
+        assert!(!verify(&changed).unwrap().1);
+        let mut missing = sample.clone();
+        missing.as_object_mut().unwrap().remove("capture_receipt");
+        assert!(!verify(&missing).unwrap().1);
+        let replaced = verify_report_with_lifecycle_hook(
+            &root,
+            &published.manifest,
+            &inventory,
+            Some(&analysis),
+            &documents,
+            Some(&sample),
+            || {
+                std::fs::rename(&path, &old).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+            },
+        )
+        .unwrap();
+        assert!(!replaced.1);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&old, &path).unwrap();
+        let changed = verify_report_with_lifecycle_hook(
+            &root,
+            &published.manifest,
+            &inventory,
+            Some(&analysis),
+            &documents,
+            Some(&sample),
+            || {
+                let mut modified = bytes.clone();
+                let last = modified.len() - 1;
+                modified[last] ^= 1;
+                std::fs::write(&path, modified).unwrap();
+            },
+        )
+        .unwrap();
+        assert!(!changed.1);
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(verify(&sample).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing", &path).unwrap();
+            assert!(verify(&sample).is_err());
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
