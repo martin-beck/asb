@@ -1,5 +1,16 @@
 # Architecture
 
+The private causal-task-attribution module is an unwired, bounded streaming
+prototype, not a collector or report feature. It requires externally qualified,
+attempt- and clock-bound ordered operation/task and explicit launch witnesses;
+fork ancestry and adapter callback timing alone cannot supply those witnesses.
+It tracks task generations and overlapping operations, fails the entire input
+stream closed on loss or invalid ordering, and requires a separately qualified
+final sequence for settlement. Associations emitted before settlement are
+provisional. It neither qualifies those inputs nor establishes actual capture
+completeness, security isolation, or causal ownership. Pi and OpenCode have no
+qualified producer connected to it.
+
 Agent-tree session summaries may contain an unverified diagnostic-only
 `process_lifecycle` v1 sample from each collector's captured stream. It retains
 the first 128 observations of each kind, grouped by kind rather than ordered,
