@@ -40,9 +40,10 @@ def main(argv):
             if acknowledged:
                 import ctypes
                 marker = ctypes.CDLL('/proc/self/fd/'+str(marker_descriptor)).asb_replay_child_marker
-                marker.argtypes = (ctypes.c_uint64,)*4
+                marker.argtypes = (ctypes.c_uint64,)*5
                 marker.restype = None
-                marker(*(int(value) for value in argv[4:8]))
+                nonce = int.from_bytes(challenge[:8], 'big') or 1
+                marker(*(int(value) for value in argv[4:8]), nonce)
         except Exception:
             pass
         finally:

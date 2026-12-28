@@ -50,6 +50,70 @@ pub(crate) struct ChildLaunch {
     pub tid: u32,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LaunchNonce {
+    pub sequence: u64,
+    pub parent: bool,
+    pub attempt_hi: u64,
+    pub attempt_lo: u64,
+    pub ordinal: u64,
+    pub operation: u64,
+    pub nonce: u64,
+    pub generation: u64,
+    pub leader_generation: u64,
+    pub monotonic_ns: u64,
+    pub pid: u32,
+    pub tid: u32,
+}
+
+pub(crate) fn decode_launch_nonce(
+    bytes: &[u8],
+    sequence: u64,
+    observed_ns: u64,
+) -> Result<LaunchNonce, String> {
+    if bytes.len() != 88 {
+        return Err("invalid replay nonce length".into());
+    }
+    let word = |offset| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    let dword = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    let parent = match word(0) {
+        0x4153_4250 => true,
+        0x4153_424e => false,
+        _ => return Err("invalid replay nonce tag".into()),
+    };
+    if word(8) != 1
+        || word(16) == 0 && word(24) == 0
+        || word(32) > 9_007_199_254_740_991
+        || word(40) == 0
+        || word(40) > 9_007_199_254_740_991
+        || word(48) == 0
+        || word(56) == 0
+        || word(64) == 0
+        || word(72) == 0
+        || word(72) > observed_ns
+        || dword(80) == 0
+        || dword(84) == 0
+        || sequence == 0
+        || dword(80) == dword(84) && word(56) != word(64)
+    {
+        return Err("invalid replay nonce payload".into());
+    }
+    Ok(LaunchNonce {
+        sequence,
+        parent,
+        attempt_hi: word(16),
+        attempt_lo: word(24),
+        ordinal: word(32),
+        operation: word(40),
+        nonce: word(48),
+        generation: word(56),
+        leader_generation: word(64),
+        monotonic_ns: word(72),
+        pid: dword(80),
+        tid: dword(84),
+    })
+}
+
 pub(crate) fn decode_child_launch(
     bytes: &[u8],
     sequence: u64,

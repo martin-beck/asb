@@ -394,6 +394,7 @@ class SnapshotApplier:
             try:
                 parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
                 challenge = os.urandom(16)
+                launch_nonce = int.from_bytes(challenge[:8], 'big') or 1
                 error_read, error_write = os.pipe2(os.O_CLOEXEC)
                 helper = Path(__file__).with_name('asb_snapshot_launch.py')
                 helper_fd = os.open(helper, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -431,7 +432,7 @@ class SnapshotApplier:
                         ticks, pidfd = witness
                         try:
                             try:
-                                marked = self.launch_marker(self.launch_context, sequence, process.pid, ticks)
+                                marked = self.launch_marker(self.launch_context, sequence, process.pid, ticks, launch_nonce)
                                 if marked is not False:
                                     parent.send(b'OK')
                             except Exception:pass
@@ -587,10 +588,10 @@ class SnapshotReplay:
             except Exception:pass
             self.kernel_marker = None
 
-    def _kernel_launch(self, alias, sequence, pid, ticks):
+    def _kernel_launch(self, alias, sequence, pid, ticks, nonce):
         if self.kernel_marker is None:return False
         try:
-            self.kernel_marker.observe_launch(alias, sequence, pid, ticks)
+            self.kernel_marker.observe_launch(alias, sequence, pid, ticks, nonce)
             return True
         except Exception:
             self.kernel_marker_failures += 1

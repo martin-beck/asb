@@ -24,6 +24,7 @@ const LIFECYCLE_VERSION: u16 = 6;
 const REPLAY_MARKER_VERSION: u16 = 7;
 const REPLAY_LAUNCH_VERSION: u16 = 8;
 const REPLAY_CHILD_VERSION: u16 = 9;
+const REPLAY_NONCE_VERSION: u16 = 10;
 const LIFECYCLE_BYTES: usize = 80;
 const HEADER_BYTES: usize = 32;
 // Keep decoded event storage bounded independently of the 64 MiB wire limit.
@@ -77,6 +78,7 @@ pub(super) enum FrameKind {
     ReplayMarker,
     ReplayLaunch,
     ReplayChild,
+    ReplayNonce,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -793,6 +795,7 @@ pub(super) fn startup_ready(bytes: &[u8]) -> Result<bool, String> {
                     | REPLAY_MARKER_VERSION
                     | REPLAY_LAUNCH_VERSION
                     | REPLAY_CHILD_VERSION
+                    | REPLAY_NONCE_VERSION
             )
             || u16_at(header, 4)? != version
             || u32_at(header, 12)? != 0
@@ -844,6 +847,7 @@ pub(super) fn startup_target(bytes: &[u8]) -> Result<TargetReceipt, String> {
                 | REPLAY_MARKER_VERSION
                 | REPLAY_LAUNCH_VERSION
                 | REPLAY_CHILD_VERSION
+                | REPLAY_NONCE_VERSION
         )
     {
         return Err("Landlock helper lacks a target identity receipt".into());
@@ -1025,6 +1029,7 @@ pub(super) fn visit_with_marker_observations<R: Read>(
         marker_event,
         |_| Ok(()),
         |_| Ok(()),
+        |_| Ok(()),
     )
 }
 
@@ -1035,6 +1040,7 @@ pub(super) fn visit_supervisor<R: Read>(
     marker_event: impl FnMut(crate::measurements::replay_marker::Marker) -> Result<(), String>,
     launch_event: impl FnMut(crate::measurements::replay_marker::Launch) -> Result<(), String>,
     child_event: impl FnMut(crate::measurements::replay_marker::ChildLaunch) -> Result<(), String>,
+    nonce_event: impl FnMut(crate::measurements::replay_marker::LaunchNonce) -> Result<(), String>,
 ) -> Result<StreamSummary, String> {
     let limit = crate::measurements::supervisor_stream::MAX_DECODED_BYTES;
     visit_with_marker_limit(
@@ -1046,6 +1052,7 @@ pub(super) fn visit_supervisor<R: Read>(
         marker_event,
         launch_event,
         child_event,
+        nonce_event,
     )
 }
 
@@ -1059,6 +1066,7 @@ fn visit_with_marker_limit<R: Read>(
     mut marker_event: impl FnMut(crate::measurements::replay_marker::Marker) -> Result<(), String>,
     mut launch_event: impl FnMut(crate::measurements::replay_marker::Launch) -> Result<(), String>,
     mut child_event: impl FnMut(crate::measurements::replay_marker::ChildLaunch) -> Result<(), String>,
+    mut nonce_event: impl FnMut(crate::measurements::replay_marker::LaunchNonce) -> Result<(), String>,
 ) -> Result<StreamSummary, String> {
     let mut consumed = 0u64;
     let mut ready = false;
@@ -1106,6 +1114,7 @@ fn visit_with_marker_limit<R: Read>(
                 | REPLAY_MARKER_VERSION
                 | REPLAY_LAUNCH_VERSION
                 | REPLAY_CHILD_VERSION
+                | REPLAY_NONCE_VERSION
         ) || version.is_some_and(|value| value != frame_version)
         {
             return Err("unknown or mixed Landlock CO-RE version".into());
@@ -1130,6 +1139,8 @@ fn visit_with_marker_limit<R: Read>(
             FrameKind::ReplayLaunch => return Err("replay launch requires Landlock v8".into()),
             FrameKind::ReplayChild if frame_version >= REPLAY_CHILD_VERSION => 80,
             FrameKind::ReplayChild => return Err("replay child requires Landlock v9".into()),
+            FrameKind::ReplayNonce if frame_version >= REPLAY_NONCE_VERSION => 88,
+            FrameKind::ReplayNonce => return Err("replay nonce requires Landlock v10".into()),
         };
         if u32_at(&header, 0)? != MAGIC || length != HEADER_BYTES + expected {
             return Err("unknown or malformed Landlock CO-RE frame".into());
@@ -1329,6 +1340,15 @@ fn visit_with_marker_limit<R: Read>(
                 }
                 child_event(child)?;
             }
+            FrameKind::ReplayNonce
+                if ready && final_receipt.is_none() && hooks.len() == EXPECTED_HOOK_RECEIPTS =>
+            {
+                nonce_event(crate::measurements::replay_marker::decode_launch_nonce(
+                    body,
+                    current_sequence,
+                    monotonic_ns,
+                )?)?;
+            }
             FrameKind::Final
                 if ready && final_receipt.is_none() && hooks.len() == EXPECTED_HOOK_RECEIPTS =>
             {
@@ -1374,7 +1394,12 @@ fn visit_with_marker_limit<R: Read>(
         replay_marker_count: marker_count,
         replay_marker_status: if !matches!(
             version,
-            Some(REPLAY_MARKER_VERSION | REPLAY_LAUNCH_VERSION | REPLAY_CHILD_VERSION)
+            Some(
+                REPLAY_MARKER_VERSION
+                    | REPLAY_LAUNCH_VERSION
+                    | REPLAY_CHILD_VERSION
+                    | REPLAY_NONCE_VERSION
+            )
         ) {
             "not-recorded"
         } else if marker_loss {
@@ -1453,6 +1478,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                     | REPLAY_MARKER_VERSION
                     | REPLAY_LAUNCH_VERSION
                     | REPLAY_CHILD_VERSION
+                    | REPLAY_NONCE_VERSION
             )
             || stream_version.is_some_and(|value| value != version)
             || !(HEADER_BYTES..=MAX_BYTES).contains(&length)
@@ -1610,6 +1636,18 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Stream, String> {
                 )?;
                 marker_validator.observe_child_launch(&child)?;
             }
+            FrameKind::ReplayNonce
+                if version >= REPLAY_NONCE_VERSION
+                    && ready
+                    && final_receipt.is_none()
+                    && hooks.len() == EXPECTED_HOOK_RECEIPTS =>
+            {
+                crate::measurements::replay_marker::decode_launch_nonce(
+                    body,
+                    current_sequence,
+                    monotonic_ns,
+                )?;
+            }
             FrameKind::Final
                 if ready
                     && final_receipt.is_none()
@@ -1683,7 +1721,8 @@ fn event_bytes(version: u16) -> usize {
         | LIFECYCLE_VERSION
         | REPLAY_MARKER_VERSION
         | REPLAY_LAUNCH_VERSION
-        | REPLAY_CHILD_VERSION => PROCESS_GENERATION_EVENT_BYTES,
+        | REPLAY_CHILD_VERSION
+        | REPLAY_NONCE_VERSION => PROCESS_GENERATION_EVENT_BYTES,
         GENERATION_VERSION => GENERATION_EVENT_BYTES,
         _ => EVENT_BYTES,
     }
@@ -1697,6 +1736,7 @@ fn process_generation(version: u16, body: &[u8]) -> Result<Option<u64>, String> 
         && version != REPLAY_MARKER_VERSION
         && version != REPLAY_LAUNCH_VERSION
         && version != REPLAY_CHILD_VERSION
+        && version != REPLAY_NONCE_VERSION
     {
         return Ok(None);
     }
@@ -1717,6 +1757,7 @@ fn final_bytes(version: u16) -> usize {
                 | REPLAY_MARKER_VERSION
                 | REPLAY_LAUNCH_VERSION
                 | REPLAY_CHILD_VERSION
+                | REPLAY_NONCE_VERSION
         )) * 8
 }
 
@@ -1729,6 +1770,7 @@ fn terminal_ring_poll(version: u16, body: &[u8]) -> Result<Option<bool>, String>
             | REPLAY_MARKER_VERSION
             | REPLAY_LAUNCH_VERSION
             | REPLAY_CHILD_VERSION
+            | REPLAY_NONCE_VERSION
     ) {
         return Ok(None);
     }
@@ -1773,6 +1815,7 @@ fn frame_kind(value: u16) -> Result<FrameKind, String> {
         6 => Ok(FrameKind::ReplayMarker),
         7 => Ok(FrameKind::ReplayLaunch),
         8 => Ok(FrameKind::ReplayChild),
+        9 => Ok(FrameKind::ReplayNonce),
         _ => Err("unknown Landlock CO-RE frame kind".into()),
     }
 }
@@ -1893,6 +1936,7 @@ mod tests {
                 Ok(())
             },
             |_| Ok(()),
+            |_| Ok(()),
         )
         .unwrap();
         assert_eq!(launches.len(), 1);
@@ -1979,12 +2023,81 @@ mod tests {
                 children.push(child);
                 Ok(())
             },
+            |_| Ok(()),
         )
         .unwrap();
         assert_eq!(
             (children[0].pid, children[0].generation),
             (99, 1_400_000_000)
         );
+    }
+
+    #[test]
+    fn replay_nonce_requires_v10_and_round_trips() {
+        for version in [REPLAY_CHILD_VERSION, REPLAY_NONCE_VERSION] {
+            let (mut bytes, _) = lifecycle_stream();
+            let mut offset = 0;
+            let final_offset = loop {
+                let length =
+                    u32::from_le_bytes(bytes[offset + 8..offset + 12].try_into().unwrap()) as usize;
+                bytes[offset + 4..offset + 6].copy_from_slice(&version.to_le_bytes());
+                if u16::from_le_bytes(bytes[offset + 6..offset + 8].try_into().unwrap()) == 3 {
+                    break offset;
+                }
+                offset += length;
+            };
+            let sequence = u64::from_le_bytes(
+                bytes[final_offset + 16..final_offset + 24]
+                    .try_into()
+                    .unwrap(),
+            );
+            let mut nonce = [0u8; 88];
+            for (index, word) in [
+                0x4153_4250u64,
+                1,
+                1,
+                2,
+                0,
+                2,
+                77,
+                1_230_000_000,
+                1_230_000_000,
+                20,
+            ]
+            .iter()
+            .enumerate()
+            {
+                nonce[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            nonce[80..84].copy_from_slice(&42u32.to_le_bytes());
+            nonce[84..88].copy_from_slice(&42u32.to_le_bytes());
+            let mut item = frame(9, 0, sequence, 21, &nonce);
+            item[4..6].copy_from_slice(&version.to_le_bytes());
+            bytes[final_offset + 16..final_offset + 24]
+                .copy_from_slice(&(sequence + 1).to_le_bytes());
+            bytes.splice(final_offset..final_offset, item);
+            let mut observed = Vec::new();
+            let result = visit_supervisor(
+                &bytes[..],
+                |_| Ok(()),
+                |_| Ok(()),
+                |_| Ok(()),
+                |_| Ok(()),
+                |_| Ok(()),
+                |item| {
+                    observed.push(item);
+                    Ok(())
+                },
+            );
+            if version == REPLAY_CHILD_VERSION {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+                assert_eq!(observed.len(), 1);
+                assert!(observed[0].parent);
+                assert_eq!(observed[0].nonce, 77);
+            }
+        }
     }
 
     #[test]
@@ -3901,6 +4014,7 @@ mod tests {
                 |_| Ok(()),
                 |_| Ok(()),
                 |_| Ok(()),
+                |_| Ok(()),
             )
         };
         assert_eq!(inspect(bytes.len()).unwrap().event_count, 10);
@@ -3912,6 +4026,7 @@ mod tests {
         assert!(
             visit_supervisor(
                 &bytes[..bytes.len() - 1],
+                |_| Ok(()),
                 |_| Ok(()),
                 |_| Ok(()),
                 |_| Ok(()),
@@ -3946,6 +4061,7 @@ mod tests {
                 observed += 1;
                 Ok(())
             },
+            |_| Ok(()),
             |_| Ok(()),
             |_| Ok(()),
             |_| Ok(()),
