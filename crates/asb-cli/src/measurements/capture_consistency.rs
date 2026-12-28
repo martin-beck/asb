@@ -188,65 +188,6 @@ impl Admission {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn receipt_matches_only_its_run_target_and_retained_capture() {
-        let target = ProcessIdentity {
-            pid: 42,
-            start_time_ticks: 123,
-        };
-        let run = serde_json::json!({"task":{"attempt_id":"attempt-1"},
-            "session_temporal_publication":"session-1"});
-        for collector in ["apparmor", "landlock"] {
-            let raw = serde_json::json!({"collector":collector,"raw_bytes":17,
-                "raw_sha256":"c".repeat(64),"target":{"pid":42,"start_time_ticks":123,
-                "attach":false,"ticks_per_second":100}});
-            let binding = serde_json::to_value(
-                Admission::fixture(target, "attempt-1", "session-1")
-                    .finish(collector, &raw)
-                    .unwrap(),
-            )
-            .unwrap();
-            assert!(matches(&binding, collector, &raw, &run));
-            let admission = serde_json::json!({"schema_version":1,"collector":collector,
-                "admission":binding["admission"]});
-            assert!(admission_matches(&admission, &binding));
-            let mut changed_admission = admission.clone();
-            changed_admission["admission"]["attempt_id"] = serde_json::json!("other");
-            assert!(!admission_matches(&changed_admission, &binding));
-            assert!(!admission_matches(&serde_json::Value::Null, &binding));
-            for pointer in [
-                "/admission/attempt_id",
-                "/admission/publication",
-                "/admission/target/start_time_ticks",
-                "/raw_bytes",
-                "/raw_sha256",
-                "/target/pid",
-                "/collector",
-                "/admission/clock_domain",
-                "/admission/pid_namespace",
-            ] {
-                let mut changed = binding.clone();
-                *changed.pointer_mut(pointer).unwrap() = serde_json::json!("bad");
-                assert!(!matches(&changed, collector, &raw, &run), "{pointer}");
-            }
-            let mut changed = run.clone();
-            changed["task"]["attempt_id"] = serde_json::json!("attempt-2");
-            assert!(!matches(&binding, collector, &raw, &changed));
-            let mut changed = raw.clone();
-            changed["raw_sha256"] = serde_json::json!("d".repeat(64));
-            assert!(!matches(&binding, collector, &changed, &run));
-            let mut extra = binding.clone();
-            extra["unexpected"] = serde_json::json!(true);
-            assert!(!matches(&extra, collector, &raw, &run));
-            assert!(!matches(&serde_json::Value::Null, collector, &raw, &run));
-        }
-    }
-}
-
 /// The caller must first reconcile the lifecycle receipt with the retained raw
 /// stream using its existing opened-handle and mutation checks.
 pub(crate) fn matches(
@@ -317,5 +258,64 @@ impl Admission {
         file.write_all(&bytes)
             .and_then(|()| file.sync_all())
             .map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receipt_matches_only_its_run_target_and_retained_capture() {
+        let target = ProcessIdentity {
+            pid: 42,
+            start_time_ticks: 123,
+        };
+        let run = serde_json::json!({"task":{"attempt_id":"attempt-1"},
+            "session_temporal_publication":"session-1"});
+        for collector in ["apparmor", "landlock"] {
+            let raw = serde_json::json!({"collector":collector,"raw_bytes":17,
+                "raw_sha256":"c".repeat(64),"target":{"pid":42,"start_time_ticks":123,
+                "attach":false,"ticks_per_second":100}});
+            let binding = serde_json::to_value(
+                Admission::fixture(target, "attempt-1", "session-1")
+                    .finish(collector, &raw)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(matches(&binding, collector, &raw, &run));
+            let admission = serde_json::json!({"schema_version":1,"collector":collector,
+                "admission":binding["admission"]});
+            assert!(admission_matches(&admission, &binding));
+            let mut changed_admission = admission.clone();
+            changed_admission["admission"]["attempt_id"] = serde_json::json!("other");
+            assert!(!admission_matches(&changed_admission, &binding));
+            assert!(!admission_matches(&serde_json::Value::Null, &binding));
+            for pointer in [
+                "/admission/attempt_id",
+                "/admission/publication",
+                "/admission/target/start_time_ticks",
+                "/raw_bytes",
+                "/raw_sha256",
+                "/target/pid",
+                "/collector",
+                "/admission/clock_domain",
+                "/admission/pid_namespace",
+            ] {
+                let mut changed = binding.clone();
+                *changed.pointer_mut(pointer).unwrap() = serde_json::json!("bad");
+                assert!(!matches(&changed, collector, &raw, &run), "{pointer}");
+            }
+            let mut changed = run.clone();
+            changed["task"]["attempt_id"] = serde_json::json!("attempt-2");
+            assert!(!matches(&binding, collector, &raw, &changed));
+            let mut changed = raw.clone();
+            changed["raw_sha256"] = serde_json::json!("d".repeat(64));
+            assert!(!matches(&binding, collector, &changed, &run));
+            let mut extra = binding.clone();
+            extra["unexpected"] = serde_json::json!(true);
+            assert!(!matches(&extra, collector, &raw, &run));
+            assert!(!matches(&serde_json::Value::Null, collector, &raw, &run));
+        }
     }
 }
