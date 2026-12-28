@@ -1,5 +1,15 @@
 # Development
 
+For shared security-collector lifecycle evidence, run the focused
+`lifecycle_evidence_distinguishes_pid_generations_and_reports_bounds`,
+`lifecycle_diagnostic_balances_high_volume_and_reports_per_kind_loss`,
+`apparmor_lifecycle_capture_to_session_publication`,
+`unreconciled_lifecycle_diagnostic_is_not_exposed_on_report_reload`,
+`session_temporal_publishes_landlock_lifecycle_evidence`,
+`session_temporal_publication_consumes_the_validated_capture`, and
+`oversized_process_summary_preserves_existing_temporal_evidence` tests.
+The v1 records are unverified diagnostics, not attribution or join evidence.
+
 Agent-tree AppArmor and Landlock temporal summaries retain bounded process
 generation observations in the existing capture pass. Run the focused
 `process_generation` and `session_temporal_publication_consumes_the_validated_capture`

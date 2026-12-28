@@ -378,6 +378,7 @@ struct State {
     turn_clock: Option<turns::KernelMonotonicClock>,
     events: Vec<protocol::Event>,
     forks: Vec<protocol::Fork>,
+    lifecycle_evidence: Option<serde_json::Value>,
     turn_counts: Vec<turns::Observation>,
     timing_partition: Option<TimingPartition>,
     audit_events: u64,
@@ -690,6 +691,56 @@ fn hooks() -> Result<Vec<String>, String> {
                 .ok_or_else(|| "AppArmor hook name missing".into())
         })
         .collect()
+}
+
+fn lifecycle_document(stream: &protocol::Stream, attach: bool) -> serde_json::Value {
+    if stream.version < 19 {
+        return serde_json::json!({"schema_version":1,"status":"unavailable",
+            "reason":"legacy capture lacks task exit records"});
+    }
+    let mut evidence = measurements::turn_attribution::LifecycleEvidence::default();
+    for fork in &stream.forks {
+        let task = |tgid, tid, ticks, generation| measurements::turn_attribution::LifecycleTask {
+            tgid,
+            tid,
+            start_ticks: ticks,
+            task_start_boottime_ns: generation,
+            process_start_boottime_ns: (tgid == tid).then_some(generation).flatten(),
+        };
+        evidence.observe(measurements::turn_attribution::LifecycleRecord::Fork {
+            parent: task(
+                fork.parent_tgid,
+                fork.parent_tid,
+                fork.parent_start_ticks,
+                fork.parent_start_boottime_ns,
+            ),
+            child: task(
+                fork.child_tgid,
+                fork.child_tid,
+                fork.child_start_ticks,
+                fork.child_start_boottime_ns,
+            ),
+            timestamp_kernel_monotonic_ns: fork.fork_ns,
+        });
+    }
+    for exit in &stream.exits {
+        evidence.observe(measurements::turn_attribution::LifecycleRecord::Exit {
+            task: measurements::turn_attribution::LifecycleTask {
+                tgid: exit.tgid,
+                tid: exit.tid,
+                start_ticks: exit.start_ticks,
+                task_start_boottime_ns: Some(exit.start_boottime_ns),
+                process_start_boottime_ns: Some(exit.process_start_boottime_ns),
+            },
+            timestamp_kernel_monotonic_ns: exit.exit_ns,
+        });
+    }
+    evidence.add_unretained_exits(stream.total_exits.saturating_sub(stream.exits.len() as u64));
+    evidence.document(serde_json::json!({
+        "wire_version":stream.version,"reconciliation":stream.lifecycle.label(),
+        "transport_losses":stream.losses,"live_attach":attach,
+        "reader_drained":false,"probe_loss":"unknown"
+    }))
 }
 
 impl CollectorAdapter for AppArmorCollector {
@@ -1209,6 +1260,7 @@ impl CollectorAdapter for AppArmorCollector {
                 "AppArmor audit pages do not cover the raw capture; preserve evidence".into(),
             );
         }
+        state.lifecycle_evidence = Some(lifecycle_document(&stream, state.attach));
         state.forks = stream.forks;
         if let Some(counter) = counter {
             state.turn_counts = counter.observations(&inventory);
@@ -1298,6 +1350,7 @@ impl CollectorAdapter for AppArmorCollector {
             let mut state = state.borrow_mut();
             state.events.clear();
             state.forks.clear();
+            state.lifecycle_evidence = None;
             state.turn_counts.clear();
             state.timing_partition = None;
             state.temporal_losses = None;
@@ -1376,6 +1429,7 @@ impl CollectorAdapter for AppArmorCollector {
         let attach = state.attach;
         let losses = state.temporal_losses;
         let lifecycle = state.temporal_lifecycle;
+        let lifecycle_evidence = state.lifecycle_evidence.clone();
         let root = state.root_identity;
         let hz = session.clock_ticks_per_second();
         Ok(Some(Box::new(move || {
@@ -1402,6 +1456,8 @@ impl CollectorAdapter for AppArmorCollector {
             })?;
             let mut document = counter.document("apparmor");
             document["process_generations"] = counter.process_document();
+            document["process_lifecycle"] = lifecycle_evidence.unwrap_or_else(||
+                serde_json::json!({"schema_version":1,"status":"unavailable","reason":"lifecycle evidence unavailable"}));
             document["callback_candidates"] = candidates.map_or_else(
                 || serde_json::json!({"schema_version":1,"status":"unavailable"}),
                 |counter| counter.bounded_document(),
@@ -2145,6 +2201,126 @@ fn attributed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apparmor_lifecycle_capture_to_session_publication() {
+        use std::io::Write;
+        use std::os::unix::process::ExitStatusExt;
+        fn frame(kind: u16, sequence: u64, body: &[u8]) -> Vec<u8> {
+            let mut bytes = vec![0; 32 + body.len()];
+            bytes[0..4].copy_from_slice(&0x4153_4c4cu32.to_le_bytes());
+            bytes[4..6].copy_from_slice(&24u16.to_le_bytes());
+            bytes[6..8].copy_from_slice(&kind.to_le_bytes());
+            bytes[8..12].copy_from_slice(&((32 + body.len()) as u32).to_le_bytes());
+            bytes[16..24].copy_from_slice(&sequence.to_le_bytes());
+            bytes[24..32].copy_from_slice(&100u64.to_le_bytes());
+            bytes[32..].copy_from_slice(body);
+            bytes
+        }
+        let boot = "12345678-1234-1234-1234-123456789abc";
+        let _boot = turns::TestBoundaryBoot::new(boot);
+        let clock = turns::KernelMonotonicClock::new(boot, 0, 0).unwrap();
+        let boundaries: turns::Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+            "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+            "completed":true,"turn_end_events":1,"total_turns":1,
+            "turns":[{"index":1,"start_ns":1,"end_ns":1000}]
+        }))
+        .unwrap();
+        for wrong_target in [false, true] {
+            let dir = crate::fixture_namespace::allocate(
+                &std::env::temp_dir(),
+                "asb-apparmor-lifecycle-",
+            )
+            .unwrap();
+            let mut session =
+                measurements::Session::start_with_collectors(&dir, &[], None).unwrap();
+            let target = measurements::ProcessIdentity {
+                pid: 42,
+                start_time_ticks: 123,
+            };
+            {
+                let state = session.state::<State>();
+                let mut state = state.borrow_mut();
+                state.enabled = true;
+                state.attached = true;
+                state.root_identity = Some(target);
+                state.root_clock = Some(clock.clone());
+                state.profile_verified = true;
+            }
+            let mut identity = [0u8; 24];
+            identity[0..4]
+                .copy_from_slice(&(if wrong_target { 43u32 } else { 42u32 }).to_le_bytes());
+            identity[8..16].copy_from_slice(&123u64.to_le_bytes());
+            identity[16..24].copy_from_slice(&100u64.to_le_bytes());
+            let mut bytes = frame(1, 1, &identity);
+            for id in 0..82u16 {
+                let mut receipt = [0u8; 8];
+                receipt[..2].copy_from_slice(&id.to_le_bytes());
+                receipt[2] = 1;
+                bytes.extend(frame(4, u64::from(id) + 2, &receipt));
+            }
+            let mut fork = [0u8; 56];
+            for (offset, value) in [(0, 42u32), (4, 42), (8, 44), (12, 44)] {
+                fork[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            for (offset, value) in [(16, 123u64), (24, 124), (32, 200), (40, 100), (48, 150)] {
+                fork[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend(frame(5, 84, &fork));
+            let mut exit = [0u8; 40];
+            exit[0..4].copy_from_slice(&44u32.to_le_bytes());
+            exit[4..8].copy_from_slice(&44u32.to_le_bytes());
+            for (offset, value) in [(8, 124u64), (16, 150), (24, 150), (32, 300)] {
+                exit[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend(frame(6, 85, &exit));
+            let mut terminal = [0u8; 104];
+            terminal[40] = 1;
+            bytes.extend(frame(3, 86, &terminal));
+            let mut stdout = crate::evidence::Capture::create(&dir.join("raw.stdout")).unwrap();
+            let mut stderr = crate::evidence::Capture::create(&dir.join("raw.stderr")).unwrap();
+            stdout.writer().unwrap().write_all(&bytes).unwrap();
+            stdout.freeze().unwrap();
+            stderr.freeze().unwrap();
+            let status = std::process::ExitStatus::from_raw(0);
+            let context = ProcessContext::new("apparmor", &status, ["", ""], [&stdout, &stderr]);
+            let result = AppArmorCollector.process(&mut session, &context);
+            if wrong_target {
+                assert!(result.is_err());
+                assert!(
+                    session
+                        .state::<State>()
+                        .borrow()
+                        .lifecycle_evidence
+                        .is_none()
+                );
+            } else {
+                result.unwrap();
+                let sessions = turns::SessionTimeline::pi_root(&boundaries);
+                let job = AppArmorCollector
+                    .session_temporal_job(
+                        &mut session,
+                        &boundaries,
+                        Some(&sessions),
+                        "fixture",
+                        None,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let output = job().unwrap();
+                let evidence = &output["process_lifecycle"];
+                assert_eq!(evidence["status"], "unverified-diagnostic");
+                assert_eq!(evidence["records"][0]["kind"], "fork");
+                assert_eq!(evidence["records"][0]["child"]["tid"], 44);
+                assert_eq!(evidence["records"][1]["kind"], "exit");
+                assert_eq!(evidence["join_qualification"], "unavailable");
+            }
+            drop(session);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

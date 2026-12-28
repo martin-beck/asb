@@ -2128,6 +2128,7 @@ mod tests {
         assert_eq!(output["observed"], 1);
         assert_eq!(output["process_generations"]["unknown_identity"], 1);
         assert_eq!(output["process_generations"]["causal_ownership"], "unknown");
+        assert_eq!(output["process_lifecycle"]["status"], "unavailable");
         assert_eq!(output["callback_candidates"]["observed"], 1);
         assert_eq!(output["callback_candidates"]["primary_quality"], "partial");
         assert_eq!(
@@ -2214,6 +2215,58 @@ mod tests {
         assert_eq!(generation["process_start_boottime_ns"], 100);
         assert_eq!(generation["role"], "unknown");
         assert_eq!(generation["by_session_turn"][0]["events"], 1);
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_temporal_publishes_landlock_lifecycle_evidence() {
+        use crate::collectors::CollectorAdapter;
+        use std::io::Write;
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-landlock-lifecycle-")
+                .unwrap();
+        let boot = "12345678-1234-1234-1234-123456789abc";
+        let _boot = crate::measurements::turns::TestBoundaryBoot::new(boot);
+        let clock = crate::measurements::turns::KernelMonotonicClock::new(boot, 0, 0).unwrap();
+        let boundaries: crate::measurements::turns::Boundaries = serde_json::from_value(
+            serde_json::json!({"schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":clock.domain,
+                "kernel_monotonic_offset_seconds":0,"kernel_monotonic_offset_nanos":0,
+                "completed":true,"turn_end_events":1,"total_turns":1,
+                "turns":[{"index":1,"start_ns":10,"end_ns":40}]})).unwrap();
+        let (bytes, _) = lifecycle_stream();
+        let summary = visit_with_losses(&bytes[..], false, |_| Ok(())).unwrap();
+        let mut capture = crate::evidence::Capture::create(&root.join("landlock.stdout")).unwrap();
+        capture.writer().unwrap().write_all(&bytes).unwrap();
+        capture.freeze().unwrap();
+        let mut session =
+            crate::measurements::Session::start_with_collectors(&root, &[], None).unwrap();
+        {
+            let cell = session.state::<super::super::CoreState>();
+            let mut state = cell.borrow_mut();
+            state.enabled = true;
+            state.attached = true;
+            state.clock = Some(clock);
+            state.capture = Some(capture);
+            state.capture_summary = Some(summary);
+        }
+        let sessions = crate::measurements::turns::SessionTimeline::pi_root(&boundaries);
+        let output = super::super::CORE_ADAPTER
+            .session_temporal_job(&mut session, &boundaries, Some(&sessions), "first", None)
+            .unwrap()
+            .unwrap()()
+        .unwrap();
+        let evidence = &output["process_lifecycle"];
+        assert_eq!(evidence["observed_forks"], 1);
+        assert_eq!(evidence["observed_exits"], 1);
+        assert_eq!(evidence["records"][0]["parent"]["tgid"], 42);
+        assert_eq!(
+            evidence["records"][0]["child"]["process_start_boottime_ns"],
+            1_240_000_000u64
+        );
+        assert_eq!(evidence["records"][1]["kind"], "exit");
+        assert_eq!(evidence["exec_events"], "unavailable");
         drop(session);
         std::fs::remove_dir_all(root).unwrap();
     }
