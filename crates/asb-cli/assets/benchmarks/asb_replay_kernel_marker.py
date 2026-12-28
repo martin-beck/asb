@@ -11,11 +11,14 @@ import os
 import re
 import socket
 import stat
+import threading
+import select
 
 _ALIAS = re.compile(r'(pi|opencode)-(0|[1-9][0-9]{0,15})')
 _MAX_SAFE_INTEGER = 9007199254740991
 _MAX_LIBRARY_BYTES = 1024 * 1024
 _CONTROL_LIMIT = 256
+_RECEIPT_LIMIT = 8192
 
 
 def optional_receipt_pair():
@@ -68,8 +71,8 @@ def receive_receipt_descriptor(channel, deadline):
 
 class ApplyReceiptSender:
     """Best-effort packets. No packet or terminal frame proves completeness."""
-    def __init__(self, channel, limit=8192):
-        if type(limit) is not int or not 0 <= limit <= 8192:raise ValueError('invalid receipt limit')
+    def __init__(self, channel, limit=_RECEIPT_LIMIT):
+        if type(limit) is not int or not 0 <= limit <= _RECEIPT_LIMIT:raise ValueError('invalid receipt limit')
         self.channel=channel;self.limit=limit;self.sequence=0;self.dropped=0;self.closed=False
 
     def observe(self, phase, alias, sequence, outcome=None):
@@ -102,46 +105,102 @@ class ApplyReceiptSender:
             self.channel.close()
 
 
-def receive_apply_receipt(channel, *, limit=8192):
-    """Read available packets without waiting; absent end, loss or errors are unavailable."""
-    if type(limit) is not int or not 0 <= limit <= 8192:raise ValueError('invalid receipt limit')
-    events=[];active={};seen=set();invalid=False;terminal=None;previous=0;eof=False;packets=0
-    while packets <= limit:
-        try:frame,_,flags,_=channel.recvmsg(256,0,socket.MSG_DONTWAIT)
-        except BlockingIOError:break
-        except OSError:invalid=True;break
-        if not frame:eof=True;break
-        packets+=1
-        if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or terminal is not None:
-            invalid=True;continue
+class _ApplyReceiptParser:
+    def __init__(self, limit):
+        if type(limit) is not int or not 0 <= limit <= _RECEIPT_LIMIT:raise ValueError('invalid receipt limit')
+        self.limit=limit;self.events=[];self.active={};self.seen=set()
+        self.invalid=False;self.terminal=None;self.previous=0;self.eof=False;self.packets=0
+
+    def packet(self, frame, flags):
+        if not frame:self.eof=True;return
+        self.packets+=1
+        if self.packets > self.limit+1 or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or self.terminal is not None:
+            self.invalid=True;return
         match=re.fullmatch(rb'E ([1-9][0-9]{0,15}) (begin|end) ([1-9][0-9]{0,15}) (-|0|[1-9][0-9]{0,15}) (-|completed|failed)\n',frame)
         if match:
             index=int(match.group(1));phase=match.group(2).decode('ascii');sequence=int(match.group(3))
             ordinal=None if match.group(4)==b'-' else int(match.group(4));outcome=None if match.group(5)==b'-' else match.group(5).decode('ascii')
-            if (index != previous+1 or index > limit or sequence > _MAX_SAFE_INTEGER
+            if (index != self.previous+1 or index > self.limit or sequence > _MAX_SAFE_INTEGER
                     or ordinal is not None and ordinal > _MAX_SAFE_INTEGER
-                    or phase == 'begin' and (outcome is not None or sequence in seen)
-                    or phase == 'end' and (outcome is None or sequence not in active or active[sequence] != ordinal)):
-                invalid=True;continue
-            previous=index
-            if phase == 'begin':seen.add(sequence);active[sequence]=ordinal
-            else:del active[sequence]
-            events.append({'phase':phase,'snapshot_sequence':sequence,'ordinal_candidate':ordinal,'outcome':outcome})
-            continue
+                    or phase == 'begin' and (outcome is not None or sequence in self.seen)
+                    or phase == 'end' and (outcome is None or sequence not in self.active or self.active[sequence] != ordinal)):
+                self.invalid=True;return
+            self.previous=index
+            if phase == 'begin':self.seen.add(sequence);self.active[sequence]=ordinal
+            else:del self.active[sequence]
+            self.events.append({'phase':phase,'snapshot_sequence':sequence,'ordinal_candidate':ordinal,'outcome':outcome})
+            return
         end=re.fullmatch(rb'END (0|[1-9][0-9]{0,15}) (0|[1-9][0-9]{0,15})\n',frame)
-        if end:terminal=(int(end.group(1)),int(end.group(2)))
-        else:invalid=True
-    # Read once more for EOF even when the terminal is the last allowed packet.
-    if not eof and packets == limit+1:
-        try:
-            frame,_,_,_=channel.recvmsg(1,0,socket.MSG_DONTWAIT)
-            eof=not frame
-        except (BlockingIOError,OSError):pass
-    complete=not invalid and eof and terminal == (previous,0) and not active
-    return {'schema_version':1,'status':'observed-unverified' if complete else 'unavailable',
+        if end:self.terminal=(int(end.group(1)),int(end.group(2)))
+        else:self.invalid=True
+
+    def result(self):
+        complete=not self.invalid and self.eof and self.terminal == (self.previous,0) and not self.active
+        return {'schema_version':1,'status':'observed-unverified' if complete else 'unavailable',
             'origin':'unverified','completeness':'unverified','causal_attribution':False,
-            'events':events if complete else [],'received':len(events),
-            'terminal_received':terminal is not None,'unmatched_begins':len(active)}
+            'events':self.events if complete else [],'received':len(self.events),
+            'terminal_received':self.terminal is not None,'eof':self.eof,
+            'dropped':self.terminal[1] if self.terminal is not None else None,
+            'invalid':self.invalid,'unmatched_begins':len(self.active)}
+
+
+def receive_apply_receipt(channel, *, limit=_RECEIPT_LIMIT):
+    """Read available packets without waiting; absent end, loss or errors are unavailable."""
+    parser=_ApplyReceiptParser(limit)
+    while not parser.eof and not parser.invalid:
+        try:frame,_,flags,_=channel.recvmsg(256,0,socket.MSG_DONTWAIT)
+        except BlockingIOError:break
+        except OSError:parser.invalid=True;break
+        parser.packet(frame,flags)
+    return parser.result()
+
+
+class ApplyReceiptCollector:
+    """Drain independently of replay; bounded memory and nonblocking shutdown."""
+    def __init__(self, channel, limit=_RECEIPT_LIMIT):
+        self.channel=channel;self.parser=_ApplyReceiptParser(limit);self.stop=threading.Event()
+        self.done=threading.Event()
+        self.thread=threading.Thread(target=self._run,name='asb-apply-receipt',daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            while not self.stop.is_set() and not self.parser.invalid and not self.parser.eof:
+                ready,_,_=select.select([self.channel],[],[],.05)
+                if not ready:continue
+                try:frame,_,flags,_=self.channel.recvmsg(256,0,socket.MSG_DONTWAIT)
+                except BlockingIOError:continue
+                if self.stop.is_set():break
+                self.parser.packet(frame,flags)
+                if self.parser.terminal is not None and not self.parser.invalid:
+                    # The sender has finished producing packets; bound the EOF
+                    # wait even if a duplicate writer descriptor is held open.
+                    ready,_,_=select.select([self.channel],[],[],.25)
+                    if not ready:self.parser.invalid=True
+        except Exception:self.parser.invalid=True
+        finally:
+            if self.stop.is_set():self.parser.invalid=True
+            try:self.channel.close()
+            except OSError:pass
+            self.done.set()
+
+    def cancel(self):
+        if self.thread.is_alive():
+            self.stop.set()
+            try:self.channel.shutdown(socket.SHUT_RDWR)
+            except OSError:pass
+
+    def finish(self):
+        # Never make optional evidence delay replay settlement.
+        self.thread.join(0)
+        self.cancel()
+        self.thread.join(0)
+        if self.thread.is_alive():
+            return {'schema_version':1,'status':'unavailable','origin':'unverified',
+                    'completeness':'unverified','causal_attribution':False,'events':[],
+                    'received':0,'terminal_received':False,'eof':False,'dropped':None,
+                    'invalid':True,'unmatched_begins':0}
+        return self.parser.result()
 
 
 def _seal_constants():

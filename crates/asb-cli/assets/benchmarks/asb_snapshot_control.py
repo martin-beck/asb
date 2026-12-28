@@ -1250,7 +1250,7 @@ class IsolatedSnapshot:
                                'causal_attribution':False}
         self.marker_fd=None
         self.marker_supervisor_pidfd=None
-        self.apply_receipt_channel=None
+        self.apply_receipt_collector=None
         self.marker_listener=None
         self.marker_socket_path=None
         self.marker_socket_identity=None
@@ -1387,9 +1387,12 @@ class IsolatedSnapshot:
                     receipt_sender=None
                     if observer_status == 'ready' and pinned is not None:
                         try:
-                            from asb_replay_kernel_marker import optional_receipt_pair
-                            self.apply_receipt_channel,receipt_sender=optional_receipt_pair()
-                        except OSError:self.apply_receipt_channel=None
+                            from asb_replay_kernel_marker import ApplyReceiptCollector,optional_receipt_pair
+                            receiver,receipt_sender=optional_receipt_pair()
+                            try:self.apply_receipt_collector=ApplyReceiptCollector(receiver)
+                            except Exception:
+                                receiver.close();receipt_sender.close();receipt_sender=None
+                        except OSError:pass
                     try:
                         self.marker_readiness=controller_handshake(frame,self.marker_fd,peer,marker_deadline,
                             attempt=attempt,observer_ready=observer_status == 'ready' and pinned is not None,
@@ -1694,17 +1697,16 @@ class IsolatedSnapshot:
             self.log.close()
 
     def _retain_apply_receipt(self):
-        channel=getattr(self,'apply_receipt_channel',None)
-        if channel is None:return
-        self.apply_receipt_channel=None
+        collector=getattr(self,'apply_receipt_collector',None)
+        if collector is None:return
+        self.apply_receipt_collector=None
         try:
-            from asb_replay_kernel_marker import receive_apply_receipt
-            data=json.dumps(receive_apply_receipt(channel),separators=(',',':'),sort_keys=True).encode('ascii')
+            data=json.dumps(collector.finish(),separators=(',',':'),sort_keys=True).encode('ascii')
             fd=os.open(self.task.artifacts/'snapshot-controller-apply-receipt.json',
                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,0o600)
             with os.fdopen(fd,'wb') as output:output.write(data)
         except Exception:pass
-        finally:channel.close()
+        finally:collector.cancel()
 
     def interrupt(self):
         self.abort()
