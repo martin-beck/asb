@@ -52,6 +52,10 @@ try {
   assert.equal(diagnostic.observer.bracketSnapshot().pending, 1);
   diagnostic.observer.endLaunch(unfinished, undefined);
   assert.equal(diagnostic.observer.bracketSnapshot().unknown, 2);
+  const cancelled = diagnostic.observer.beginLaunch('cancelled');
+  diagnostic.observer.cancelLaunch(cancelled);
+  assert.equal(diagnostic.observer.bracketSnapshot().pending, 0);
+  assert.equal(diagnostic.observer.bracketSnapshot().unknown, 3);
   try { Buffer.byteLength = () => { throw new Error('injected'); }; diagnostic.observer.beginLaunch('call'); }
   finally { Buffer.byteLength = saved; }
   assert.equal(diagnostic.observer.bracketSnapshot().errors, 1);
@@ -151,6 +155,16 @@ try {
       assert.equal(globalThis[symbol].snapshot().launchUnknown, 1);
       assert.equal(globalThis[symbol].bracketSnapshot().unknown, 1);
       assert.equal(globalThis[symbol].bracketSnapshot().pending, 0);
+      const spawnError = await Promise.all([baseline, instrumented].map(async module => {
+        try {
+          await module.createBashToolDefinition(root, {})
+            .execute('sync-spawn-failure', {command:'bad\0command'}, undefined, undefined, undefined);
+          assert.fail('spawn accepted a NUL in argv');
+        } catch (error) { return {name:error.name, code:error.code, message:error.message}; }
+      }));
+      assert.deepEqual(spawnError[1], spawnError[0]);
+      assert.equal(globalThis[symbol].bracketSnapshot().pending, 0);
+      assert.equal(globalThis[symbol].bracketSnapshot().unknown, 2);
       for (const module of [baseline, instrumented]) {
         const abort = new AbortController();
         abort.abort();

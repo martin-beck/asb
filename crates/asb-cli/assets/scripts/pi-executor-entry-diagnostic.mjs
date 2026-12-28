@@ -11,11 +11,13 @@ const LOCAL_OPS = '    const ops = options?.operations ?? createLocalBashOperati
 const LOCAL_CALL = 'const result = await ops.exec(spawnContext.command, spawnContext.cwd, {';
 const LOCAL_EXEC = 'exec: (command, cwd, { onData, signal, timeout, env }) => {';
 const SPAWN = '                const child = spawn(shell, [...args, command], {';
+const SPAWN_CALL_END = '                    stdio: ["ignore", "pipe", "pipe"],\n                });';
 const SPAWN_RETURN = '                if (child.pid)\n                    trackDetachedChildPid(child.pid);';
 const SYMBOL = Symbol.for('asb.pi.executor-entry-diagnostic.v1');
 const GUARD = "try { globalThis[Symbol.for('asb.pi.executor-entry-diagnostic.v1')]?.observe(_toolCallId); } catch {}";
 const LAUNCH_GUARD = "try { if (typeof asbObserveLaunch === 'function') asbObserveLaunch(child.pid); } catch {}";
 const SPAWN_BEGIN = "                let asbLaunchToken;\n                try { asbLaunchToken = globalThis[Symbol.for('asb.pi.executor-entry-diagnostic.v1')]?.beginLaunch(asbCallId); } catch {}";
+const SPAWN_ERROR = "\n                } catch (asbSpawnError) {\n                    try { globalThis[Symbol.for('asb.pi.executor-entry-diagnostic.v1')]?.cancelLaunch(asbLaunchToken); } catch {}\n                    throw asbSpawnError;\n                }";
 const SPAWN_END = "                try { globalThis[Symbol.for('asb.pi.executor-entry-diagnostic.v1')]?.endLaunch(asbLaunchToken, child.pid); } catch {}";
 const MAX_RECORDS = 2048;
 
@@ -23,7 +25,7 @@ export function transformExecutor(source, codingVersion, coreVersion) {
   try {
     if (typeof source !== 'string' || codingVersion !== VERSION || coreVersion !== VERSION ||
         createHash('sha256').update(source, 'utf8').digest('hex') !== SOURCE_SHA256) return source;
-    for (const needle of [ENTRY, LOCAL_OPS, LOCAL_CALL, LOCAL_EXEC, SPAWN, SPAWN_RETURN]) {
+    for (const needle of [ENTRY, LOCAL_OPS, LOCAL_CALL, LOCAL_EXEC, SPAWN, SPAWN_CALL_END, SPAWN_RETURN]) {
       const index = source.indexOf(needle);
       if (index < 0 || index !== source.lastIndexOf(needle)) return source;
     }
@@ -33,7 +35,8 @@ export function transformExecutor(source, codingVersion, coreVersion) {
       .replace(LOCAL_CALL, "const asbExec = asbLocalOps ? (command, cwd, options) => ops.exec(command, cwd, options, _toolCallId) : (command, cwd, options) => ops.exec(command, cwd, options);\n                    const result = await asbExec(spawnContext.command, spawnContext.cwd, {")
       .replace(LOCAL_EXEC,
         "exec: (command, cwd, { onData, signal, timeout, env }, asbCallId = undefined) => {\n            const asbObserveLaunch = (pid) => globalThis[Symbol.for('asb.pi.executor-entry-diagnostic.v1')]?.observeLaunch(asbCallId, pid);")
-      .replace(SPAWN, `${SPAWN_BEGIN}\n${SPAWN}`)
+      .replace(SPAWN, `${SPAWN_BEGIN}\n                let child;\n                try {\n${SPAWN.replace('const child', 'child')}`)
+      .replace(SPAWN_CALL_END, `${SPAWN_CALL_END}${SPAWN_ERROR}`)
       .replace(SPAWN_RETURN, `${SPAWN_END}\n                ${LAUNCH_GUARD}\n${SPAWN_RETURN}`);
   } catch { return source; }
 }
@@ -86,6 +89,11 @@ export function createExecutorDiagnostic(key) {
         if (!Number.isSafeInteger(pid) || pid <= 0 || end <= entry.begin) { bracketUnknown = increment(bracketUnknown); return; }
         brackets.push({digest:entry.digest, pid, begin:entry.begin, end});
       } catch { active.delete(token); bracketErrors = increment(bracketErrors); }
+    },
+    cancelLaunch(token) {
+      try {
+        if (active.delete(token)) bracketUnknown = increment(bracketUnknown);
+      } catch { bracketErrors = increment(bracketErrors); }
     },
     bracketSnapshot() { return {state, brackets:brackets.map(entry => ({...entry})),
       pending:active.size, dropped:bracketDropped, unknown:bracketUnknown, errors:bracketErrors}; },
