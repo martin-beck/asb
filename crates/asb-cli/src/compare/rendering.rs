@@ -3753,7 +3753,10 @@ fn write_turn_report(stage: &Path, prepared: &PreparedReport) -> Result<(), Erro
         ),
         1,
     );
-    html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Agent turn measurements</h1><p>Same-clock records inside raw lifecycle turns provide temporal evidence, not causal ownership. AppArmor and Landlock shutdown completeness is unproven; their counts describe retained observations only, and zero does not establish absence of activity. A collector explicitly opted into phase enrichment can additionally attribute first and final edge observations inside a validated controller/adapter outer envelope; raw lifecycle turns are never rewritten. Crossing and interior-gap evidence remains retained without invented allocation; missing values are unavailable.</p></header>");
+    html.push_str("<main class=\"shell\"><header class=\"hero\"><h1>Agent turn measurements</h1><p>Same-clock records inside raw lifecycle turns provide temporal evidence, not causal ownership. AppArmor and Landlock shutdown completeness is unproven; their counts describe retained observations only, and zero does not establish absence of activity. Raw lifecycle turns are never rewritten. Shared temporal accounting may allocate inter-turn observations to the previous turn and startup or teardown observations to an adjacent turn when an execution envelope is validated; these are accounting conventions, not evidence of ownership. Boundary-crossing observations remain unallocated; missing values are unavailable.</p></header>");
+    if prepared.data.rows.iter().any(|row| row.agent == "opencode") {
+        html.push_str("<p>OpenCode recorded turns are observed step-start to step-finish windows, not complete execution cycles. Work can occur before step-start or after step-finish, including snapshot and background activity. Inter-turn timing alone cannot determine which step caused an observation.</p>");
+    }
     if landlock_report_file(prepared).is_some() {
         html.push_str(
             "<section><a href=\"landlock-analysis-report.html\">Interface analysis</a></section>",
@@ -5046,6 +5049,53 @@ mod tests {
         assert!(turn_html.contains("Replay supervisor observations"));
         assert!(turn_html.contains("Unavailable: not recorded"));
         assert!(turn_html.contains("not causal attribution"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn turn_report_explains_interturn_allocation_and_opencode_step_scope() {
+        let root = crate::fixture_namespace::allocate(
+            &std::env::temp_dir(),
+            "opencode-turn-report-scope-",
+        )
+        .unwrap();
+        let manifest = root.join("sweep.toml");
+        fs::write(&manifest, "configs=['0.toml']\n").unwrap();
+        fs::write(
+            root.join("0.toml"),
+            "agent='opencode'\nprovider='fixture'\nmodel='fixture'\nworkload='bug-fix'\n",
+        )
+        .unwrap();
+        let measurements = root.join("sweep-results/000-0/measurements");
+        fs::create_dir_all(&measurements).unwrap();
+        fs::write(
+            measurements.join("run.json"),
+            r#"{"status":"completed","elapsed_ms":10}"#,
+        )
+        .unwrap();
+        let loaded = source::load_at(manifest.to_str().unwrap(), None, None).unwrap();
+        let mut prepared =
+            PreparedReport::prepare(ValidatedReport::validate(loaded).unwrap()).unwrap();
+        write_turn_report(&root, &prepared).unwrap();
+        let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+        assert!(html.contains("allocate inter-turn observations to the previous turn"));
+        assert!(html.contains("accounting conventions, not evidence of ownership"));
+        assert!(
+            html.contains("OpenCode recorded turns are observed step-start to step-finish windows")
+        );
+        assert!(
+            html.contains(
+                "Inter-turn timing alone cannot determine which step caused an observation"
+            )
+        );
+        assert!(
+            !html.contains("interior-gap evidence remains retained without invented allocation")
+        );
+
+        prepared.data.rows[0].agent = "pi".into();
+        write_turn_report(&root, &prepared).unwrap();
+        let html = fs::read_to_string(root.join("agent-turn-report.html")).unwrap();
+        assert!(!html.contains("OpenCode recorded turns"));
         fs::remove_dir_all(root).unwrap();
     }
 
