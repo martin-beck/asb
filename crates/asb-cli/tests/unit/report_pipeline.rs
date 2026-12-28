@@ -96,7 +96,7 @@ fn private_collector_replacement_between_check_and_open_is_rejected() {
             .unwrap_err()
             .to_string();
     assert!(
-        error.contains("private measurement artifact cannot be parsed"),
+        error.contains("private artifact directory changed after scan"),
         "{error}"
     );
 }
