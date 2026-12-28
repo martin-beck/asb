@@ -681,6 +681,26 @@ pub(crate) const PHASE_NAMES: [&str; 10] = [
     "unknown",
 ];
 
+pub(crate) const TURN_PARTITION_UNKNOWN: [&str; 9] = [
+    "invalid-clock-or-interval",
+    "missing-task-generation",
+    "incomplete-session",
+    "overlapping-session-windows",
+    "boundary-crossing",
+    "outside-turn-windows",
+    "outside-execution",
+    "unknown-context",
+    "capture-loss-or-unknown",
+];
+
+/// Reported transport loss only; zero does not establish capture completeness.
+#[derive(Clone, Copy)]
+pub(crate) enum CaptureLoss {
+    NoneReported,
+    Reported,
+    Unknown,
+}
+
 /// A primary-turn phase is an accounting context, not a causal or task owner.
 pub(crate) struct PhaseTaskCounter {
     timeline: super::turns::ContextTimeline,
@@ -693,6 +713,8 @@ pub(crate) struct PhaseTaskCounter {
     unknown_identity: u64,
     unretained: u64,
     overflowed: bool,
+    partition_turns: BTreeMap<TurnId, u64>,
+    partition_unknown: [u64; TURN_PARTITION_UNKNOWN.len()],
 }
 
 impl PhaseTaskCounter {
@@ -716,6 +738,8 @@ impl PhaseTaskCounter {
             unknown_identity: 0,
             unretained: 0,
             overflowed: false,
+            partition_turns: BTreeMap::new(),
+            partition_unknown: [0; TURN_PARTITION_UNKNOWN.len()],
         })
     }
 
@@ -756,6 +780,39 @@ impl PhaseTaskCounter {
         };
         self.observed = observed;
         self.phases[index] += 1;
+
+        // Partition retained observations exactly once. A task generation is
+        // only an observed identity, not proof of ancestry or causal ownership.
+        let interval = start
+            .zip(end)
+            .filter(|(start, end)| *start > 0 && start < end);
+        let partition = match interval {
+            None => Err(0),
+            Some(_) if task.is_none_or(|task| !task.valid()) => Err(1),
+            Some(_) if self.incomplete_sessions => Err(2),
+            Some((start, end)) => {
+                let context = self.timeline.classify(&self.domain, start, end);
+                match self.sessions.classify(Interval { start, end }) {
+                    Association::Unattributed(Unattributed::OverlappingWindows) => Err(3),
+                    Association::Unattributed(Unattributed::Boundary) => Err(4),
+                    _ if matches!(
+                        context.phase,
+                        "boundary-crossing" | "execution-boundary-crossing"
+                    ) =>
+                    {
+                        Err(4)
+                    }
+                    _ if context.phase == "outside-execution" => Err(6),
+                    Association::Associated(turn) => Ok(turn),
+                    Association::Unattributed(Unattributed::NoWindow) => Err(5),
+                    Association::Unattributed(_) => Err(7),
+                }
+            }
+        };
+        match partition {
+            Ok(turn) => *self.partition_turns.entry(turn).or_default() += 1,
+            Err(reason) => self.partition_unknown[reason] += 1,
+        }
         let Some(task) = task.filter(|task| task.valid()) else {
             self.unknown_identity += 1;
             return;
@@ -793,6 +850,30 @@ impl PhaseTaskCounter {
             "incomplete_sessions":self.incomplete_sessions, "observed":self.observed,
             "phases":phases(&self.phases), "unknown_identity":self.unknown_identity,
             "unretained_generation_events":self.unretained, "generations":rows})
+    }
+
+    pub(crate) fn partition_document(&self, loss: CaptureLoss) -> serde_json::Value {
+        if self.overflowed {
+            return serde_json::json!({"schema_version":1,"status":"unavailable",
+                "reason":"turn observation accounting overflow"});
+        }
+        let (quality, retain) = match loss {
+            CaptureLoss::NoneReported => ("no-reported-loss", true),
+            CaptureLoss::Reported => ("reported-loss", false),
+            CaptureLoss::Unknown => ("loss-unknown", false),
+        };
+        let mut unknown = self.partition_unknown;
+        if !retain {
+            unknown[8] = self.partition_turns.values().copied().sum();
+        }
+        let rows: Vec<_> = self.partition_turns.iter().filter(|_| retain).map(|(turn, count)| {
+            serde_json::json!({"session":turn.session,"turn":turn.turn,"events":count})
+        }).collect();
+        let unknown: BTreeMap<_, _> = TURN_PARTITION_UNKNOWN.into_iter().zip(unknown).collect();
+        serde_json::json!({"schema_version":1,"status":"temporal-partition",
+            "scope":"retained agent-tree intervals; unique session timing and recorded task generation are not causal ownership or complete coverage",
+            "capture_loss":quality,"observed":self.observed,"by_session_turn":rows,
+            "unknown":unknown})
     }
 }
 
@@ -1439,6 +1520,85 @@ mod tests {
         assert_eq!(doc["phases"]["inter-turn"], 1);
         assert_eq!(doc["phases"]["teardown"], 1);
         assert_eq!(doc["causal_ownership"], "unknown");
+    }
+
+    #[test]
+    fn turn_observation_partition_is_generic_conservative_and_count_conserving() {
+        let boundaries: super::super::turns::Boundaries = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+            "completed":true,"turn_end_events":2,"total_turns":2,
+            "turns":[{"index":1,"start_ns":10,"end_ns":20},{"index":2,"start_ns":30,"end_ns":40}]
+        })).unwrap();
+        for source in ["pi-extension-turn-end-v1", "opencode-step-finish-v1"] {
+            let sessions: super::super::turns::SessionTimeline = serde_json::from_value(serde_json::json!({
+                "schema_version":1,"source":source,"clock":"CLOCK_MONOTONIC",
+                "clock_domain":"a".repeat(64),"sessions":[
+                    {"id":1,"parent":null,"completed":true,"turns":[
+                        {"index":1,"start_ns":10,"end_ns":20},{"index":2,"start_ns":30,"end_ns":40}]},
+                    {"id":2,"parent":1,"completed":true,"turns":[
+                        {"index":1,"start_ns":12,"end_ns":16},{"index":2,"start_ns":22,"end_ns":25}]}
+                ]
+            })).unwrap();
+            let execution = super::super::turns::EdgeAttributionEnvelope {
+                source: "asb-controller-execution-phase-v1".into(),
+                start_ns: 5,
+                end_ns: 50,
+            };
+            let mut counter =
+                PhaseTaskCounter::new(&boundaries, &sessions, Some(&execution)).unwrap();
+            let first = Task::from_parts(7, 7, 1, 1);
+            let reused = Task::from_parts(7, 7, 2, 2);
+            for (start, end, task) in [
+                (Some(17), Some(18), first),  // uniquely observed root turn
+                (Some(23), Some(24), reused), // uniquely observed delegated turn
+                (Some(13), Some(14), first),  // overlapping sessions
+                (Some(19), Some(21), first),  // crossing
+                (Some(17), Some(18), None),   // missing generation
+                (Some(6), Some(7), first),    // startup
+                (Some(41), Some(42), first),  // teardown
+                (Some(51), Some(52), first),  // outside execution
+                (None, None, first),          // clock unavailable
+            ] {
+                counter.observe(start, end, task);
+            }
+            let doc = counter.partition_document(CaptureLoss::NoneReported);
+            assert_eq!(doc["observed"], 9);
+            assert_eq!(doc["by_session_turn"].as_array().unwrap().len(), 2);
+            assert_eq!(doc["unknown"]["overlapping-session-windows"], 1);
+            assert_eq!(doc["unknown"]["boundary-crossing"], 1);
+            assert_eq!(doc["unknown"]["missing-task-generation"], 1);
+            assert_eq!(doc["unknown"]["outside-turn-windows"], 2);
+            assert_eq!(doc["unknown"]["outside-execution"], 1);
+            assert_eq!(doc["unknown"]["invalid-clock-or-interval"], 1);
+            for loss in [CaptureLoss::Reported, CaptureLoss::Unknown] {
+                let doc = counter.partition_document(loss);
+                assert!(doc["by_session_turn"].as_array().unwrap().is_empty());
+                assert_eq!(doc["unknown"]["capture-loss-or-unknown"], 2);
+            }
+        }
+    }
+
+    #[test]
+    fn turn_observation_partition_does_not_assign_incomplete_sessions() {
+        let boundaries: super::super::turns::Boundaries =
+            serde_json::from_value(serde_json::json!({
+                "schema_version":1,"clock":"CLOCK_MONOTONIC","clock_domain":"a".repeat(64),
+                "completed":true,"turn_end_events":1,"total_turns":1,
+                "turns":[{"index":1,"start_ns":10,"end_ns":20}]
+            }))
+            .unwrap();
+        let sessions: super::super::turns::SessionTimeline = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"source":"pi-extension-turn-end-v1","clock":"CLOCK_MONOTONIC",
+            "clock_domain":"a".repeat(64),"sessions":[
+                {"id":1,"parent":null,"completed":true,"turns":[{"index":1,"start_ns":10,"end_ns":20}]},
+                {"id":2,"parent":1,"completed":false,"turns":[]}
+            ]
+        })).unwrap();
+        let mut counter = PhaseTaskCounter::new(&boundaries, &sessions, None).unwrap();
+        counter.observe(Some(11), Some(12), Task::from_parts(7, 7, 1, 1));
+        let doc = counter.partition_document(CaptureLoss::NoneReported);
+        assert_eq!(doc["unknown"]["incomplete-session"], 1);
+        assert!(doc["by_session_turn"].as_array().unwrap().is_empty());
     }
 
     fn random(seed: &mut u64) -> u64 {

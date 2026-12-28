@@ -1,5 +1,9 @@
 # Development
 
+Run the focused `turn_observation_partition` tests for the shared AppArmor and
+Landlock turn-observation partition and its report validation. This is a
+recorded temporal view, not a causal or capture-completeness claim.
+
 For supervisor apply report changes, run the focused
 `mixed_stream_correlates_only_matching_attempt_and_reports_marker_loss`,
 `apply_receipt_reconciliation_is_bounded_and_unverified`, and

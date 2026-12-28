@@ -51,6 +51,16 @@ phase is temporal context only: it does not identify a causal operation or
 establish delegated-session coverage. Reports reconcile these counts against
 the corresponding process and capture summaries before display.
 
+Both collectors also publish a separate, count-conserving partition of retained
+agent-tree intervals by uniquely observed completed session turn and recorded
+task generation. Missing generations, incomplete or overlapping sessions,
+crossings, and activity outside turns are unassigned. Reported or unknown
+transport loss suppresses all otherwise eligible turn matches. No reported
+loss does not prove complete capture, ancestry, or causal ownership. This view
+can include replay agent activity and is not proof of original tool execution;
+callback candidates and supervisor replay-apply diagnostics overlap it and are
+not additive. Saved summaries remain unverified observations.
+
 Supervisor streams retain collector-ordered fork and exit records alongside
 apply markers and hook intervals. A separate direct-child temporal projection
 requires a unique generation, a matching observed exit, a bound apply window,

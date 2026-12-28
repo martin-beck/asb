@@ -731,6 +731,70 @@ mod tests {
     }
 
     #[test]
+    fn turn_observation_partition_requires_current_session_turn() {
+        let token = "current";
+        let (boundaries, timeline) = temporal_timeline_fixture(token);
+        let summary = serde_json::json!({"publication":token,"incomplete_sessions":false,
+            "status":"temporal-observation","by_session_turn":[{"session":1,"turn":1,"events":2}],
+            "turn_observation_partition":{"status":"temporal-partition",
+                "by_session_turn":[{"session":1,"turn":1,"events":1}]}});
+        let run = serde_json::json!({"agent_temporal_schema":1,
+            "session_temporal_publication":token,"agent_temporal_timeline":timeline,
+            "agent_temporal_observations":{"apparmor":summary}});
+        let documents = BTreeMap::from([
+            ("agent-turns".into(), boundaries),
+            (
+                "turn-measurements".into(),
+                serde_json::json!({"session_temporal_publication":token}),
+            ),
+        ]);
+        let mut valid = documents.clone();
+        validate_session_temporal_publication(&mut valid, Some(&run));
+        assert_eq!(
+            valid["apparmor-session-temporal"]["turn_observation_partition"]["status"],
+            "temporal-partition"
+        );
+        for case in [
+            "stale-turn",
+            "missing-parent",
+            "excess-count",
+            "duplicate",
+            "duplicate-parent",
+        ] {
+            let mut stale = run.clone();
+            let summary = &mut stale["agent_temporal_observations"]["apparmor"];
+            match case {
+                "stale-turn" => {
+                    summary["turn_observation_partition"]["by_session_turn"][0]["turn"] = 2.into()
+                }
+                "missing-parent" => summary["by_session_turn"] = serde_json::json!([]),
+                "excess-count" => {
+                    summary["turn_observation_partition"]["by_session_turn"][0]["events"] = 3.into()
+                }
+                "duplicate" => summary["turn_observation_partition"]["by_session_turn"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({"session":1,"turn":1,"events":1})),
+                _ => summary["by_session_turn"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({"session":1,"turn":1,"events":2})),
+            }
+            let mut invalid = documents.clone();
+            validate_session_temporal_publication(&mut invalid, Some(&stale));
+            assert_eq!(
+                invalid["apparmor-session-temporal"]["status"], "temporal-observation",
+                "{case}"
+            );
+            assert_eq!(
+                invalid["apparmor-session-temporal"]["turn_observation_partition"]["status"],
+                "unavailable",
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
     fn callback_candidates_require_current_published_session_turn() {
         let token = "current";
         let (boundaries, timeline, evidence, candidates) =
@@ -3269,6 +3333,53 @@ fn validate_session_temporal_publication(
                     }))
         {
             value["callback_candidates"] =
+                serde_json::json!({"schema_version":1,"status":"unavailable"});
+        }
+        if let Some(value) = documents.get_mut(name)
+            && value["turn_observation_partition"]["status"] == "temporal-partition"
+            && !(|| {
+                let mut parent = BTreeMap::new();
+                for row in value["by_session_turn"].as_array()? {
+                    let session = row["session"].as_u64()?;
+                    let turn = row["turn"].as_u64()?;
+                    let count = row["events"].as_u64()?;
+                    if session == 0
+                        || turn == 0
+                        || count == 0
+                        || parent.insert((session, turn), count).is_some()
+                    {
+                        return None;
+                    }
+                }
+                let rows = value["turn_observation_partition"]["by_session_turn"].as_array()?;
+                let mut seen = std::collections::BTreeSet::new();
+                Some(
+                    rows.len() <= 4096
+                        && (!timeline
+                            .as_ref()
+                            .is_some_and(|timeline| timeline.incomplete_sessions())
+                            || rows.is_empty())
+                        && rows.iter().all(|row| {
+                            row["session"]
+                                .as_u64()
+                                .zip(row["turn"].as_u64())
+                                .zip(row["events"].as_u64())
+                                .is_some_and(|((session, turn), count)| {
+                                    count > 0
+                                        && seen.insert((session, turn))
+                                        && parent
+                                            .get(&(session, turn))
+                                            .is_some_and(|parent| count <= *parent)
+                                        && timeline.as_ref().is_some_and(|timeline| {
+                                            timeline.contains_turn(session, turn)
+                                        })
+                                })
+                        }),
+                )
+            })()
+            .unwrap_or(false)
+        {
+            value["turn_observation_partition"] =
                 serde_json::json!({"schema_version":1,"status":"unavailable"});
         }
     }

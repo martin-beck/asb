@@ -1249,6 +1249,21 @@ impl CollectorAdapter for LandlockCoreCollector {
             }
             let mut document = counter.document("landlock");
             document["process_generations"] = counter.process_document();
+            let integrity = &summary.integrity;
+            let loss = if integrity.ring_buffer_drops == 0
+                && integrity.correlation_overflows == 0
+                && integrity.unmatched_entries == 0
+                && integrity.lifecycle_gaps == 0
+                && integrity.reader_truncations == 0
+            {
+                measurements::turn_attribution::CaptureLoss::NoneReported
+            } else {
+                measurements::turn_attribution::CaptureLoss::Reported
+            };
+            document["turn_observation_partition"] = phases.as_ref().map_or_else(
+                || serde_json::json!({"schema_version":1,"status":"unavailable"}),
+                |counter| counter.partition_document(loss),
+            );
             document["phase_task_accounting"] = phases.map_or_else(
                 || serde_json::json!({"schema_version":1,"status":"unavailable"}),
                 |counter| counter.document(),

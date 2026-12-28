@@ -38,6 +38,85 @@ pub(crate) fn test_capture_consistency_report(
     let html = rendering::render_session_temporal_summaries(&documents);
     Ok((documents, html))
 }
+
+#[cfg(test)]
+#[test]
+fn turn_observation_partition_report_regenerates_pi_and_opencode() {
+    let root =
+        crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-partition-report-").unwrap();
+    let boundaries = json!({"schema_version":1,"clock":"CLOCK_MONOTONIC",
+        "clock_domain":"a".repeat(64),"completed":true,"turn_end_events":1,"total_turns":1,
+        "turns":[{"index":1,"start_ns":10,"end_ns":20}]});
+    crate::measurements::write_json(&root.join("agent-turns.json"), &boundaries).unwrap();
+    crate::measurements::write_json(
+        &root.join("turn-measurements.json"),
+        &json!({"session_temporal_publication":"current","clock_domain":"a".repeat(64),
+            "collectors":{}}),
+    )
+    .unwrap();
+    let mut unknown = serde_json::Map::new();
+    for reason in crate::measurements::turn_attribution::TURN_PARTITION_UNKNOWN {
+        unknown.insert(reason.into(), 0.into());
+    }
+    unknown.insert("missing-task-generation".into(), 1.into());
+    for source in ["pi-extension-turn-end-v1", "opencode-step-finish-v1"] {
+        let timeline = json!({"schema_version":1,"source":source,"clock":"CLOCK_MONOTONIC",
+            "clock_domain":"a".repeat(64),"publication":"current",
+            "sessions":[{"id":1,"parent":null,"completed":true,"turns":boundaries["turns"]}]});
+        let mut observations = serde_json::Map::new();
+        for collector in ["apparmor", "landlock"] {
+            let quality = if collector == "apparmor" {
+                json!({"transport_losses":[0,0,0,0,0]})
+            } else {
+                json!({"ring_buffer_drops":0,"correlation_overflows":0,"unmatched_entries":0,
+                    "lifecycle_gaps":0,"reader_truncations":0})
+            };
+            observations.insert(
+                collector.into(),
+                json!({"schema_version":1,"collector":collector,
+                "status":"temporal-observation","publication":"current","incomplete_sessions":false,
+                "observed":2,"outside_observed_windows":0,"boundary":0,"overlapping_windows":0,
+                "invalid_clock_or_interval":0,"incomplete_session_uncertain":0,
+                "by_session_turn":[{"session":1,"turn":1,"events":2}],"capture_quality":quality,
+                "turn_observation_partition":{"schema_version":1,"status":"temporal-partition",
+                    "observed":2,"capture_loss":"no-reported-loss","unknown":unknown,
+                    "by_session_turn":[{"session":1,"turn":1,"events":1}]}}),
+            );
+        }
+        let run = json!({"agent_temporal_schema":1,"session_temporal_publication":"current",
+            "agent_temporal_timeline":timeline,"agent_temporal_observations":observations});
+        let (_, html) = test_capture_consistency_report(&root, &run).unwrap();
+        assert_eq!(
+            html.matches("Matched 1 of 2 retained agent-tree intervals")
+                .count(),
+            2,
+            "{source}"
+        );
+        assert!(html.contains("missing-task-generation: 1"));
+        for case in ["stale-turn", "excess-count"] {
+            let mut bad = run.clone();
+            let row = &mut bad["agent_temporal_observations"]["apparmor"]["turn_observation_partition"]
+                ["by_session_turn"][0];
+            if case == "stale-turn" {
+                row["turn"] = 2.into();
+            } else {
+                row["events"] = 3.into();
+            }
+            let (_, html) = test_capture_consistency_report(&root, &bad).unwrap();
+            assert!(
+                html.contains("Turn observation partition unavailable or invalid."),
+                "{source} {case}"
+            );
+            assert_eq!(
+                html.matches("Matched 1 of 2 retained agent-tree intervals")
+                    .count(),
+                1,
+                "{source} {case}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
 #[cfg(test)]
 pub(crate) fn test_capture_consistency_report_with_hook(
     path: &Path,
