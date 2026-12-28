@@ -615,6 +615,13 @@ class ReplayKernelMarker:
             raise ValueError('invalid replay launch marker')
         self._launch_marker(*self._attempt, int(match.group(2)), sequence, pid, ticks)
 
+    def child_marker_context(self, alias, sequence):
+        match = _ALIAS.fullmatch(alias) if isinstance(alias,str) else None
+        if (self._fd is None or match is None or int(match.group(2)) > _MAX_SAFE_INTEGER
+                or type(sequence) is not int or not 1 <= sequence <= _MAX_SAFE_INTEGER):
+            raise ValueError('invalid replay child marker context')
+        return self._fd, (*self._attempt, int(match.group(2)), sequence)
+
     def close(self):
         if self._fd is not None:
             os.close(self._fd)

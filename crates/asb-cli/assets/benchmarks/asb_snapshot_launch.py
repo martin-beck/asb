@@ -12,6 +12,7 @@ import sys
 def main(argv):
     descriptor = int(argv[1])
     error_descriptor = int(argv[2])
+    marker_descriptor = int(argv[3])
     os.set_inheritable(error_descriptor, False)
     channel = socket.socket(fileno=descriptor)
     try:
@@ -33,8 +34,19 @@ def main(argv):
         pass
     finally:
         channel.close()
+    if marker_descriptor >= 0:
+        try:
+            import ctypes
+            marker = ctypes.CDLL('/proc/self/fd/'+str(marker_descriptor)).asb_replay_child_marker
+            marker.argtypes = (ctypes.c_uint64,)*4
+            marker.restype = None
+            marker(*(int(value) for value in argv[4:8]))
+        except Exception:
+            pass
+        finally:
+            os.close(marker_descriptor)
     try:
-        os.execvpe(argv[3], argv[3:], os.environ)
+        os.execvpe(argv[8], argv[8:], os.environ)
     except OSError as error:
         try:os.write(error_descriptor, str(error.errno or 0).encode('ascii'))
         except OSError:pass

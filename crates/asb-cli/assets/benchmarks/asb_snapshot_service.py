@@ -314,6 +314,7 @@ class SnapshotApplier:
         self.previous_inventory = None
         self.launch_marker = None
         self.launch_context = None
+        self.child_marker = None
         if not self.command or not self.workspace.is_dir():
             raise ValueError('snapshot replay workspace or sync command is unavailable')
 
@@ -405,8 +406,18 @@ class SnapshotApplier:
             parent.settimeout(2)
             wrapper = [snapshot_python_command(), '-B', '-S', '/proc/self/fd/'+str(helper_fd),
                        str(child.fileno()), str(error_write), *command]
+            inherited = [child.fileno(), error_write, helper_fd]
+            if self.child_marker is not None:
+                try:
+                    marker_fd, context = self.child_marker(self.launch_context, sequence)
+                    inherited.append(marker_fd)
+                    wrapper[6:6] = [str(marker_fd), *(str(value) for value in context)]
+                except Exception:
+                    wrapper[6:6] = ['-1','0','0','0','0']
+            else:
+                wrapper[6:6] = ['-1','0','0','0','0']
             try:
-                process = subprocess.Popen(wrapper, pass_fds=(child.fileno(), error_write, helper_fd), stdin=subprocess.DEVNULL,
+                process = subprocess.Popen(wrapper, pass_fds=tuple(inherited), stdin=subprocess.DEVNULL,
                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except OSError:
                 subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
@@ -624,6 +635,7 @@ class SnapshotReplay:
                             if self.kernel_marker is not None and isinstance(self.apply, SnapshotApplier):
                                 self.apply.launch_context = alias
                                 self.apply.launch_marker = self._kernel_launch
+                                self.apply.child_marker = getattr(self.kernel_marker, 'child_marker_context', None)
                             self.apply(sequence)
                         except BaseException:
                             self._apply_receipt('end', alias, sequence, 'failed')
@@ -632,7 +644,7 @@ class SnapshotReplay:
                             raise
                         finally:
                             if isinstance(self.apply, SnapshotApplier):
-                                self.apply.launch_marker = self.apply.launch_context = None
+                                self.apply.launch_marker = self.apply.launch_context = self.apply.child_marker = None
                         self._kernel_marker('end', alias, sequence, 'completed')
                         self._witness('end', alias, sequence, 'completed')
                         self._apply_receipt('end', alias, sequence, 'completed')

@@ -68,7 +68,7 @@
 #else
 #include "../../replay_marker_fd.h"
 #endif
-#define MAX_LINKS (APPARMOR_HOOK_COUNT * 2 + 7)
+#define MAX_LINKS (APPARMOR_HOOK_COUNT * 2 + 8)
 #define DRAIN_BUDGET_NS (120ULL * 1000000000ULL)
 struct header { uint32_t magic; uint16_t version, kind; uint32_t length, stream; uint64_t sequence, monotonic_ns; } __attribute__((packed));
 struct event { uint16_t id; int16_t outcome; uint32_t pid, tid, pad; uint64_t start_ticks, entry_ns, exit_ns; uint16_t operation, flags; uint32_t reserved; uint64_t values[4]; char audit_op[32], audit_name[256]; uint32_t profile_status, profile_mode; char profile_name[128], profile_namespace[128]; uint64_t start_boottime_ns, process_start_boottime_ns; };
@@ -191,6 +191,10 @@ static int receive(void *context, void *data, size_t size)
     struct reader *reader = context;
     uint64_t tag = 0;
     if (size >= sizeof(tag)) memcpy(&tag, data, sizeof(tag));
+    if (replay_marker_mode && size == 80 && tag == 0x41534243ULL) {
+        if (emit(9, data, size)) { reader_errors++; return -1; }
+        return 0;
+    }
     if (replay_marker_mode && size == 96 && tag == 0x4153424cULL) {
         if (emit(8, data, size)) { reader_errors++; return -1; }
         return 0;
@@ -509,7 +513,7 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
     /* Versions 16/18 are unqualified observations with the pre-exec fallback. */
     if (!reviewed && prepare_fallback) wire_version = 22;
     if (ordinary_hook_probes) wire_version = prepare_fallback ? 23 : 21;
-    if (replay_marker_mode) wire_version = reviewed ? 27 : prepare_fallback ? 29 : 28;
+    if (replay_marker_mode) wire_version = reviewed ? 30 : prepare_fallback ? 32 : 31;
     if (prepare_fallback && reviewed) {
         fprintf(stderr, "apparmor-core: reviewed-kernel pre-exec tracepoint is unavailable\n");
         return -1;
@@ -528,6 +532,7 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
     struct bpf_program *boundary = bpf_object__find_program_by_name(in->obj, "apparmor_boundary_marker");
     struct bpf_program *replay = bpf_object__find_program_by_name(in->obj, "apparmor_replay_marker");
     struct bpf_program *launch = bpf_object__find_program_by_name(in->obj, "apparmor_replay_launch");
+    struct bpf_program *child = bpf_object__find_program_by_name(in->obj, "apparmor_replay_child");
     struct bpf_program *prepare = bpf_object__find_program_by_name(in->obj, "apparmor_prepare_exec");
     struct bpf_program *fallback = bpf_object__find_program_by_name(in->obj, "apparmor_prepare_exec_fallback");
     const char *hook_programs[] = { "apparmor_enter", "apparmor_exit", "apparmor_enter_single", "apparmor_exit_single" };
@@ -551,7 +556,7 @@ static int load(const char *path, const char *pid, const struct lifetime *root, 
             mark(status, 1, 4); return -1;
         }
     }
-    if ((replay_marker_mode && (!replay || !launch)) || (replay && bpf_program__set_autoload(replay, replay_marker_mode)) ||
+    if ((replay_marker_mode && (!replay || !launch || !child)) || (child && bpf_program__set_autoload(child, replay_marker_mode)) || (replay && bpf_program__set_autoload(replay, replay_marker_mode)) ||
         (launch && bpf_program__set_autoload(launch, replay_marker_mode)) ||
         (boundary_enabled && !boundary) ||
         (boundary && bpf_program__set_autoload(boundary, boundary_enabled))) {
@@ -986,6 +991,11 @@ int main(int argc, char **argv)
         program = bpf_object__find_program_by_name(in.obj, "apparmor_replay_launch");
         opts.func_name = "asb_replay_launch_marker";
         link = program && in.count < MAX_LINKS ? bpf_program__attach_uprobe_opts(program, root.tgid, path, 0, &opts) : NULL;
+        if (!link || libbpf_get_error(link)) failed = 1;
+        else in.links[in.count++] = link;
+        program = bpf_object__find_program_by_name(in.obj, "apparmor_replay_child");
+        opts.func_name = "asb_replay_child_marker";
+        link = program && in.count < MAX_LINKS ? bpf_program__attach_uprobe_opts(program, -1, path, 0, &opts) : NULL;
         if (!link || libbpf_get_error(link)) failed = 1;
         else in.links[in.count++] = link;
     }

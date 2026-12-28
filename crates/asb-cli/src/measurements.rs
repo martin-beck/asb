@@ -189,6 +189,7 @@ pub(crate) use producer::with_supervisor_compression;
 pub(crate) enum SupervisorStreamRecord<'a> {
     Marker(&'a replay_marker::Marker),
     Launch(&'a replay_marker::Launch),
+    ChildLaunch(&'a replay_marker::ChildLaunch),
     Hook(&'a SupervisorHookObservation),
     Lifecycle(&'a SupervisorLifecycleObservation),
 }
@@ -1451,6 +1452,9 @@ impl SupervisorProjection {
                     }
                     SupervisorStreamRecord::Launch(launch) => {
                         supervisor_stream::launch(output, index as u8, launch)
+                    }
+                    SupervisorStreamRecord::ChildLaunch(child) => {
+                        supervisor_stream::child_launch(output, index as u8, child)
                     }
                     SupervisorStreamRecord::Lifecycle(lifecycle) => {
                         supervisor_stream::lifecycle(output, index as u8, lifecycle)

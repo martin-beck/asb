@@ -34,6 +34,63 @@ pub(crate) struct Launch {
     pub tid: u32,
 }
 
+/// A marker emitted in the staged child before its exec attempt. This does not
+/// prove a successful exec or operation ownership without an exact fork join.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ChildLaunch {
+    pub sequence: u64,
+    pub attempt_hi: u64,
+    pub attempt_lo: u64,
+    pub ordinal: u64,
+    pub operation: u64,
+    pub generation: u64,
+    pub leader_generation: u64,
+    pub monotonic_ns: u64,
+    pub pid: u32,
+    pub tid: u32,
+}
+
+pub(crate) fn decode_child_launch(
+    bytes: &[u8],
+    sequence: u64,
+    observed_ns: u64,
+) -> Result<ChildLaunch, String> {
+    if bytes.len() != 80 {
+        return Err("invalid replay child launch length".into());
+    }
+    let word = |offset| u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+    let dword = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    if word(0) != 0x4153_4243
+        || word(8) != 1
+        || word(16) == 0 && word(24) == 0
+        || word(32) > 9_007_199_254_740_991
+        || word(40) == 0
+        || word(40) > 9_007_199_254_740_991
+        || word(48) == 0
+        || word(56) == 0
+        || word(64) == 0
+        || word(64) > observed_ns
+        || dword(72) == 0
+        || dword(76) == 0
+        || sequence == 0
+        || dword(72) == dword(76) && word(48) != word(56)
+    {
+        return Err("invalid replay child launch payload".into());
+    }
+    Ok(ChildLaunch {
+        sequence,
+        attempt_hi: word(16),
+        attempt_lo: word(24),
+        ordinal: word(32),
+        operation: word(40),
+        generation: word(48),
+        leader_generation: word(56),
+        monotonic_ns: word(64),
+        pid: dword(72),
+        tid: dword(76),
+    })
+}
+
 pub(crate) fn decode_launch(
     bytes: &[u8],
     sequence: u64,
@@ -103,6 +160,21 @@ pub(crate) struct Validator {
 }
 
 impl Validator {
+    pub(crate) fn observe_child_launch(&mut self, child: &ChildLaunch) -> Result<(), String> {
+        let valid = self
+            .active
+            .get(&child.operation)
+            .is_some_and(|(active, timestamp)| {
+                self.attempt == Some((child.attempt_hi, child.attempt_lo))
+                    && active.ordinal == child.ordinal
+                    && child.monotonic_ns >= *timestamp
+            });
+        if !valid || child.sequence <= self.last_sequence {
+            return Err("replay child marker lacks an active operation".into());
+        }
+        self.last_sequence = child.sequence;
+        Ok(())
+    }
     pub(crate) fn observe_launch(&mut self, launch: &Launch) -> Result<(), String> {
         let valid = self
             .active

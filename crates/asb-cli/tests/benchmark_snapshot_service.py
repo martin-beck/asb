@@ -2525,6 +2525,25 @@ class SnapshotServiceTest(unittest.TestCase):
             self.assertEqual(observations[1][1][:2],('pi-7',2))
             self.assertEqual(service.kernel_marker_failures,0)
 
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open') and shutil.which('cc'), 'Linux pidfds and C compiler required')
+    def test_snapshot_sync_with_child_marker_context_runs_command(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory);store=root/'store';workspace=root/'workspace';output=root/'executed'
+            workspace.mkdir();(store/'snapshot-00000001').mkdir(parents=True)
+            (store/'snapshot-00000002').mkdir()
+            marker_bytes=asb_snapshot_control._build_marker_library(root)
+            fd=asb_replay_kernel_marker.open_sealed_marker(marker_bytes)
+            marker=asb_replay_kernel_marker.ReplayKernelMarker(fd,b'1'*16)
+            try:
+                applier=SnapshotApplier(store,workspace,[sys.executable,'-c',
+                    'from pathlib import Path; Path('+repr(str(output))+').touch()'])
+                service=SnapshotReplay([('pi-7',2)],applier,kernel_marker=marker)
+                service.marker('end','pi-7');service.finish()
+                self.assertTrue(output.exists())
+                self.assertEqual(service.kernel_marker_failures,0)
+            finally:
+                marker.close();os.close(fd)
+
     @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
     def test_snapshot_sync_preexec_missing_receipt_releases_child(self):
         class Marker:
@@ -2547,7 +2566,7 @@ class SnapshotServiceTest(unittest.TestCase):
         parent.setsockopt(socket.SOL_SOCKET,socket.SO_PASSCRED,1)
         error_read,error_write=os.pipe2(os.O_CLOEXEC)
         process=subprocess.Popen([sys.executable,'-B','-S',str(ROOT/'assets/benchmarks/asb_snapshot_launch.py'),
-                                  str(child.fileno()),str(error_write),sys.executable,'-c','pass'],
+                                  str(child.fileno()),str(error_write),'-1','0','0','0','0',sys.executable,'-c','pass'],
                                  pass_fds=(child.fileno(),error_write),
                                  stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         child.close();os.close(error_write)

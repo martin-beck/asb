@@ -18,3 +18,12 @@ void asb_replay_launch_marker(uint64_t attempt_hi, uint64_t attempt_lo,
     __asm__ volatile("" : : "r"(attempt_hi), "r"(attempt_lo), "r"(ordinal),
                      "r"(sequence), "r"(child_pid), "r"(child_start_ticks) : "memory");
 }
+
+/* Emitted by the staged child immediately before its exec attempt. */
+__attribute__((visibility("default"), noinline))
+void asb_replay_child_marker(uint64_t attempt_hi, uint64_t attempt_lo,
+                             uint64_t ordinal, uint64_t sequence)
+{
+    __asm__ volatile("" : : "r"(attempt_hi), "r"(attempt_lo), "r"(ordinal),
+                     "r"(sequence) : "memory");
+}
