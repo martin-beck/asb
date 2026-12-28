@@ -26,16 +26,21 @@ fn private_opencode_diagnostic_aliases_never_enter_report_or_columnar() {
     let diagnostic = private.join("diagnostic.json");
     let marker = "feedface".repeat(8);
     fs::write(&diagnostic, json!({"schema_version":1,"clock_domain":marker,"records":[{"timestamp_ns":7654321987654u64}]}).to_string()).unwrap();
-    for hard in [false, true] {
+    let legacy_source = root.join("legacy-diagnostic.json");
+    fs::copy(&diagnostic, &legacy_source).unwrap();
+    for (legacy, hard) in [(false, false), (false, true), (true, false), (true, true)] {
+        let current = if legacy {
+            let path = measured.join("opencode-tool-hook-diagnostic.json");
+            fs::rename(&legacy_source, &path).unwrap();
+            path
+        } else {
+            diagnostic.clone()
+        };
         let alias = measured.join("arm-platform.json");
         if hard {
-            fs::hard_link(&diagnostic, &alias).unwrap();
+            fs::hard_link(&current, &alias).unwrap();
         } else {
-            symlink(
-                "opencode-tool-hook-diagnostic-owned/diagnostic.json",
-                &alias,
-            )
-            .unwrap();
+            symlink(&current, &alias).unwrap();
         }
         generate_with_links(
             root.join("sweep.toml").to_str().unwrap(),
@@ -67,6 +72,9 @@ fn private_opencode_diagnostic_aliases_never_enter_report_or_columnar() {
             );
         }
         fs::remove_file(alias).unwrap();
+        if legacy {
+            fs::rename(current, &legacy_source).unwrap();
+        }
     }
     fs::remove_dir_all(root).unwrap();
 }

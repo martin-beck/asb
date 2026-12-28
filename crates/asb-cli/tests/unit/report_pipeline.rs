@@ -4,8 +4,10 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 type ReadHook = Box<dyn FnOnce(&fs::File, &Path)>;
+type PathHook = Box<dyn FnOnce(&Path)>;
 thread_local! { static READ_HOOK: std::cell::RefCell<Option<ReadHook>>=const {std::cell::RefCell::new(None)}; }
-thread_local! { static BEFORE_COLLECTOR_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> = const {std::cell::RefCell::new(None)}; }
+thread_local! { static BEFORE_COLLECTOR_OPEN: std::cell::RefCell<Option<PathHook>> = const {std::cell::RefCell::new(None)}; }
+thread_local! { static AFTER_PRIVATE_OPEN: std::cell::RefCell<Option<PathHook>> = const {std::cell::RefCell::new(None)}; }
 thread_local! {static FAIL_SYNC: std::cell::Cell<bool>=const {std::cell::Cell::new(false)};}
 pub(super) fn fail_post_commit_sync() -> bool {
     FAIL_SYNC.get()
@@ -19,6 +21,60 @@ pub(super) fn before_collector_open(path: &Path) {
     if let Some(hook) = BEFORE_COLLECTOR_OPEN.take() {
         hook(path);
     }
+}
+pub(super) fn after_private_artifact_open(path: &Path) {
+    if let Some(hook) = AFTER_PRIVATE_OPEN.take() {
+        hook(path);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn private_tree_replacement_during_scan_is_rejected() {
+    let fixture = Fixture::new();
+    let private = fixture.write(
+        "measurements/opencode-tool-hook-diagnostic-owned/diagnostic.json",
+        r#"{"clock_domain":"private-clock"}"#,
+    );
+    let alias = fixture.0.join("measurements/arm-platform.json");
+    fs::hard_link(&private, alias).unwrap();
+    AFTER_PRIVATE_OPEN.set(Some(Box::new(move |path| {
+        assert_eq!(path, private);
+        fs::remove_file(path).unwrap();
+        fs::write(path, r#"{"status":"replacement"}"#).unwrap();
+    })));
+    let error =
+        source::load_collectors(&fixture.0.join("measurements"), true, &mut BTreeMap::new())
+            .unwrap_err()
+            .to_string();
+    assert!(
+        error.contains("private artifact directory changed during scan"),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn private_tree_replacement_after_scan_is_rejected() {
+    let fixture = Fixture::new();
+    let private = fixture.write(
+        "measurements/opencode-tool-hook-diagnostic-owned/diagnostic.json",
+        r#"{"clock_domain":"private-clock"}"#,
+    );
+    let public = fixture.write("measurements/arm-platform.json", "{}");
+    BEFORE_COLLECTOR_OPEN.set(Some(Box::new(move |path| {
+        assert_eq!(path, public);
+        fs::remove_file(&private).unwrap();
+        fs::write(&private, r#"{"clock_domain":"replacement"}"#).unwrap();
+    })));
+    let error =
+        source::load_collectors(&fixture.0.join("measurements"), true, &mut BTreeMap::new())
+            .unwrap_err()
+            .to_string();
+    assert!(
+        error.contains("private artifact directory changed after scan"),
+        "{error}"
+    );
 }
 
 #[cfg(unix)]

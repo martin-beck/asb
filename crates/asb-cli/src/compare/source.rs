@@ -208,14 +208,14 @@ fn read_text_checked(
     let file = options
         .open(path)
         .map_err(|error| Error::Input(format!("cannot read {kind} {}: {error}", path.display())))?;
-    if let Some(private) = private {
-        if private.contains_opened(&file).map_err(|error| {
+    if let Some(private) = private
+        && private.contains_opened(&file).map_err(|error| {
             Error::Input(format!("cannot inspect measurement identity: {error}"))
-        })? {
-            return Err(Error::Input(
-                "private measurement artifact cannot be parsed".into(),
-            ));
-        }
+        })?
+    {
+        return Err(Error::Input(
+            "private measurement artifact cannot be parsed".into(),
+        ));
     }
     let metadata = file.metadata().map_err(|error| {
         Error::Input(format!("cannot inspect {kind} {}: {error}", path.display()))
@@ -239,6 +239,11 @@ fn read_text_checked(
     file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| Error::Input(format!("cannot read {kind} {}: {error}", path.display())))?;
+    if let Some(private) = private {
+        private.validate_directories().map_err(|error| {
+            Error::Input(format!("cannot inspect measurement identity: {error}"))
+        })?;
+    }
     if bytes.len() as u64 > limit {
         return Err(Error::Input(format!(
             "{kind} {} exceeds {}",

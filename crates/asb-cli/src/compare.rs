@@ -506,6 +506,8 @@ fn collect_private_artifacts(
     seen: &mut BTreeSet<PathBuf>,
     paths: &mut BTreeSet<PathBuf>,
     remaining: &mut usize,
+    pinned: &mut Vec<fs::File>,
+    directories: &mut Vec<PrivateDirectorySnapshot>,
 ) -> std::io::Result<()> {
     let physical = path.canonicalize()?;
     if !seen.insert(physical.clone()) {
@@ -513,7 +515,33 @@ fn collect_private_artifacts(
     }
     let metadata = fs::metadata(&physical)?;
     if metadata.is_file() {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        let file = options.open(&physical)?;
+        let opened = file.metadata()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (metadata.dev(), metadata.ino()) != (opened.dev(), opened.ino()) {
+                return Err(std::io::Error::other(
+                    "private artifact changed during scan",
+                ));
+            }
+        }
+        if !opened.is_file() {
+            return Err(std::io::Error::other(
+                "private artifact changed during scan",
+            ));
+        }
+        #[cfg(test)]
+        pipeline_tests::after_private_artifact_open(&physical);
         paths.insert(physical);
+        pinned.push(file);
         return Ok(());
     }
     if !metadata.is_dir() {
@@ -522,24 +550,109 @@ fn collect_private_artifacts(
     if depth > 4 {
         return Err(std::io::Error::other("private artifact depth exceeded"));
     }
-    for entry in fs::read_dir(physical)? {
+    let directory = fs::File::open(&physical)?;
+    let before = directory.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (metadata.dev(), metadata.ino()) != (before.dev(), before.ino()) {
+            return Err(std::io::Error::other(
+                "private artifact directory changed during scan",
+            ));
+        }
+    }
+    if !before.is_dir() {
+        return Err(std::io::Error::other(
+            "private artifact directory changed during scan",
+        ));
+    }
+    for entry in fs::read_dir(&physical)? {
         if *remaining == 0 {
             return Err(std::io::Error::other("private artifact limit exceeded"));
         }
         *remaining -= 1;
-        collect_private_artifacts(&entry?.path(), depth + 1, seen, paths, remaining)?;
+        collect_private_artifacts(
+            &entry?.path(),
+            depth + 1,
+            seen,
+            paths,
+            remaining,
+            pinned,
+            directories,
+        )?;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let after = directory.metadata()?;
+        let current = fs::metadata(&physical)?;
+        let signature = |m: &fs::Metadata| {
+            (
+                m.dev(),
+                m.ino(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        };
+        if signature(&before) != signature(&after) || signature(&after) != signature(&current) {
+            return Err(std::io::Error::other(
+                "private artifact directory changed during scan",
+            ));
+        }
+    }
+    directories.push(PrivateDirectorySnapshot {
+        path: physical,
+        file: directory,
+        metadata: before,
+    });
     Ok(())
+}
+
+struct PrivateDirectorySnapshot {
+    path: PathBuf,
+    file: fs::File,
+    metadata: fs::Metadata,
 }
 
 struct PrivateArtifactIdentities {
     paths: BTreeSet<PathBuf>,
+    _pinned: Vec<fs::File>,
+    directories: Vec<PrivateDirectorySnapshot>,
     #[cfg(unix)]
     inodes: BTreeSet<(u64, u64)>,
 }
 
 impl PrivateArtifactIdentities {
+    fn validate_directories(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let signature = |m: &fs::Metadata| {
+                (
+                    m.dev(),
+                    m.ino(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                )
+            };
+            for directory in &self.directories {
+                if signature(&directory.metadata) != signature(&directory.file.metadata()?)
+                    || signature(&directory.metadata) != signature(&fs::metadata(&directory.path)?)
+                {
+                    return Err(std::io::Error::other(
+                        "private artifact directory changed after scan",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
     fn contains_opened(&self, file: &fs::File) -> std::io::Result<bool> {
+        self.validate_directories()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -559,6 +672,7 @@ impl PrivateArtifactIdentities {
         }
     }
     fn contains(&self, path: &Path) -> std::io::Result<bool> {
+        self.validate_directories()?;
         let physical = path.canonicalize()?;
         if self.paths.contains(&physical) {
             return Ok(true);
@@ -581,15 +695,24 @@ fn private_artifact_identities(
     let mut private_identity_paths = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut remaining = 4096;
+    let mut pinned = Vec::new();
+    let mut directories = Vec::new();
+    let root = fs::File::open(measurement_dir)?;
+    let before = root.metadata()?;
     {
         let entries = fs::read_dir(measurement_dir)?;
         for entry in entries {
             let entry = entry?;
+            if remaining == 0 {
+                return Err(std::io::Error::other("private artifact limit exceeded"));
+            }
+            remaining -= 1;
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let private_directory = name.trim_start_matches('.');
             if !(private_directory.starts_with("native-replay-identity-pages-")
-                || private_directory.starts_with("opencode-tool-hook-diagnostic-"))
+                || private_directory.starts_with("opencode-tool-hook-diagnostic-")
+                || name == "opencode-tool-hook-diagnostic.json")
             {
                 continue;
             }
@@ -599,21 +722,69 @@ fn private_artifact_identities(
                 &mut seen,
                 &mut private_identity_paths,
                 &mut remaining,
+                &mut pinned,
+                &mut directories,
             )?;
         }
     }
     #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let after = root.metadata()?;
+        let current = fs::metadata(measurement_dir)?;
+        if (
+            before.dev(),
+            before.ino(),
+            before.mtime(),
+            before.mtime_nsec(),
+            before.ctime(),
+            before.ctime_nsec(),
+        ) != (
+            after.dev(),
+            after.ino(),
+            after.mtime(),
+            after.mtime_nsec(),
+            after.ctime(),
+            after.ctime_nsec(),
+        ) || (
+            after.dev(),
+            after.ino(),
+            after.mtime(),
+            after.mtime_nsec(),
+            after.ctime(),
+            after.ctime_nsec(),
+        ) != (
+            current.dev(),
+            current.ino(),
+            current.mtime(),
+            current.mtime_nsec(),
+            current.ctime(),
+            current.ctime_nsec(),
+        ) {
+            return Err(std::io::Error::other(
+                "private artifact directory changed during scan",
+            ));
+        }
+    }
+    directories.push(PrivateDirectorySnapshot {
+        path: measurement_dir.to_path_buf(),
+        file: root,
+        metadata: before,
+    });
+    #[cfg(unix)]
     let private_identity_inodes = {
         use std::os::unix::fs::MetadataExt;
         let mut inodes = BTreeSet::new();
-        for path in &private_identity_paths {
-            let metadata = fs::metadata(path)?;
+        for file in &pinned {
+            let metadata = file.metadata()?;
             inodes.insert((metadata.dev(), metadata.ino()));
         }
         inodes
     };
     Ok(PrivateArtifactIdentities {
         paths: private_identity_paths,
+        _pinned: pinned,
+        directories,
         #[cfg(unix)]
         inodes: private_identity_inodes,
     })
@@ -3022,8 +3193,40 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         let mut paths = std::collections::BTreeSet::new();
         let mut remaining = 0;
+        let mut pinned = Vec::new();
+        let mut directories = Vec::new();
         assert!(
-            super::collect_private_artifacts(&private, 0, &mut seen, &mut paths, &mut remaining)
+            super::collect_private_artifacts(
+                &private,
+                0,
+                &mut seen,
+                &mut paths,
+                &mut remaining,
+                &mut pinned,
+                &mut directories
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_file_identity_stays_pinned_after_replacement() {
+        let root =
+            crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-private-pin-").unwrap();
+        let private = root.join("opencode-tool-hook-diagnostic-owned");
+        std::fs::create_dir(&private).unwrap();
+        let file = private.join("diagnostic.json");
+        std::fs::write(&file, "private").unwrap();
+        let alias = root.join("alias.json");
+        std::fs::hard_link(&file, &alias).unwrap();
+        let identities = super::private_artifact_identities(&root).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, "replacement").unwrap();
+        assert!(
+            identities
+                .contains_opened(&std::fs::File::open(&alias).unwrap())
                 .is_err()
         );
         std::fs::remove_dir_all(root).unwrap();
