@@ -1,7 +1,86 @@
 //! Read-only report inputs and per-record decoding. Never publishes report files.
 use super::*;
-use std::io::Read;
+use std::io::{Read, Seek};
 mod campaign;
+
+/// A small optional artifact, held across raw-capture verification. This checks
+/// consistency of the observed file, not its authenticity or future stability.
+struct CaptureAdmissionSnapshot {
+    file: fs::File,
+    path: PathBuf,
+    metadata: fs::Metadata,
+    bytes: Vec<u8>,
+    value: Value,
+}
+
+impl CaptureAdmissionSnapshot {
+    fn open(path: PathBuf) -> Option<Self> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(&path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() || metadata.len() > 4096 {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        (&mut file).take(4097).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > 4096 {
+            return None;
+        }
+        let value = serde_json::from_slice(&bytes).ok()?;
+        let snapshot = Self {
+            file,
+            path,
+            metadata,
+            bytes,
+            value,
+        };
+        snapshot.stable_metadata().then_some(snapshot)
+    }
+
+    fn stable_metadata(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(opened) = self.file.metadata() else {
+                return false;
+            };
+            let Ok(current) = fs::symlink_metadata(&self.path) else {
+                return false;
+            };
+            let same = |left: &fs::Metadata, right: &fs::Metadata| {
+                left.is_file()
+                    && right.is_file()
+                    && left.dev() == right.dev()
+                    && left.ino() == right.ino()
+                    && left.len() == right.len()
+                    && left.mtime() == right.mtime()
+                    && left.mtime_nsec() == right.mtime_nsec()
+                    && left.ctime() == right.ctime()
+                    && left.ctime_nsec() == right.ctime_nsec()
+            };
+            same(&self.metadata, &opened) && same(&opened, &current)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    fn revalidated(&mut self) -> Option<&Value> {
+        if !self.stable_metadata() || self.file.rewind().is_err() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        (&mut self.file).take(4097).read_to_end(&mut bytes).ok()?;
+        (bytes == self.bytes && self.stable_metadata()).then_some(&self.value)
+    }
+}
 
 pub(crate) fn open_landlock_capture(directory: &Path) -> Result<Option<fs::File>, String> {
     let path = directory.join("landlock.stdout");
@@ -3302,6 +3381,22 @@ pub(super) fn load_collectors_for_run(
 }
 
 #[cfg(test)]
+pub(super) fn load_collectors_for_run_with_admission_hook(
+    measurement_dir: &Path,
+    run: &Value,
+    hook: impl FnOnce(),
+) -> Result<CollectorRecords, Error> {
+    load_collectors_inner_with_hooks(
+        measurement_dir,
+        true,
+        &mut BTreeMap::new(),
+        Some(run),
+        || {},
+        hook,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn load_collectors_with_hook(
     measurement_dir: &Path,
     measured: bool,
@@ -3317,6 +3412,17 @@ fn load_collectors_inner(
     metrics: &mut BTreeMap<String, f64>,
     run: Option<&Value>,
     after_load: impl FnOnce(),
+) -> Result<CollectorRecords, Error> {
+    load_collectors_inner_with_hooks(measurement_dir, measured, metrics, run, after_load, || {})
+}
+
+fn load_collectors_inner_with_hooks(
+    measurement_dir: &Path,
+    measured: bool,
+    metrics: &mut BTreeMap<String, f64>,
+    run: Option<&Value>,
+    after_load: impl FnOnce(),
+    after_admissions: impl FnOnce(),
 ) -> Result<CollectorRecords, Error> {
     let mut series = BTreeMap::new();
     let mut host_metadata = None;
@@ -3543,13 +3649,13 @@ fn load_collectors_inner(
                 ),
             );
             let filename = format!("{collector}-capture-admission.json");
-            if let Ok(bytes) = read_collector_evidence(measurement_dir, &filename, 4096)
-                && let Ok(admission) = serde_json::from_slice::<Value>(&bytes)
+            if let Some(admission) = CaptureAdmissionSnapshot::open(measurement_dir.join(filename))
             {
                 consistency_admissions.insert(collector, admission);
             }
         }
     }
+    after_admissions();
     documents.remove("callback-window-evidence");
     validate_recorded_semantic_operations(&mut documents)?;
     let mut apparmor_details_verified = false;
@@ -3712,7 +3818,9 @@ fn load_collectors_inner(
             "apparmor",
             apparmor_lifecycle.as_ref(),
             consistency_receipts.get("apparmor"),
-            consistency_admissions.get("apparmor"),
+            consistency_admissions
+                .get_mut("apparmor")
+                .and_then(CaptureAdmissionSnapshot::revalidated),
             temporal_run.as_ref(),
             lifecycle_matches,
         );
@@ -4057,7 +4165,9 @@ fn load_collectors_inner(
             "landlock",
             landlock_lifecycle.as_ref(),
             consistency_receipts.get("landlock"),
-            consistency_admissions.get("landlock"),
+            consistency_admissions
+                .get_mut("landlock")
+                .and_then(CaptureAdmissionSnapshot::revalidated),
             temporal_run.as_ref(),
             lifecycle_matches,
         );

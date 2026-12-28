@@ -39,6 +39,15 @@ pub(crate) fn test_capture_consistency_report(
     Ok((documents, html))
 }
 #[cfg(test)]
+pub(crate) fn test_capture_consistency_report_with_hook(
+    path: &Path,
+    run: &Value,
+    hook: impl FnOnce(),
+) -> Result<BTreeMap<String, Value>, Error> {
+    source::load_collectors_for_run_with_admission_hook(path, run, hook)
+        .map(|(_, _, _, documents)| documents)
+}
+#[cfg(test)]
 pub(crate) fn test_render_apparmor_details(
     path: &std::path::Path,
     output: &std::path::Path,

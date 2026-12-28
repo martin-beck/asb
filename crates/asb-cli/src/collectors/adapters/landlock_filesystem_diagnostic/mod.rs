@@ -1850,12 +1850,13 @@ impl measurements::Session {
             crate::evidence::Capture::create(&self.dir.join("landlock.stderr"))?,
         ];
         self.state::<CoreState>().borrow_mut().consistency_admission =
-            measurements::capture_consistency::Admission::observe(
+            measurements::capture_consistency::Admission::observe_and_publish(
                 self.capture_attempt.as_deref(),
                 &self.session_temporal_publication,
                 target,
-            )
-            .filter(|admission| admission.publish(&self.dir, "landlock").is_ok());
+                &self.dir,
+                "landlock",
+            );
         #[cfg(target_os = "linux")]
         let supervisor_quota = self.state::<CoreState>().borrow().capture_quota;
         #[cfg(target_os = "linux")]

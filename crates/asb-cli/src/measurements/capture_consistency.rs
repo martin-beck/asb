@@ -80,6 +80,16 @@ fn observation_requires_live_target_and_bounded_attempt() {
     )
     .unwrap();
     assert_eq!(saved, unchanged);
+    assert!(Admission::observe_and_publish(None, "session-1", target, &root, "landlock").is_none());
+    assert!(!root.join("landlock-capture-admission.json").exists());
+    assert!(
+        Admission::observe_and_publish(Some("attempt-1"), "session-1", target, &root, "landlock")
+            .is_some()
+    );
+    assert!(
+        Admission::observe_and_publish(Some("attempt-2"), "session-2", target, &root, "landlock")
+            .is_none()
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 impl Admission {
@@ -134,6 +144,18 @@ impl Admission {
             clock_domain: clock.map(|value| value.domain),
             pid_namespace,
         })
+    }
+
+    /// Sample and persist the optional observation without changing collector startup.
+    pub(crate) fn observe_and_publish(
+        attempt: Option<&str>,
+        publication: &str,
+        target: ProcessIdentity,
+        directory: &std::path::Path,
+        collector: &str,
+    ) -> Option<Self> {
+        Self::observe(attempt, publication, target)
+            .filter(|admission| admission.publish(directory, collector).is_ok())
     }
 
     pub(crate) fn finish(
