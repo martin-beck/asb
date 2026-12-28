@@ -1,5 +1,6 @@
 //! Bounded AppArmor CO-RE wire decoder. An incomplete stream never authorizes
 //! an observed-complete result.
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
 
@@ -78,6 +79,8 @@ pub(super) struct Exit {
 
 #[derive(Debug)]
 pub(super) struct Stream {
+    pub raw_sha256: [u8; 32],
+    pub raw_bytes: u64,
     pub version: u16,
     pub target: Option<TargetReceipt>,
     pub events: Vec<Event>,
@@ -488,6 +491,7 @@ fn decode_reader_mixed_with_limit(
 ) -> Result<Stream, String> {
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, reader);
     let mut consumed = 0u64;
+    let mut digest = Sha256::new();
     let mut sequence = 0;
     let mut version = None;
     let mut target = None;
@@ -578,6 +582,8 @@ fn decode_reader_mixed_with_limit(
         reader
             .read_exact(&mut payload[..length - HEADER])
             .map_err(|_| "truncated AppArmor frame body")?;
+        digest.update(h);
+        digest.update(&payload[..length - HEADER]);
         let body = &payload[..length - HEADER];
         match kind {
             1 if sequence == 1 => {
@@ -910,6 +916,8 @@ fn decode_reader_mixed_with_limit(
         target.is_some_and(|value| value.attach),
     );
     Ok(Stream {
+        raw_sha256: digest.finalize().into(),
+        raw_bytes: consumed,
         version: version.unwrap() as u16,
         target,
         events,
@@ -1395,6 +1403,45 @@ mod tests {
         let evidence = super::super::lifecycle_document(&stream, false);
         assert_eq!(evidence["observed_exits"], MAX_EXITS as u64 + 1);
         assert_eq!(evidence["unretained_exits"], MAX_EXITS as u64 + 1 - 128);
+    }
+
+    #[test]
+    fn lifecycle_fork_limit_rejects_excess_without_consistency_receipt() {
+        let version = 19;
+        let mut target = [0u8; 24];
+        target[0..4].copy_from_slice(&100_000u32.to_le_bytes());
+        target[8..16].copy_from_slice(&1u64.to_le_bytes());
+        target[16..24].copy_from_slice(&100u64.to_le_bytes());
+        let mut bytes = versioned_frame(version, 1, 1, &target);
+        for id in 0..82u16 {
+            let mut receipt = [0u8; 8];
+            receipt[0..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(versioned_frame(version, 4, u64::from(id) + 2, &receipt));
+        }
+        for index in 0..=MAX_FORKS {
+            let mut fork = [0u8; 56];
+            for (offset, value) in [
+                (0, 100_000u32),
+                (4, 100_000),
+                (8, index as u32 + 1),
+                (12, index as u32 + 1),
+            ] {
+                fork[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            for (offset, value) in [
+                (16, 1u64),
+                (24, 1),
+                (32, 20_000_000),
+                (40, 10_000_000),
+                (48, 10_000_000),
+            ] {
+                fork[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend(versioned_frame(version, 5, index as u64 + 84, &fork));
+        }
+        let error = decode(&bytes).unwrap_err();
+        assert!(error.contains("process-lineage bound exceeded"), "{error}");
     }
 
     #[test]
