@@ -4,13 +4,16 @@ Supervisor apply interval reports include bounded counts by replay ordinal and
 snapshot sequence as well as by turn. After workload cleanup, a bounded local
 controller apply receipt is compared with the operations seen by each collector.
 The comparison reports how many operations with observed hooks match a completed
-receipt operation, and separately counts completed receipt operations without
-observed hooks. An operation without observed hooks is not necessarily a failure.
+receipt operation, and separately counts completed receipt operations with known
+ordinals without matched observed hooks and completed operations with unknown
+ordinals. An operation without observed hooks is not necessarily a failure.
 All outcomes remain unverified diagnostics: matching does not establish producer
 custody, collector completeness or causal ownership. Events outside uniquely
 observed apply intervals remain unassigned. Receipt retention is best-effort
 during workload cleanup, before measurement publication; missing, malformed,
 ambiguous or oversized artifacts leave this comparison unavailable.
+The saved comparison is not revalidated against the receipt when reports are
+regenerated and is identified as a previously recorded, unverified snapshot.
 
 When optional supervisor kernel markers are active, snapshot replay starts its
 sync command through a staged pre-exec child. A bounded Unix-socket rendezvous

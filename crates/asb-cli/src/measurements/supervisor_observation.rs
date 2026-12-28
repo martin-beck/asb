@@ -44,6 +44,7 @@ pub(crate) fn apply_receipt_consistency(receipt: &Value, join: &Value) -> Value 
     let mut active = BTreeMap::<u64, Option<u64>>::new();
     let mut seen = BTreeSet::new();
     let mut completed = BTreeSet::new();
+    let mut completed_without_ordinal = 0usize;
     for event in events {
         if !event.as_object().is_some_and(|object| {
             object.len() == 4
@@ -75,6 +76,8 @@ pub(crate) fn apply_receipt_consistency(receipt: &Value, join: &Value) -> Value 
                     Some("completed") => {
                         if let Some(ordinal) = ordinal {
                             completed.insert((ordinal, sequence));
+                        } else {
+                            completed_without_ordinal += 1;
                         }
                     }
                     Some("failed") => (),
@@ -100,10 +103,11 @@ pub(crate) fn apply_receipt_consistency(receipt: &Value, join: &Value) -> Value 
         .collect();
     let matching = observed.intersection(&completed).count();
     json!({"status":if observed.is_empty() { "no-observed-operations" } else if matching == observed.len() { "observed-operations-matched-unverified" } else { "observed-operations-unmatched-unverified" },
-        "scope":"unverified diagnostic; not proof of completeness or causality",
+        "scope":"previously recorded unverified comparison, not revalidated against the receipt at report time; not proof of completeness or causality",
         "observed_operations":observed.len(), "matching_operations":matching,
         "unmatched_operations":observed.len() - matching, "receipt_completed_operations":completed.len(),
-        "receipt_without_observed_hooks":completed.len() - matching})
+        "receipt_without_observed_hooks":completed.len() - matching,
+        "receipt_completed_without_ordinal":completed_without_ordinal})
 }
 
 pub(crate) fn valid_apply_receipt_consistency(value: &Value, join: &Value) -> bool {
@@ -125,17 +129,28 @@ pub(crate) fn valid_apply_receipt_consistency(value: &Value, join: &Value) -> bo
                         .zip(row["snapshot_sequence"].as_u64())
                 })
                 .collect();
-            let (Some(count), Some(matching), Some(unmatched), Some(receipt), Some(without_hooks)) = (
+            let (
+                Some(count),
+                Some(matching),
+                Some(unmatched),
+                Some(receipt),
+                Some(without_hooks),
+                Some(without_ordinal),
+            ) = (
                 value["observed_operations"].as_u64(),
                 value["matching_operations"].as_u64(),
                 value["unmatched_operations"].as_u64(),
                 value["receipt_completed_operations"].as_u64(),
                 value["receipt_without_observed_hooks"].as_u64(),
-            ) else {
+                value["receipt_completed_without_ordinal"].as_u64(),
+            )
+            else {
                 return false;
             };
             count == observed.len() as u64
-                && receipt <= MAX_MARKERS as u64
+                && receipt
+                    .checked_add(without_ordinal)
+                    .is_some_and(|total| total <= (MAX_MARKERS / 2) as u64)
                 && matching <= receipt
                 && matching.checked_add(unmatched) == Some(count)
                 && matching.checked_add(without_hooks) == Some(receipt)
@@ -772,6 +787,7 @@ mod tests {
         assert_eq!(result["status"], "observed-operations-matched-unverified");
         assert_eq!(result["matching_operations"], 1);
         assert_eq!(result["receipt_without_observed_hooks"], 0);
+        assert_eq!(result["receipt_completed_without_ordinal"], 0);
         assert!(valid_apply_receipt_consistency(&result, &join));
         let mut extra = receipt.clone();
         extra["received"] = json!(4);
@@ -783,6 +799,25 @@ mod tests {
         assert_eq!(result["status"], "observed-operations-matched-unverified");
         assert_eq!(result["receipt_without_observed_hooks"], 1);
         assert!(valid_apply_receipt_consistency(&result, &join));
+        let mut unknown = extra.clone();
+        unknown["received"] = json!(6);
+        unknown["events"].as_array_mut().unwrap().extend([
+            json!({"phase":"begin","snapshot_sequence":4,"ordinal_candidate":null,"outcome":null}),
+            json!({"phase":"end","snapshot_sequence":4,"ordinal_candidate":null,"outcome":"completed"}),
+        ]);
+        let unknown_result = apply_receipt_consistency(&unknown, &join);
+        assert_eq!(unknown_result["receipt_completed_operations"], 2);
+        assert_eq!(unknown_result["receipt_without_observed_hooks"], 1);
+        assert_eq!(unknown_result["receipt_completed_without_ordinal"], 1);
+        assert!(valid_apply_receipt_consistency(&unknown_result, &join));
+        let mut malformed_unknown = unknown_result.clone();
+        malformed_unknown["receipt_completed_without_ordinal"] = json!(MAX_MARKERS);
+        assert!(!valid_apply_receipt_consistency(&malformed_unknown, &join));
+        malformed_unknown
+            .as_object_mut()
+            .unwrap()
+            .remove("receipt_completed_without_ordinal");
+        assert!(!valid_apply_receipt_consistency(&malformed_unknown, &join));
         let mut tampered = result.clone();
         tampered["receipt_without_observed_hooks"] = json!(0);
         assert!(!valid_apply_receipt_consistency(&tampered, &join));

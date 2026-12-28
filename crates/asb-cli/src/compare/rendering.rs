@@ -2885,10 +2885,11 @@ fn render_streamed_apply_observation(value: &Value) -> String {
             | Some("observed-operations-unmatched-unverified") => {
                 let receipt = &value["apply_receipt"];
                 format!(
-                    "<p>Apply receipt: matched {} of {} operations with observed hooks; {} completed receipt operations had no observed hooks. This unverified comparison is not proof of completeness or causality.</p>",
+                    "<p>Previously recorded, unverified apply receipt comparison (the receipt is not revalidated when this report is generated): matched {} of {} operations with observed hooks; {} completed receipt operations with known ordinals had no matched observed hooks; {} completed receipt operations had unknown ordinals and could not be compared. This is not proof of completeness or causality.</p>",
                     receipt["matching_operations"].as_u64()?,
                     receipt["observed_operations"].as_u64()?,
-                    receipt["receipt_without_observed_hooks"].as_u64()?
+                    receipt["receipt_without_observed_hooks"].as_u64()?,
+                    receipt["receipt_completed_without_ordinal"].as_u64()?
                 )
             }
             _ => "<p>Apply receipt consistency: unavailable.</p>".into(),
@@ -6535,10 +6536,12 @@ mod tests {
         let join = serde_json::json!({"status":"partial","marker_quality":"unqualified-live-attach",
             "observed":1,"assigned":[{"turn":1,"hook":7,"count":1}],"unmatched":{},
             "operations":[{"turn":1,"ordinal":0,"snapshot_sequence":2,"hook":7,"count":1}],
-            "apply_receipt":{"status":"observed-operations-matched-unverified","matching_operations":1,"observed_operations":1,"receipt_without_observed_hooks":2}});
+            "apply_receipt":{"status":"observed-operations-matched-unverified","matching_operations":1,"observed_operations":1,"receipt_without_observed_hooks":2,"receipt_completed_without_ordinal":3}});
         let html = render_streamed_apply_observation(&join);
         assert!(html.contains("<td>1</td><td>0</td><td>2</td><td>7</td><td>1</td>"));
-        assert!(html.contains("matched 1 of 1 operations with observed hooks; 2 completed receipt operations had no observed hooks"));
+        assert!(html.contains("Previously recorded, unverified apply receipt comparison"));
+        assert!(html.contains("receipt is not revalidated when this report is generated"));
+        assert!(html.contains("matched 1 of 1 operations with observed hooks; 2 completed receipt operations with known ordinals had no matched observed hooks; 3 completed receipt operations had unknown ordinals"));
         assert!(html.contains("not proof of completeness or causality"));
     }
 
