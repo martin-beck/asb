@@ -828,6 +828,7 @@ handlers.turn_start();
 handlers.tool_execution_start({toolCallId:'private-call',toolName:'bash',args:{secret:'private-argument'}});
 diagnostic.observer.observe('private-call');
 diagnostic.observer.observe('unknown-private-call');
+diagnostic.observer.observeLaunch('private-call', 987654);
 handlers.tool_execution_end({toolCallId:'private-call',toolName:'bash',result:'private-result'});
 handlers.turn_end({message:{role:'assistant',usage:{input:1,output:2,cacheRead:0,cacheWrite:0},content:[{type:'toolCall',id:'private-call'}]},toolResults:[{toolName:'bash',toolCallId:'private-call'}]});
 handlers.agent_end({messages:[]});
@@ -856,7 +857,13 @@ handlers.agent_end({messages:[]});
         let frozen = owner.freeze();
         assert!(!frozen.error);
         let text = std::str::from_utf8(frozen.bytes("pi-summary.json").unwrap()).unwrap();
-        for secret in [&key, "private-call", "private-argument", "private-result"] {
+        for secret in [
+            &key,
+            "private-call",
+            "private-argument",
+            "private-result",
+            "987654",
+        ] {
             assert!(!text.contains(secret));
         }
         let summary: serde_json::Value = serde_json::from_str(text).unwrap();
@@ -869,6 +876,13 @@ handlers.agent_end({messages:[]});
             serde_json::json!([{"marker_operation":"tool-1","turn":1}])
         );
         assert_eq!(diagnostic["unmatched"], 1);
+        assert_eq!(diagnostic["bash_launch"]["status"], "unverified-diagnostic");
+        assert_eq!(diagnostic["bash_launch"]["process_generation"], "unknown");
+        assert_eq!(diagnostic["bash_launch"]["causal_ownership"], "unknown");
+        assert_eq!(
+            diagnostic["bash_launch"]["entries"],
+            serde_json::json!([{"marker_operation":"tool-1","turn":1}])
+        );
         let settlement = owner.handoff_and_settle();
         assert!(settlement.error.is_none());
 
@@ -901,12 +915,113 @@ handlers.agent_end({messages:[]});
             serde_json::json!([])
         );
         assert_eq!(summary["executor_entry_diagnostic"]["unmatched"], 2);
+        assert_eq!(
+            summary["executor_entry_diagnostic"]["bash_launch"]["entries"],
+            serde_json::json!([])
+        );
+        assert_eq!(
+            summary["executor_entry_diagnostic"]["bash_launch"]["unmatched"],
+            1
+        );
+
+        // A missing child identity invalidates all launch matches without
+        // affecting the independently useful executor-entry diagnostic.
+        let script = std::fs::read_to_string(root.join("test.mjs"))
+            .unwrap()
+            .replace(
+                "diagnostic.observer.observe('private-call');\ndiagnostic.observer.observe('private-call');",
+                "diagnostic.observer.observe('private-call');\ndiagnostic.observer.observe('unknown-private-call');",
+            )
+            .replace(
+                "diagnostic.observer.observeLaunch('private-call', 987654);",
+                "diagnostic.observer.observeLaunch('private-call', undefined);",
+            );
+        std::fs::write(root.join("test.mjs"), script).unwrap();
+        let path = root.join("launch-loss.json");
+        let output = std::process::Command::new("node")
+            .arg(root.join("test.mjs"))
+            .env("ASB_PI_SUMMARY_PATH", &path)
+            .env("ASB_PI_CALL_JOIN_KEY", &key)
+            .env("ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC", "1")
+            .env("ASB_NATIVE_MODE", "record")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            summary["executor_entry_diagnostic"]["bash_launch"]["unknown"],
+            1
+        );
+        assert_eq!(
+            summary["executor_entry_diagnostic"]["bash_launch"]["entries"],
+            serde_json::json!([])
+        );
+
+        // Duplicate launches for one private call are not a unique match.
+        let script = std::fs::read_to_string(root.join("test.mjs"))
+            .unwrap()
+            .replace(
+                "diagnostic.observer.observeLaunch('private-call', undefined);",
+                "diagnostic.observer.observeLaunch('private-call', 10);\ndiagnostic.observer.observeLaunch('private-call', 11);",
+            );
+        std::fs::write(root.join("test.mjs"), script).unwrap();
+        let path = root.join("duplicate-launch.json");
+        let output = std::process::Command::new("node")
+            .arg(root.join("test.mjs"))
+            .env("ASB_PI_SUMMARY_PATH", &path)
+            .env("ASB_PI_CALL_JOIN_KEY", &key)
+            .env("ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC", "1")
+            .env("ASB_NATIVE_MODE", "record")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            summary["executor_entry_diagnostic"]["bash_launch"]["unmatched"],
+            2
+        );
+        assert_eq!(
+            summary["executor_entry_diagnostic"]["bash_launch"]["entries"],
+            serde_json::json!([])
+        );
+
+        // Saturation is reported and prevents publishing even otherwise
+        // unique launch matches.
+        let script = std::fs::read_to_string(root.join("test.mjs"))
+            .unwrap()
+            .replace(
+                "diagnostic.observer.observeLaunch('private-call', 10);\ndiagnostic.observer.observeLaunch('private-call', 11);",
+                "diagnostic.observer.observeLaunch('private-call', 10);\nfor (let i=0; i<2048; i++) diagnostic.observer.observeLaunch(`other-${i}`, 12);",
+            );
+        std::fs::write(root.join("test.mjs"), script).unwrap();
+        let path = root.join("launch-overflow.json");
+        let output = std::process::Command::new("node")
+            .arg(root.join("test.mjs"))
+            .env("ASB_PI_SUMMARY_PATH", &path)
+            .env("ASB_PI_CALL_JOIN_KEY", &key)
+            .env("ASB_PI_EXECUTOR_ENTRY_DIAGNOSTIC", "1")
+            .env("ASB_NATIVE_MODE", "record")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            summary["executor_entry_diagnostic"]["bash_launch"]["dropped"],
+            1
+        );
+        assert_eq!(
+            summary["executor_entry_diagnostic"]["bash_launch"]["entries"],
+            serde_json::json!([])
+        );
 
         let script = std::fs::read_to_string(root.join("test.mjs"))
             .unwrap()
             .replace(
-                "diagnostic.observer.observe('private-call');\nhandlers.tool_execution_end",
-                "diagnostic.observer.observe(null);\nhandlers.tool_execution_end",
+                "diagnostic.observer.observe('unknown-private-call');",
+                "diagnostic.observer.observe(null);",
             );
         std::fs::write(root.join("loss.mjs"), script).unwrap();
         let loss = root.join("loss.json");
@@ -1513,6 +1628,35 @@ function publish(event) {
         order:'canonical-marker-order-not-executor-sequence',
         causal_ownership:'unknown', process_generation:'unknown', async_work:'unresolved',
         entries, unmatched, dropped, unknown, errors};
+      const {launches, launchDropped, launchUnknown, launchErrors} = observed;
+      if (Array.isArray(launches) && launches.length <= MAX_MARKER_BINDINGS &&
+          (state !== 'unsupported' || launches.length === 0) &&
+          [launchDropped, launchUnknown, launchErrors].every(value => number(value) !== undefined)) {
+        const copiedLaunches = [];
+        const launchLength = launches.length;
+        if (!Number.isSafeInteger(launchLength) || launchLength < 0 || launchLength > MAX_MARKER_BINDINGS) throw new Error('invalid diagnostic');
+        for (let index = 0; index < launchLength; index++) {
+          const digest = launches[index];
+          if (typeof digest !== 'string' || !/^[0-9a-f]{64}$/.test(digest)) throw new Error('invalid diagnostic');
+          copiedLaunches.push(digest);
+        }
+        const launchCounts = new Map();
+        for (const digest of copiedLaunches) launchCounts.set(digest, (launchCounts.get(digest) || 0) + 1);
+        const launchEntries = [];
+        let launchUnmatched = 0;
+        const launchUsable = usable && launchDropped === 0 && launchUnknown === 0 && launchErrors === 0;
+        for (const digest of copiedLaunches) {
+          const candidate = launchUsable ? matches.get(digest) : undefined;
+          if (!candidate || launchCounts.get(digest) !== 1 || counts.get(digest) !== 1) { launchUnmatched++; continue; }
+          launchEntries.push({marker_operation:candidate.operation, turn:candidate.turn});
+        }
+        launchEntries.sort((a,b) => a.turn-b.turn || Number(a.marker_operation.slice(5))-Number(b.marker_operation.slice(5)));
+        summary.executor_entry_diagnostic.bash_launch = {schema_version:1,
+          source:'pi-bash-child-handle', status:'unverified-diagnostic',
+          process_generation:'unknown', causal_ownership:'unknown',
+          order:'canonical-marker-order-not-launch-sequence', entries:launchEntries,
+          unmatched:launchUnmatched, dropped:launchDropped, unknown:launchUnknown, errors:launchErrors};
+      }
     }
   } catch { /* Optional evidence must not change agent completion. */ }
   if (!markerBindingValid) markerBindings.length = 0;

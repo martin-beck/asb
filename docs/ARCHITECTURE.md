@@ -18,6 +18,13 @@ provisional. It neither qualifies those inputs nor establishes actual capture
 completeness, security isolation, or causal ownership. Pi and OpenCode have no
 qualified producer connected to it.
 
+The opt-in Pi 0.73.1 record-only bash diagnostic additionally observes a
+built-in local operations child handle at the explicit spawn call. It retains
+only bounded, unverified marker matches and counters, not PIDs or arguments.
+It does not establish a process generation, successful exec, causal ownership,
+collector association or coverage of custom tools and replay. Unsupported
+source layouts remain unchanged and observations with loss remain unmatched.
+
 Agent-tree session summaries may contain an unverified diagnostic-only
 `process_lifecycle` v1 sample from each collector's captured stream. It retains
 the first 128 observations of each kind, grouped by kind rather than ordered,
