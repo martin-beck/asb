@@ -15,6 +15,7 @@ def main(argv):
     marker_descriptor = int(argv[3])
     os.set_inheritable(error_descriptor, False)
     channel = socket.socket(fileno=descriptor)
+    acknowledged = False
     try:
         channel.settimeout(2)
         challenge = channel.recv(16)
@@ -25,7 +26,7 @@ def main(argv):
                     channel.sendmsg([b'ASL1' + challenge],
                                     [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
                                       array.array('i', [pidfd]))])
-                    channel.recv(2)
+                    acknowledged = channel.recv(2) == b'OK'
                 finally:
                     os.close(pidfd)
             except (AttributeError, OSError):
@@ -36,11 +37,12 @@ def main(argv):
         channel.close()
     if marker_descriptor >= 0:
         try:
-            import ctypes
-            marker = ctypes.CDLL('/proc/self/fd/'+str(marker_descriptor)).asb_replay_child_marker
-            marker.argtypes = (ctypes.c_uint64,)*4
-            marker.restype = None
-            marker(*(int(value) for value in argv[4:8]))
+            if acknowledged:
+                import ctypes
+                marker = ctypes.CDLL('/proc/self/fd/'+str(marker_descriptor)).asb_replay_child_marker
+                marker.argtypes = (ctypes.c_uint64,)*4
+                marker.restype = None
+                marker(*(int(value) for value in argv[4:8]))
         except Exception:
             pass
         finally:

@@ -430,10 +430,11 @@ class SnapshotApplier:
                     if witness is not None:
                         ticks, pidfd = witness
                         try:
-                            try:self.launch_marker(self.launch_context, sequence, process.pid, ticks)
+                            try:
+                                marked = self.launch_marker(self.launch_context, sequence, process.pid, ticks)
+                                if marked is not False:
+                                    parent.send(b'OK')
                             except Exception:pass
-                            try:parent.send(b'OK')
-                            except OSError:pass
                         finally:os.close(pidfd)
                 finally:
                     parent.close()
@@ -587,13 +588,16 @@ class SnapshotReplay:
             self.kernel_marker = None
 
     def _kernel_launch(self, alias, sequence, pid, ticks):
-        if self.kernel_marker is None:return
-        try:self.kernel_marker.observe_launch(alias, sequence, pid, ticks)
+        if self.kernel_marker is None:return False
+        try:
+            self.kernel_marker.observe_launch(alias, sequence, pid, ticks)
+            return True
         except Exception:
             self.kernel_marker_failures += 1
             try:self.kernel_marker.close()
             except Exception:pass
             self.kernel_marker = None
+            return False
 
     def _apply_receipt(self, phase, alias, sequence, outcome=None):
         if self.apply_receipt is not None:

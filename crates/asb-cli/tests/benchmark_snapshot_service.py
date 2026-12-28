@@ -2601,6 +2601,40 @@ class SnapshotServiceTest(unittest.TestCase):
             parent.close();os.close(error_read)
         self.assertEqual(process.wait(timeout=5),0)
 
+    @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open') and shutil.which('cc'), 'Linux pidfds and C compiler required')
+    def test_snapshot_sync_child_marker_requires_explicit_parent_ack(self):
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as directory:
+            root=Path(directory); output=root/'marker'; library=root/'marker.so'
+            source=root/'marker.c'
+            source.write_text('#include <stdlib.h>\n#include <stdio.h>\n'
+                              'void asb_replay_child_marker(unsigned long a,unsigned long b,unsigned long c,unsigned long d) '
+                              '{FILE *f=fopen(getenv("ASB_TEST_MARKER"),"w");if(f)fclose(f);}\n')
+            subprocess.run(['cc','-shared','-fPIC',str(source),'-o',str(library)],check=True)
+            marker_fd=os.open(library,os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                for response,expected in [(b'OK',True),(b'NO',False),(b'',False)]:
+                    if output.exists():output.unlink()
+                    parent,child=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+                    parent.setsockopt(socket.SOL_SOCKET,socket.SO_PASSCRED,1)
+                    error_read,error_write=os.pipe2(os.O_CLOEXEC)
+                    process=subprocess.Popen([sys.executable,'-B','-S',str(ROOT/'assets/benchmarks/asb_snapshot_launch.py'),
+                                              str(child.fileno()),str(error_write),str(marker_fd),'1','2','3','4',sys.executable,'-c','pass'],
+                                             pass_fds=(child.fileno(),error_write,marker_fd),
+                                             env={**os.environ,'ASB_TEST_MARKER':str(output)},
+                                             stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                    child.close();os.close(error_write)
+                    try:
+                        witness=asb_snapshot_service._launch_rendezvous(parent,process.pid,os.urandom(16))
+                        self.assertIsNotNone(witness)
+                        _,pidfd=witness
+                        os.close(pidfd)
+                        if response:parent.send(response)
+                    finally:
+                        parent.close();os.close(error_read)
+                    self.assertEqual(process.wait(timeout=5),0)
+                    self.assertEqual(output.exists(),expected)
+            finally:os.close(marker_fd)
+
     @unittest.skipUnless(sys.platform == 'linux' and hasattr(os,'pidfd_open'), 'Linux pidfds required')
     def test_snapshot_sync_preexec_preserves_command_failure(self):
         class Marker:

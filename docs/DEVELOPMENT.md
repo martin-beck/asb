@@ -18,6 +18,9 @@ Run the `test_snapshot_sync_preexec` Python tests and the focused
 optional supervisor sync pre-exec observation. Collector records remain
 provisional until stream settlement; their child namespace is not yet joined
 to full kernel lifecycle generations.
+Run `test_snapshot_sync_child_marker_requires_explicit_parent_ack` for the
+child acknowledgement path; missing acknowledgement continues replay without a
+child marker and does not qualify capture or operation ownership.
 
 Run the focused `phase_task_accounting`,
 `turn_observations_reconcile_full_raw_counts_and_unavailable_attribution`, and
