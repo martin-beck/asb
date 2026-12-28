@@ -1,5 +1,14 @@
 # Development
 
+`cargo test --locked --offline -p asb-cli --lib
+causal_task_attribution::tests` exercises the unwired, agent-independent
+operation/task streaming prototype using synthetic records. Exclusive context,
+including queued callbacks, is an external witness, not established here.
+Each collector needs its own qualified total-order merge and loss receipt; neither
+that merge nor transactional publication is implemented. Its successful
+settlement assumes externally qualified complete ordering and final sequence;
+the tests do not qualify Pi, OpenCode, a kernel collector, or replay.
+
 For shared security-collector lifecycle evidence, run the focused
 `lifecycle_evidence_distinguishes_pid_generations_and_reports_bounds`,
 `lifecycle_diagnostic_balances_high_volume_and_reports_per_kind_loss`,
