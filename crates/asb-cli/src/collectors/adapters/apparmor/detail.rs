@@ -1908,11 +1908,17 @@ mod tests {
                     Some(&crate::measurements::callback_windows::fixture_projection(
                         1, 30,
                     )),
+                    None,
                 )
                 .unwrap()
                 .unwrap();
             let summary = job().unwrap();
             assert_eq!(summary["observed"], 5);
+            assert_eq!(summary["phase_task_accounting"]["observed"], 5);
+            assert_eq!(
+                summary["phase_task_accounting"]["causal_ownership"],
+                "unknown"
+            );
             let processes = &summary["process_generations"];
             let retained: u64 = processes["generations"]
                 .as_array()
@@ -1952,6 +1958,7 @@ mod tests {
                         &boundaries,
                         Some(&sessions),
                         "second",
+                        None,
                         None,
                     )
                     .is_err()

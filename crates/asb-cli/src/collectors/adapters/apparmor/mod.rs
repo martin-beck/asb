@@ -1531,6 +1531,7 @@ impl CollectorAdapter for AppArmorCollector {
         sessions: Option<&turns::SessionTimeline>,
         publication: &str,
         callbacks: Option<&measurements::callback_windows::Projection>,
+        execution: Option<&turns::EdgeAttributionEnvelope>,
     ) -> Result<Option<crate::collectors::SessionTemporalJob>, String> {
         if !session.state::<State>().borrow().enabled {
             return Ok(None);
@@ -1550,6 +1551,7 @@ impl CollectorAdapter for AppArmorCollector {
             .ok_or("AppArmor event pages unavailable")?;
         let manifest = manifest.clone();
         let callbacks = callbacks.cloned();
+        let execution = execution.cloned();
         let dir = session.dir.clone();
         let publication = publication.to_owned();
         let attached = state.attached;
@@ -1563,6 +1565,11 @@ impl CollectorAdapter for AppArmorCollector {
         Ok(Some(Box::new(move || {
             let mut counter =
                 measurements::turn_attribution::SessionCounter::new(&boundaries, &sessions)?;
+            let mut phases = measurements::turn_attribution::PhaseTaskCounter::new(
+                &boundaries,
+                &sessions,
+                execution.as_ref(),
+            );
             let mut candidates = callbacks.as_ref().map(|projection| {
                 measurements::callback_windows::CandidateCounter::new(projection, &sessions)
             });
@@ -1576,6 +1583,9 @@ impl CollectorAdapter for AppArmorCollector {
                         .and_then(|value| clock.normalize(value));
                     let task = measurements::turn_attribution::Task::from_actor(&event["actor"]);
                     counter.observe_process(start, end, None, task, root, hz);
+                    if let Some(phases) = &mut phases {
+                        phases.observe(start, end, task);
+                    }
                     if let Some(candidates) = &mut candidates {
                         candidates.observe(start, end)?;
                     }
@@ -1584,6 +1594,10 @@ impl CollectorAdapter for AppArmorCollector {
             })?;
             let mut document = counter.document("apparmor");
             document["process_generations"] = counter.process_document();
+            document["phase_task_accounting"] = phases.map_or_else(
+                || serde_json::json!({"schema_version":1,"status":"unavailable"}),
+                |counter| counter.document(),
+            );
             document["process_lifecycle"] = lifecycle_evidence.unwrap_or_else(||
                 serde_json::json!({"schema_version":1,"status":"unavailable","reason":"lifecycle evidence unavailable"}));
             if let Some(receipt) = consistency_receipt {
@@ -2457,6 +2471,7 @@ mod tests {
                         &boundaries,
                         Some(&sessions),
                         "fixture",
+                        None,
                         None,
                     )
                     .unwrap()

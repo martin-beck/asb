@@ -2578,6 +2578,18 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
                 })
         })
         .unwrap_or_default();
+    let phases = document
+        .get("phase_task_accounting")
+        .map(|value| {
+            render_phase_task_accounting(
+                value,
+                observed,
+                document.get("process_generations"),
+                document["incomplete_sessions"].as_bool(),
+            )
+            .unwrap_or_else(|| "<p>Phase and process accounting unavailable or invalid.</p>".into())
+        })
+        .unwrap_or_default();
     let capture_consistency = match document["controller_consistency"]["status"].as_str() {
         Some("matched-retained-raw-and-run") => {
             "<p>Controller capture receipt matches this run and the retained raw capture. This is a consistency check, not authentication, complete coverage or causal attribution.</p>"
@@ -2586,7 +2598,122 @@ fn session_temporal_summary(document: &Value, collector: &str) -> Option<String>
         _ => "",
     };
     Some(format!(
-        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; incomplete-session uncertainty: {incomplete_uncertain}; invalid clock or interval: {invalid}.</p>{quality}{spool}{capture_consistency}{incomplete_sessions}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>{processes}{callbacks}{replay}"
+        "<p>Captured hook intervals: {observed}; outside observed windows: {outside}; crossing a boundary: {boundary}; overlapping windows: {overlapping}; incomplete-session uncertainty: {incomplete_uncertain}; invalid clock or interval: {invalid}.</p>{quality}{spool}{capture_consistency}{incomplete_sessions}<table><thead><tr><th>Session</th><th>Turn</th><th>Intervals</th><th>Hook ID: intervals</th></tr></thead><tbody>{rows}</tbody></table>{processes}{phases}{callbacks}{replay}"
+    ))
+}
+
+fn render_phase_task_accounting(
+    value: &Value,
+    observed: u64,
+    processes: Option<&Value>,
+    incomplete_sessions: Option<bool>,
+) -> Option<String> {
+    use crate::measurements::turn_attribution::PHASE_NAMES;
+    if value["schema_version"] != 1
+        || value["status"] != "temporal-accounting"
+        || value["causal_ownership"] != "unknown"
+        || value["session_scope"] != "primary-session"
+        || value["observed"].as_u64()? != observed
+        || value["incomplete_sessions"].as_bool()? != incomplete_sessions?
+    {
+        return None;
+    }
+    let parse = |value: &Value| -> Option<Vec<u64>> {
+        let object = value.as_object()?;
+        if object.len() != PHASE_NAMES.len() {
+            return None;
+        }
+        PHASE_NAMES
+            .iter()
+            .map(|name| object.get(*name)?.as_u64())
+            .collect()
+    };
+    let phases = parse(&value["phases"])?;
+    if phases.iter().try_fold(0u64, |sum, n| sum.checked_add(*n))? != observed {
+        return None;
+    }
+    let unknown = value["unknown_identity"].as_u64()?;
+    let unretained = value["unretained_generation_events"].as_u64()?;
+    let rows = value["generations"].as_array()?;
+    if rows.len() > 256 {
+        return None;
+    }
+    let mut identities = std::collections::BTreeSet::new();
+    let mut generation_totals = std::collections::BTreeMap::new();
+    let mut counts = vec![0u64; PHASE_NAMES.len()];
+    let mut table = String::new();
+    for row in rows {
+        let pid = row["pid"].as_u64()?;
+        let generation = row["process_start_boottime_ns"].as_u64()?;
+        if pid == 0
+            || pid > u32::MAX as u64
+            || generation == 0
+            || !identities.insert((pid, generation))
+        {
+            return None;
+        }
+        let values = parse(&row["phases"])?;
+        let total = values.iter().try_fold(0u64, |sum, n| sum.checked_add(*n))?;
+        if total == 0 {
+            return None;
+        }
+        generation_totals.insert((pid, generation), total);
+        for (sum, n) in counts.iter_mut().zip(&values) {
+            *sum = sum.checked_add(*n)?;
+        }
+        let labels = PHASE_NAMES
+            .iter()
+            .zip(values)
+            .filter(|(_, n)| *n > 0)
+            .map(|(name, n)| format!("{name}: {n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        table.push_str(&format!(
+            "<tr><td>{pid}</td><td>{generation}</td><td>{total}</td><td>{labels}</td></tr>"
+        ));
+    }
+    let retained = counts.iter().try_fold(0u64, |sum, n| sum.checked_add(*n))?;
+    if retained.checked_add(unknown)?.checked_add(unretained)? != observed
+        || counts
+            .iter()
+            .zip(&phases)
+            .any(|(actual, total)| actual > total)
+    {
+        return None;
+    }
+    if let Some(processes) = processes {
+        if processes["unknown_identity"].as_u64()? != unknown
+            || processes["unretained_generation_events"].as_u64()? != unretained
+        {
+            return None;
+        }
+        let known = processes["generations"].as_array()?;
+        let mut reconciled = std::collections::BTreeSet::new();
+        if known.len() != rows.len()
+            || known.iter().any(|row| {
+                let Some(id) = row["pid"]
+                    .as_u64()
+                    .zip(row["process_start_boottime_ns"].as_u64())
+                else {
+                    return true;
+                };
+                !reconciled.insert(id)
+                    || generation_totals.get(&id).copied() != row["events"].as_u64()
+            })
+        {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    let totals = PHASE_NAMES
+        .iter()
+        .zip(phases)
+        .map(|(name, n)| format!("{name}: {n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "<details><summary>Primary phase and process accounting</summary><p>Retained observations only; primary-session phases are temporal context, not causal ownership. Delegated overlap and incomplete sessions remain uncertain. Unknown identity: {unknown}; events beyond generation limit: {unretained}.</p><p>{totals}</p><table><thead><tr><th>PID</th><th>Process start (boottime ns)</th><th>Events</th><th>Phase counts</th></tr></thead><tbody>{table}</tbody></table></details>"
     ))
 }
 
@@ -7098,6 +7225,30 @@ mod tests {
             apparmor_accounting_denominators(None, Some(&analysis), Some(&details))
                 .contains("accounting unavailable")
         );
+    }
+
+    #[test]
+    fn phase_task_accounting_requires_exact_generation_totals() {
+        use crate::measurements::turn_attribution::PHASE_NAMES;
+        let mut phases = serde_json::Map::new();
+        for name in PHASE_NAMES {
+            phases.insert(name.into(), json!(u64::from(name == "turn")));
+        }
+        let doc = json!({"schema_version":1,"status":"temporal-accounting","causal_ownership":"unknown",
+            "session_scope":"primary-session","incomplete_sessions":false,"observed":1,
+            "unknown_identity":0,"unretained_generation_events":0,"phases":phases,
+            "generations":[{"pid":7,"process_start_boottime_ns":9,"phases":phases}]});
+        let process = json!({"unknown_identity":0,"unretained_generation_events":0,
+            "generations":[{"pid":7,"process_start_boottime_ns":9,"events":1}]});
+        assert!(render_phase_task_accounting(&doc, 1, Some(&process), Some(false)).is_some());
+        let mut mismatch = process.clone();
+        mismatch["generations"][0]["events"] = json!(2);
+        assert!(render_phase_task_accounting(&doc, 1, Some(&mismatch), Some(false)).is_none());
+        assert!(render_phase_task_accounting(&doc, 1, Some(&process), Some(true)).is_none());
+        assert!(render_phase_task_accounting(&doc, 1, None, Some(false)).is_none());
+        let mut malformed = doc.clone();
+        malformed["phases"]["turn"] = json!(2);
+        assert!(render_phase_task_accounting(&malformed, 1, Some(&process), Some(false)).is_none());
     }
 
     #[test]

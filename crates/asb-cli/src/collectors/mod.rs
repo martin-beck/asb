@@ -929,6 +929,7 @@ pub(crate) trait CollectorAdapter: Sync {
         _: Option<&crate::measurements::turns::SessionTimeline>,
         _: &str,
         _: Option<&crate::measurements::callback_windows::Projection>,
+        _: Option<&crate::measurements::turns::EdgeAttributionEnvelope>,
     ) -> Result<Option<SessionTemporalJob>, String> {
         Ok(None)
     }

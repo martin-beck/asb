@@ -17,6 +17,14 @@ kernel lifecycle generation, and do not establish original agent-tool or
 per-turn causal ownership. The helper adds a bounded rendezvous and an extra
 exec when enabled; the ordinary uninstrumented sync path is unchanged.
 
+Agent-tree AppArmor and Landlock temporal summaries additionally partition the
+retained intervals into primary-session turn, inter-turn, outer-phase, boundary,
+and unknown categories, with bounded process-generation breakdowns. Overlapping
+observed sessions and incomplete session timelines remain uncertain. A process
+phase is temporal context only: it does not identify a causal operation or
+establish delegated-session coverage. Reports reconcile these counts against
+the corresponding process and capture summaries before display.
+
 Supervisor streams retain collector-ordered fork and exit records alongside
 apply markers and hook intervals. A separate direct-child temporal projection
 requires a unique generation, a matching observed exit, a bound apply window,

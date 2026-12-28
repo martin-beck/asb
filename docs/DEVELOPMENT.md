@@ -6,6 +6,13 @@ optional supervisor sync pre-exec observation. Collector records remain
 provisional until stream settlement; their child namespace is not yet joined
 to full kernel lifecycle generations.
 
+Run the focused `phase_task_accounting`,
+`turn_observations_reconcile_full_raw_counts_and_unavailable_attribution`, and
+`session_temporal_publication_consumes_the_validated_capture` tests for shared
+security-collector phase and process accounting. The phase categories describe
+primary-session temporal context, not causal ownership; incomplete and
+overlapping session evidence remains uncertain.
+
 When an OpenCode tool-hook diagnostic is retained, report downloads are copied
 from checked open descriptors into the report generation before rendering.
 Each copy is limited to 64 MiB and the report to 512 MiB; larger downloads are
