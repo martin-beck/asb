@@ -126,7 +126,7 @@ controller session; no settlement receipt is published, and an absent receipt
 does not establish that collection or cleanup succeeded.
 
 When that experimental marker handshake is enabled, snapshot replay can also
-send bounded apply observations on a separate nonblocking packet socket. The
+send bounded apply observations on a separate nonblocking framed stream. The
 controller may retain them as `snapshot-controller-apply-receipt.json`; this
 is an unverified diagnostic, not a settlement receipt or evidence of controller
 custody, complete capture, operation identity, or turn attribution. Invalid,
