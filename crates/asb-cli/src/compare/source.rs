@@ -3079,13 +3079,28 @@ pub(super) fn attach_supervisor_run_observation(
                 Some("not-recorded") => Some("not-recorded"),
                 _ => None,
             };
+            let hook_loss = match receipt["hook_quality"].as_str() {
+                Some("unqualified-live-attach") => Some(false),
+                Some("unavailable-recorded-loss") => Some(true),
+                _ => None,
+            };
+            // Older documents may omit the parent quality, but any explicit
+            // value must agree with the current collector receipt.
+            let hook_loss_consistent = hook_loss.is_some()
+                && match value.get("capture_quality") {
+                    None => true,
+                    Some(Value::Object(quality)) => quality
+                        .get("recorded_hook_loss")
+                        .is_none_or(|recorded| recorded.as_bool() == hook_loss),
+                    Some(_) => false,
+                }
+                && join
+                    .get("recorded_hook_loss")
+                    .is_none_or(|recorded| recorded.as_bool() == hook_loss);
             let collector_valid = receipt["status"] == "observed"
                 && marker_quality.is_some()
                 && join["marker_quality"].as_str() == marker_quality
-                && matches!(
-                    receipt["hook_quality"].as_str(),
-                    Some("unqualified-live-attach" | "unavailable-recorded-loss")
-                )
+                && hook_loss_consistent
                 && crate::measurements::supervisor_observation::valid_streamed_partition(join);
             let totals_valid = observation["schema_version"]
                 .as_u64()
@@ -3135,6 +3150,11 @@ pub(super) fn attach_supervisor_run_observation(
                 || !identity_valid
             {
                 value["replay_apply_observation"] = serde_json::json!({"status":"unavailable","reason":"current replay identity or turn binding unavailable"});
+            } else {
+                // This copy is derived from the validated current receipt,
+                // including when a historical document omitted the parent flag.
+                value["replay_apply_observation"]["recorded_hook_loss"] =
+                    serde_json::json!(hook_loss);
             }
         }
     }
@@ -4185,6 +4205,65 @@ mod landlock_qualification_tests {
             valid["landlock-supervisor-session-temporal"]["replay_apply_observation"]["status"],
             "partial"
         );
+        for collector in ["apparmor", "landlock"] {
+            let name = format!("{collector}-supervisor-session-temporal");
+            assert_eq!(
+                valid[&name]["replay_apply_observation"]["recorded_hook_loss"],
+                false
+            );
+            let mut lost_run = run.clone();
+            lost_run["supervisor_observation"]["collectors"][collector]["hook_quality"] =
+                "unavailable-recorded-loss".into();
+            let mut lost = initial.clone();
+            attach_supervisor_run_observation(&lost_run, &mut lost);
+            assert_eq!(lost[&name]["replay_apply_observation"]["status"], "partial");
+            assert_eq!(
+                lost[&name]["replay_apply_observation"]["recorded_hook_loss"],
+                true
+            );
+            assert_eq!(
+                lost[&name]["replay_apply_observation"]["assigned"][0]["count"],
+                1
+            );
+
+            for recorded in [
+                serde_json::json!(false),
+                serde_json::json!("unknown"),
+                serde_json::json!(null),
+            ] {
+                let mut contradictory = initial.clone();
+                contradictory.get_mut(&name).unwrap()["capture_quality"] =
+                    serde_json::json!({"recorded_hook_loss":recorded});
+                attach_supervisor_run_observation(&lost_run, &mut contradictory);
+                assert_eq!(
+                    contradictory[&name]["replay_apply_observation"]["status"],
+                    "unavailable"
+                );
+            }
+            let mut matching = initial.clone();
+            matching.get_mut(&name).unwrap()["capture_quality"] =
+                serde_json::json!({"recorded_hook_loss":true});
+            attach_supervisor_run_observation(&lost_run, &mut matching);
+            assert_eq!(
+                matching[&name]["replay_apply_observation"]["recorded_hook_loss"],
+                true
+            );
+            let mut malformed_quality = initial.clone();
+            malformed_quality.get_mut(&name).unwrap()["capture_quality"] = "invalid".into();
+            attach_supervisor_run_observation(&lost_run, &mut malformed_quality);
+            assert_eq!(
+                malformed_quality[&name]["replay_apply_observation"]["status"],
+                "unavailable"
+            );
+            let mut contradictory_join = initial.clone();
+            contradictory_join.get_mut(&name).unwrap()["replay_apply_observation"]["recorded_hook_loss"] =
+                false.into();
+            attach_supervisor_run_observation(&lost_run, &mut contradictory_join);
+            assert_eq!(
+                contradictory_join[&name]["replay_apply_observation"]["status"],
+                "unavailable"
+            );
+        }
         let detailed = serde_json::json!({"status":"observed","quality":"unqualified-live-attach","hook_quality":"unqualified-live-attach",
             "markers":[{"sequence":1,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":1,"generation":1,"leader_generation":1,"monotonic_ns":10,"pid":42,"tid":42},
                 {"sequence":3,"attempt_hi":1,"attempt_lo":2,"ordinal":0,"operation":2,"phase":2,"generation":1,"leader_generation":1,"monotonic_ns":15,"pid":42,"tid":42}],

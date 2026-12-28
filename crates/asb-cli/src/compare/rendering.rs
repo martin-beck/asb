@@ -2704,6 +2704,11 @@ fn render_streamed_apply_observation(value: &Value) -> String {
             _ => return None,
         };
         let observed = value.get("observed")?.as_u64()?;
+        let hook_loss = match value.get("recorded_hook_loss").and_then(Value::as_bool) {
+            Some(true) => "yes",
+            Some(false) => "none reported; capture may still be incomplete",
+            None => "unknown",
+        };
         let assigned = value.get("assigned")?.as_array()?;
         let unmatched = value.get("unmatched")?.as_object()?;
         let mut rows = String::new();
@@ -2720,7 +2725,7 @@ fn render_streamed_apply_observation(value: &Value) -> String {
             unassigned = unassigned.checked_add(count.as_u64()?)?;
         }
         Some(format!(
-            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}. Matches are temporal observations, not causal ownership; coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}; recorded hook loss: {hook_loss}. Matches are temporal observations, not causal ownership; coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
         ))
     }
     checked(value).unwrap_or_else(|| {
@@ -4584,6 +4589,17 @@ mod tests {
         assert!(html.contains("Replay apply interval observations"));
         assert!(html.contains("not causal ownership"));
         assert!(html.contains("<td>7</td><td>2</td>"));
+        assert!(html.contains("recorded hook loss: unknown"));
+        let mut lost_hooks = valid.clone();
+        lost_hooks["recorded_hook_loss"] = true.into();
+        let html = render_streamed_apply_observation(&lost_hooks);
+        assert!(html.contains("recorded hook loss: yes"));
+        assert!(html.contains("<td>7</td><td>2</td>"));
+        lost_hooks["recorded_hook_loss"] = false.into();
+        assert!(
+            render_streamed_apply_observation(&lost_hooks)
+                .contains("recorded hook loss: none reported; capture may still be incomplete")
+        );
         let mut malformed = valid.clone();
         malformed["observed"] = 4.into();
         assert!(render_streamed_apply_observation(&malformed).contains("unavailable or invalid"));

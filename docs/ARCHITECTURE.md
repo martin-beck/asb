@@ -196,6 +196,11 @@ unassigned. Marker and hook quality and collector settlement are reported
 separately. This does not establish causality, cover agent tool execution or
 account for events that were not captured. Marker-only receipts cannot provide
 hook counts and are shown as unavailable, not as zero.
+Apply-interval rows show hook-loss quality alongside marker quality. A current
+collector receipt supplies hook-loss quality when an older session summary
+omitted it; an explicitly contradictory or malformed recorded flag makes the
+join unavailable. Recorded hook loss does not discard captured intervals with
+intact markers, but their counts remain partial temporal observations.
 Small supervisor captures retain individual marker and hook records in the
 receipt. Larger captures fall back to bounded per-hook totals, without
 individual interval detail. The raw collector capture remains subject to its
