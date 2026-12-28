@@ -2881,8 +2881,54 @@ fn render_streamed_apply_observation(value: &Value) -> String {
             }
             Some(_) => return None,
         };
+        let replay_child = match value.get("preexec_launch") {
+            None => String::new(),
+            Some(child) if child["status"] == "unavailable" => {
+                "<p>Replay child-origin observations are unavailable.</p>".into()
+            }
+            Some(child) if child["status"] == "partial" => {
+                let mut child_rows = String::new();
+                for item in child["assigned"].as_array()? {
+                    let (turn, hook, count) = (
+                        item["turn"].as_u64()?,
+                        item["hook"].as_u64()?,
+                        item["count"].as_u64()?,
+                    );
+                    child_rows.push_str(&format!(
+                        "<tr><td>{turn}</td><td>{hook}</td><td>{count}</td></tr>"
+                    ));
+                }
+                format!(
+                    "<h5>Correlated child-origin observations</h5><p>A child-origin marker and collector-local fork are correlated with an apply and parent receipt. The receipt's namespace PID and start ticks are not reconciled with that child generation, so launch identity is unverified. These observations do not establish the original agent tool, successful exec, causality or complete coverage.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{child_rows}</tbody></table>"
+                )
+            }
+            Some(_) => return None,
+        };
+        let descendants = match value.get("replay_descendants") {
+            None => String::new(),
+            Some(child) if child["status"] == "unavailable" => {
+                "<p>Replay descendant observations are unavailable.</p>".into()
+            }
+            Some(child) if child["status"] == "partial" => {
+                let mut rows = String::new();
+                for item in child["assigned"].as_array()? {
+                    let (turn, hook, count) = (
+                        item["turn"].as_u64()?,
+                        item["hook"].as_u64()?,
+                        item["count"].as_u64()?,
+                    );
+                    rows.push_str(&format!(
+                        "<tr><td>{turn}</td><td>{hook}</td><td>{count}</td></tr>"
+                    ));
+                }
+                format!(
+                    "<h5>Correlated descendant observations</h5><p>Hooks in observed descendants of a child correlated to an apply. The root child's launch identity is unverified; process ancestry does not prove original agent-tool execution or causal ownership, and coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>"
+                )
+            }
+            Some(_) => return None,
+        };
         Some(format!(
-            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}; recorded hook loss: {hook_loss}. Matches are temporal observations, not causal ownership; coverage is incomplete.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>{child}"
+            "<h4>Replay apply interval observations</h4><p>Observed: {observed}; unmatched: {unassigned}; marker quality: {quality}; recorded hook loss: {hook_loss}. Matches are temporal observations, not causal ownership; coverage is incomplete. Child and descendant diagnostic views can overlap each other and the primary assigned or unmatched counts; do not add them.</p><table><thead><tr><th>Turn</th><th>Hook ID</th><th>Intervals</th></tr></thead><tbody>{rows}</tbody></table>{child}{replay_child}{descendants}"
         ))
     }
     checked(value).unwrap_or_else(|| {
@@ -4750,6 +4796,22 @@ mod tests {
         assert!(html.contains("not causal ownership"));
         assert!(html.contains("<td>7</td><td>2</td>"));
         assert!(html.contains("recorded hook loss: unknown"));
+        let mut replay_child = valid.clone();
+        replay_child["preexec_launch"] = serde_json::json!({"status":"partial",
+            "scope":"<script>untrusted</script>","assigned":[{"turn":1,"hook":7,"count":1}]});
+        replay_child["direct_child_temporal"] = serde_json::json!({"status":"partial",
+            "assigned":[{"turn":1,"hook":7,"count":1}]});
+        replay_child["replay_descendants"] = serde_json::json!({"status":"partial",
+            "assigned":[{"turn":1,"hook":7,"count":1}]});
+        let html = render_streamed_apply_observation(&replay_child);
+        assert!(html.contains("Correlated child-origin observations"));
+        assert!(html.contains("namespace PID and start ticks are not reconciled"));
+        assert!(html.contains("launch identity is unverified"));
+        assert!(html.contains("The root child's launch identity is unverified"));
+        assert!(html.contains("diagnostic views can overlap each other"));
+        assert!(html.contains("primary assigned or unmatched counts; do not add them"));
+        assert!(html.contains("<td>1</td><td>7</td><td>1</td>"));
+        assert!(!html.contains("<script>"));
         let mut lost_hooks = valid.clone();
         lost_hooks["recorded_hook_loss"] = true.into();
         let html = render_streamed_apply_observation(&lost_hooks);
