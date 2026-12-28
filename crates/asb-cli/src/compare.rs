@@ -500,13 +500,48 @@ fn benchmark_identity_text(
     ))
 }
 
+fn collect_private_artifacts(
+    path: &Path,
+    depth: usize,
+    seen: &mut BTreeSet<PathBuf>,
+    paths: &mut BTreeSet<PathBuf>,
+    remaining: &mut usize,
+) -> std::io::Result<()> {
+    let physical = path.canonicalize()?;
+    if !seen.insert(physical.clone()) {
+        return Ok(());
+    }
+    let metadata = fs::metadata(&physical)?;
+    if metadata.is_file() {
+        paths.insert(physical);
+        return Ok(());
+    }
+    if !metadata.is_dir() {
+        return Err(std::io::Error::other("unsupported private artifact"));
+    }
+    if depth > 4 {
+        return Err(std::io::Error::other("private artifact depth exceeded"));
+    }
+    for entry in fs::read_dir(physical)? {
+        if *remaining == 0 {
+            return Err(std::io::Error::other("private artifact limit exceeded"));
+        }
+        *remaining -= 1;
+        collect_private_artifacts(&entry?.path(), depth + 1, seen, paths, remaining)?;
+    }
+    Ok(())
+}
+
 fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut files = Vec::new();
     let mut private_identity_paths = BTreeSet::new();
     #[cfg(unix)]
     let mut private_identity_inodes = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut remaining = 4096;
     if let Ok(entries) = fs::read_dir(measurement_dir) {
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else { return Vec::new() };
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let private_directory = name.trim_start_matches('.');
@@ -515,20 +550,27 @@ fn artifact_inventory(sweep_parent: &Path, measurement_dir: &Path) -> Vec<(Strin
             {
                 continue;
             }
-            if let Ok(paths) = fs::read_dir(entry.path()) {
-                for page in paths.flatten() {
-                    if let Ok(path) = page.path().canonicalize() {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::MetadataExt;
-                            if let Ok(metadata) = fs::metadata(&path) {
-                                private_identity_inodes.insert((metadata.dev(), metadata.ino()));
-                            }
-                        }
-                        private_identity_paths.insert(path);
-                    }
-                }
+            if collect_private_artifacts(
+                &entry.path(),
+                0,
+                &mut seen,
+                &mut private_identity_paths,
+                &mut remaining,
+            )
+            .is_err()
+            {
+                return Vec::new();
             }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        for path in &private_identity_paths {
+            let Ok(metadata) = fs::metadata(path) else {
+                return Vec::new();
+            };
+            private_identity_inodes.insert((metadata.dev(), metadata.ino()));
         }
     }
     // Older operation documents and standalone supervisor receipts may retain
@@ -2854,6 +2896,17 @@ mod tests {
                 measurements.join(format!("nested-link-{id}.txt")),
             )
             .unwrap();
+            let deeper = directory.join("inner/deeper");
+            std::fs::create_dir_all(&deeper).unwrap();
+            let nested = deeper.join("private.json");
+            std::fs::write(&nested, "deep private diagnostic").unwrap();
+            std::fs::hard_link(&nested, measurements.join(format!("deep-hard-{id}.txt"))).unwrap();
+            symlink(
+                format!("opencode-tool-hook-diagnostic-{id}/inner"),
+                measurements.join(format!("deep-dir-{id}")),
+            )
+            .unwrap();
+            symlink("../..", deeper.join("cycle")).unwrap();
         }
         std::fs::write(measurements.join("public.txt"), "public evidence").unwrap();
 
@@ -2877,6 +2930,9 @@ mod tests {
                     "nested-hard-",
                     "nested-link-",
                     "nested private diagnostic",
+                    "deep-hard-",
+                    "deep-dir-",
+                    "deep private diagnostic",
                     "malformed stale private evidence",
                 ] {
                     assert!(
@@ -2903,6 +2959,26 @@ mod tests {
         run["supervisor_observation"] = json!({"schema_version":2,"scope":"live-attach-unqualified","settlement_status":"settled-unqualified","target":{"pid":42,"start_time_ticks":100},"collectors":{"apparmor":{"status":"unavailable"},"landlock":{"status":"unavailable"}}});
         std::fs::write(&run_path, run.to_string()).unwrap();
         check(true);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn private_artifact_scan_limits_fail_closed() {
+        let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-private-limit-")
+            .unwrap();
+        let private = root.join("opencode-tool-hook-diagnostic-test");
+        let deep = private.join("a/b/c/d/e");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("secret.json"), "secret").unwrap();
+        std::fs::write(root.join("public.txt"), "public").unwrap();
+        assert!(super::artifact_inventory(&root, &root).is_empty());
+        let mut seen = std::collections::BTreeSet::new();
+        let mut paths = std::collections::BTreeSet::new();
+        let mut remaining = 0;
+        assert!(
+            super::collect_private_artifacts(&private, 0, &mut seen, &mut paths, &mut remaining)
+                .is_err()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
