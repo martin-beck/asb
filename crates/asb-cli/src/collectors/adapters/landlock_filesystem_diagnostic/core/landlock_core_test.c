@@ -420,6 +420,7 @@ static int test_map_fd(const struct bpf_map *map) {
   if (map == (struct bpf_map *)&fake_detail) return 2;
   if (map == (struct bpf_map *)&fake_inflight) return 3;
   if (map == (struct bpf_map *)&fake_depth) return 4;
+  if (fake_separate_maps && map == (struct bpf_map *)&fake_admitted) return 5;
   return 1;
 }
 static enum bpf_map_type test_map_type(const struct bpf_map *map) { (void)map; return BPF_MAP_TYPE_RINGBUF; }
@@ -495,7 +496,7 @@ static int test_lookup(int fd, const void *key, void *value) {
     *(uint64_t *)value = fake_detail_counts[index];
     return 0;
   }
-  if (fake_residual) {
+  if (fake_residual && (!fake_separate_maps || fd == 5)) {
     if (fake_lookup_error) { errno = EIO; return -1; }
     *(struct task_lifetime *)value = fake_identity; return 0;
   }
@@ -511,7 +512,7 @@ static int test_next_key(int fd, const void *key, void *next) {
     return -ENOENT;
   }
   if (fd == 4) return -ENOENT;
-  if (fake_residual) {
+  if (fake_residual && (!fake_separate_maps || fd == 5)) {
     uint32_t current = key ? *(const uint32_t *)key - fake_tid + 1 : 0;
     if (current < fake_residual_count) { *(uint32_t *)next = fake_tid + current; return 0; }
   }
@@ -1074,6 +1075,43 @@ int main(void) {
   assert(fread(receipt_log, 1, sizeof(receipt_log) - 1, diagnostic) > 0);
   assert(strstr(receipt_log, "exit_link_destroy_call attempted=1 begin_monotonic_ns=100 end_monotonic_ns=120 result=-5"));
   assert(fclose(diagnostic) == 0);
+  /* A successful destroy call does not prove which callbacks it observed. */
+  diagnostic = tmpfile();
+  assert(diagnostic);
+  saved_stderr = dup(STDERR_FILENO);
+  assert(saved_stderr >= 0 && fflush(stderr) == 0 && dup2(fileno(diagnostic), STDERR_FILENO) >= 0);
+  struct bpf_link *successful_exit = (struct bpf_link *)(uintptr_t)6;
+  struct bpf_link *hook = (struct bpf_link *)(uintptr_t)7;
+  receipt_instance.links[0] = successful_exit;
+  receipt_instance.links[1] = hook;
+  receipt_instance.links_count = 2;
+  receipt_instance.exit_link = successful_exit;
+  receipt_instance.exit_destroy_attempted = false;
+  receipt_instance.exit_destroy_result = -EIO;
+  destroyed_links = 0; released_count = 0; failure_link = NULL;
+  diagnostic_receipt = (struct final){}; diagnostic_reader = (struct reader){};
+  fake_integrity_clean = true; fake_separate_maps = true;
+  results[0] = 0; count = 1; cursor = 0;
+  drain_and_receipt(&receipt_instance, &diagnostic_receipt, &diagnostic_reader);
+  assert(destroyed_links == 2 && released_count == 2 && released_links[0] == hook &&
+         released_links[1] == successful_exit &&
+         receipt_instance.exit_destroy_attempted && !receipt_instance.exit_destroy_result);
+  assert(receipt_instance.exit_detach_begin_ns &&
+         receipt_instance.exit_detach_end_ns >= receipt_instance.exit_detach_begin_ns);
+  assert(diagnostic_receipt.lifecycle_gaps == 1 && !diagnostic_reader.truncations &&
+         diagnostic_receipt.drain_outcome == 1 &&
+         (diagnostic_receipt.reserved & LIFECYCLE_RESIDUAL_ADMITTED));
+  assert(fflush(stderr) == 0 && dup2(saved_stderr, STDERR_FILENO) >= 0 && close(saved_stderr) == 0);
+  assert(fseek(diagnostic, 0, SEEK_SET) == 0);
+  memset(receipt_log, 0, sizeof(receipt_log));
+  assert(fread(receipt_log, 1, sizeof(receipt_log) - 1, diagnostic) > 0);
+  assert(strstr(receipt_log, "remaining_admitted=1") &&
+         strstr(receipt_log, "exit_link_destroy_call attempted=1 begin_monotonic_ns=") &&
+         strstr(receipt_log, " result=0"));
+  assert(fclose(diagnostic) == 0);
+  fake_integrity_clean = false; fake_separate_maps = false;
+  receipt_instance.exit_destroy_result = -EIO;
+  receipt_instance.exit_detach_begin_ns = 100; receipt_instance.exit_detach_end_ns = 120;
   diagnostic = tmpfile();
   assert(diagnostic);
   saved_stderr = dup(STDERR_FILENO);
