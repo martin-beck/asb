@@ -1309,6 +1309,14 @@ mod tests {
                     exit_ns: 5000
                 }]
             );
+            let evidence = super::super::lifecycle_document(&stream, true);
+            assert_eq!(evidence["records"][0]["task"]["tid"], 43);
+            assert_eq!(
+                evidence["records"][0]["task"]["process_start_boottime_ns"],
+                1200
+            );
+            assert_eq!(evidence["quality"]["live_attach"], true);
+            assert_eq!(evidence["exec_events"], "unavailable");
             for offset in [0, 4, 8, 16, 24, 32] {
                 let mut invalid = exit;
                 invalid[offset..offset + if offset < 8 { 4 } else { 8 }].fill(0);
@@ -1384,6 +1392,53 @@ mod tests {
         assert_eq!(stream.total_exits, MAX_EXITS as u64 + 1);
         assert_eq!(stream.exits.len(), MAX_EXITS);
         assert_eq!(stream.lifecycle, LifecycleConsistency::Overflow);
+        let evidence = super::super::lifecycle_document(&stream, false);
+        assert_eq!(evidence["observed_exits"], MAX_EXITS as u64 + 1);
+        assert_eq!(evidence["unretained_exits"], MAX_EXITS as u64 + 1 - 128);
+    }
+
+    #[test]
+    fn apparmor_lifecycle_fork_preserves_missing_leader_generation() {
+        let version = 19;
+        let mut identity = [0u8; 24];
+        identity[0..4].copy_from_slice(&42u32.to_le_bytes());
+        identity[8..16].copy_from_slice(&123u64.to_le_bytes());
+        identity[16..24].copy_from_slice(&100u64.to_le_bytes());
+        let mut bytes = versioned_frame(version, 1, 1, &identity);
+        for id in 0..82u16 {
+            let mut receipt = [0u8; 8];
+            receipt[0..2].copy_from_slice(&id.to_le_bytes());
+            receipt[2] = 1;
+            bytes.extend(versioned_frame(version, 4, u64::from(id) + 2, &receipt));
+        }
+        let mut final_body = [0u8; 104];
+        final_body[40] = 1;
+        bytes.extend(versioned_frame(version, 3, 84, &final_body));
+        let mut stream = decode(&bytes).unwrap();
+        stream.forks.push(Fork {
+            parent_tgid: 10,
+            parent_tid: 11,
+            child_tgid: 20,
+            child_tid: 20,
+            parent_start_ticks: 100,
+            child_start_ticks: 200,
+            parent_start_boottime_ns: Some(1000),
+            child_start_boottime_ns: Some(2000),
+            fork_ns: 3000,
+        });
+        let evidence = super::super::lifecycle_document(&stream, false);
+        assert!(evidence["records"][0]["parent"]["process_start_boottime_ns"].is_null());
+        assert_eq!(
+            evidence["records"][0]["child"]["process_start_boottime_ns"],
+            2000
+        );
+        assert_eq!(evidence["missing_generation_records"], 1);
+        assert_eq!(evidence["causal_ownership"], "unknown");
+        stream.version = 18;
+        assert_eq!(
+            super::super::lifecycle_document(&stream, false)["status"],
+            "unavailable"
+        );
     }
 
     #[test]

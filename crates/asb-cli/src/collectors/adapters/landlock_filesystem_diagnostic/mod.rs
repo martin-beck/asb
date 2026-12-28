@@ -1006,7 +1006,9 @@ impl CollectorAdapter for LandlockCoreCollector {
                 measurements::callback_windows::CandidateCounter::new(projection, &sessions)
             });
             let mut observed = 0u64;
-            let summary = core_protocol::visit_with_losses(
+            let mut lifecycle_evidence =
+                measurements::turn_attribution::LifecycleEvidence::default();
+            let summary = core_protocol::visit_lifecycle_with_losses(
                 std::io::BufReader::new(capture.reader()?),
                 attach,
                 |event| {
@@ -1030,6 +1032,47 @@ impl CollectorAdapter for LandlockCoreCollector {
                     observed = observed.checked_add(1).ok_or("event count overflow")?;
                     Ok(())
                 },
+                |event| {
+                    let task = |tgid, tid, ticks, generation, process_generation| {
+                        measurements::turn_attribution::LifecycleTask {
+                            tgid,
+                            tid,
+                            start_ticks: ticks,
+                            task_start_boottime_ns: Some(generation),
+                            process_start_boottime_ns: Some(process_generation),
+                        }
+                    };
+                    let child = task(
+                        event.child_tgid,
+                        event.child_tid,
+                        event.child_start_ticks,
+                        event.child_generation,
+                        event.child_process_generation,
+                    );
+                    let record = match event.kind {
+                        core_protocol::LifecycleKind::Fork => {
+                            measurements::turn_attribution::LifecycleRecord::Fork {
+                                parent: task(
+                                    event.parent_tgid,
+                                    event.parent_tid,
+                                    event.parent_start_ticks,
+                                    event.parent_generation,
+                                    event.parent_process_generation,
+                                ),
+                                child,
+                                timestamp_kernel_monotonic_ns: event.timestamp_ns,
+                            }
+                        }
+                        core_protocol::LifecycleKind::Exit => {
+                            measurements::turn_attribution::LifecycleRecord::Exit {
+                                task: child,
+                                timestamp_kernel_monotonic_ns: event.timestamp_ns,
+                            }
+                        }
+                    };
+                    lifecycle_evidence.observe(record);
+                    Ok(())
+                },
             )?;
             capture.verify_stopped()?;
             if expected.as_ref() != Some(&summary) || observed != summary.event_count as u64 {
@@ -1037,6 +1080,15 @@ impl CollectorAdapter for LandlockCoreCollector {
             }
             let mut document = counter.document("landlock");
             document["process_generations"] = counter.process_document();
+            document["process_lifecycle"] = if summary.lifecycle.is_some() {
+                lifecycle_evidence.document(
+                    serde_json::json!({"reconciliation":summary.lifecycle_reconciliation,
+                    "live_attach":attach,"integrity":summary.integrity,"reader_drained":false,
+                    "probe_loss":"unknown"}),
+                )
+            } else {
+                serde_json::json!({"schema_version":1,"status":"unavailable","reason":"legacy capture has no lifecycle records"})
+            };
             document["callback_candidates"] = candidates.map_or_else(
                 || serde_json::json!({"schema_version":1,"status":"unavailable"}),
                 |counter| counter.bounded_document(),

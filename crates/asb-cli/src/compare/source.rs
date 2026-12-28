@@ -630,6 +630,74 @@ mod tests {
     }
 
     #[test]
+    fn unreconciled_lifecycle_diagnostic_is_not_exposed_on_report_reload() {
+        let token = "current";
+        let (boundaries, timeline, evidence, candidates) =
+            crate::measurements::callback_windows::tests::report_fixture(token);
+        for sample in [
+            serde_json::json!({"schema_version":1,"status":"unverified-diagnostic",
+                "records":[{"kind":"fork"}]}),
+            serde_json::json!({"schema_version":1,"status":"observed-partial",
+                "records":[{"kind":"exit"}],"causal_ownership":"verified"}),
+            serde_json::json!("malformed"),
+        ] {
+            let summary = serde_json::json!({"publication":token,"incomplete_sessions":true,
+                "status":"temporal-observation","by_session_turn":[],
+                "callback_candidates":candidates,"process_lifecycle":sample});
+            let run = serde_json::json!({"agent_temporal_schema":1,
+                "session_temporal_publication":token,"agent_temporal_timeline":timeline,
+                "agent_temporal_observations":{"apparmor":summary}});
+            let mut documents = BTreeMap::from([
+                ("agent-turns".into(), boundaries.clone()),
+                ("callback-window-evidence".into(), evidence.clone()),
+                (
+                    "turn-measurements".into(),
+                    serde_json::json!({"session_temporal_publication":token}),
+                ),
+            ]);
+            validate_session_temporal_publication(&mut documents, Some(&run));
+            assert_eq!(
+                documents["apparmor-session-temporal"]["status"],
+                "temporal-observation"
+            );
+            assert_eq!(
+                documents["apparmor-session-temporal"]["process_lifecycle"]["status"],
+                "unavailable"
+            );
+            assert!(
+                documents["apparmor-session-temporal"]["process_lifecycle"]
+                    .get("records")
+                    .is_none()
+            );
+        }
+        // Even identical numeric identities from another run, missing raw
+        // capture, or an altered sample never acquire provenance on reload.
+        for case in ["stale-publication", "missing-raw", "cross-run"] {
+            let summary = serde_json::json!({"publication":if case == "stale-publication" {"old"} else {token},
+                "incomplete_sessions":true,"status":"temporal-observation","by_session_turn":[],
+                "process_lifecycle":{"schema_version":1,"status":"unverified-diagnostic",
+                    "records":[{"kind":"exit","task":{"tgid":42,"tid":42,"task_start_boottime_ns":123}}]}});
+            let run = serde_json::json!({"agent_temporal_schema":1,
+                "session_temporal_publication":token,"agent_temporal_timeline":timeline,
+                "agent_temporal_observations":{"apparmor":summary}});
+            let mut documents = BTreeMap::from([
+                ("agent-turns".into(), boundaries.clone()),
+                ("callback-window-evidence".into(), evidence.clone()),
+                (
+                    "turn-measurements".into(),
+                    serde_json::json!({"session_temporal_publication":token}),
+                ),
+            ]);
+            validate_session_temporal_publication(&mut documents, Some(&run));
+            assert_ne!(
+                documents["apparmor-session-temporal"]["process_lifecycle"]["status"],
+                "unverified-diagnostic",
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
     fn callback_candidates_actual_loader_and_report_reject_private_and_stale_sources() {
         use serde_json::json;
         let root = crate::fixture_namespace::allocate(&std::env::temp_dir(), "asb-callback-load-")
@@ -2757,6 +2825,14 @@ fn validate_session_temporal_publication(
                 || value.get("publication").and_then(Value::as_str) != publication.as_deref())
         {
             *value = serde_json::json!({"schema_version":1,"status":"unavailable"});
+        }
+        // The nested sample has no independently verifiable capture/attempt
+        // binding. Never expose it as usable evidence from an on-disk report.
+        if let Some(value) = documents.get_mut(name)
+            && value.get("process_lifecycle").is_some()
+        {
+            value["process_lifecycle"] = serde_json::json!({"schema_version":1,
+                "status":"unavailable","reason":"diagnostic sample not reconciled against capture"});
         }
         if let Some(value) = documents.get_mut(name)
             && value["callback_candidates"]["status"] == "candidate-temporal-observation"

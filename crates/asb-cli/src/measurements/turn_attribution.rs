@@ -19,6 +19,98 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_WINDOWS: usize = 4096;
 const MAX_PROCESS_GENERATIONS: usize = 256;
 const MAX_PROCESS_TURN_ASSOCIATIONS: usize = 1024;
+const MAX_LIFECYCLE_RECORDS: usize = 256;
+const MAX_LIFECYCLE_PER_KIND: usize = MAX_LIFECYCLE_RECORDS / 2;
+
+/// Collector-observed task generations. A generation prevents a plain PID
+/// reuse from being mistaken for continuity; it does not establish a role.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(crate) struct LifecycleTask {
+    pub(crate) tgid: u32,
+    pub(crate) tid: u32,
+    pub(crate) start_ticks: u64,
+    pub(crate) task_start_boottime_ns: Option<u64>,
+    pub(crate) process_start_boottime_ns: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub(crate) enum LifecycleRecord {
+    Fork {
+        parent: LifecycleTask,
+        child: LifecycleTask,
+        timestamp_kernel_monotonic_ns: u64,
+    },
+    Exit {
+        task: LifecycleTask,
+        timestamp_kernel_monotonic_ns: u64,
+    },
+}
+
+/// Bounded raw lifecycle observations, not reconstructed ancestry or turns.
+#[derive(Default)]
+pub(crate) struct LifecycleEvidence {
+    forks: Vec<LifecycleRecord>,
+    exits: Vec<LifecycleRecord>,
+    observed_forks: u64,
+    observed_exits: u64,
+    missing_generation_records: u64,
+    unretained_forks: u64,
+    unretained_exits: u64,
+}
+
+impl LifecycleEvidence {
+    pub(crate) fn observe(&mut self, record: LifecycleRecord) {
+        let task_missing = |task: LifecycleTask| {
+            task.task_start_boottime_ns.is_none() || task.process_start_boottime_ns.is_none()
+        };
+        let (missing, records, unretained) = match record {
+            LifecycleRecord::Fork { parent, child, .. } => {
+                self.observed_forks += 1;
+                (
+                    task_missing(parent) || task_missing(child),
+                    &mut self.forks,
+                    &mut self.unretained_forks,
+                )
+            }
+            LifecycleRecord::Exit { task, .. } => {
+                self.observed_exits += 1;
+                (
+                    task_missing(task),
+                    &mut self.exits,
+                    &mut self.unretained_exits,
+                )
+            }
+        };
+        self.missing_generation_records += u64::from(missing);
+        if records.len() < MAX_LIFECYCLE_PER_KIND {
+            records.push(record);
+        } else {
+            *unretained += 1;
+        }
+    }
+
+    pub(crate) fn add_unretained_exits(&mut self, count: u64) {
+        self.observed_exits = self.observed_exits.saturating_add(count);
+        self.unretained_exits = self.unretained_exits.saturating_add(count);
+    }
+
+    pub(crate) fn document(&self, quality: serde_json::Value) -> serde_json::Value {
+        let records = self.forks.iter().chain(&self.exits).collect::<Vec<_>>();
+        serde_json::json!({"schema_version":1,"status":"unverified-diagnostic",
+            "scope":"unverified diagnostic sample only; not usable for attribution, ancestry or cross-run joins",
+            "clock":"kernel-monotonic","exec_events":"unavailable",
+            "attempt_identity":"unknown","boot_identity":"unknown","pid_namespace":"unknown",
+            "capture_identity":"unknown","join_qualification":"unavailable",
+            "roles":"unknown","causal_ownership":"unknown",
+            "quality":quality,"limit":MAX_LIFECYCLE_RECORDS,
+            "selection":"first 128 observed per kind; grouped by kind, not chronological",
+            "observed_forks":self.observed_forks,"observed_exits":self.observed_exits,
+            "missing_generation_records":self.missing_generation_records,
+            "unretained_forks":self.unretained_forks,"unretained_exits":self.unretained_exits,
+            "records":records})
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Attempt(pub(crate) [u8; 16]);
@@ -824,6 +916,112 @@ fn classify_windows<T: Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifecycle_evidence_distinguishes_pid_generations_and_reports_bounds() {
+        let task = |birth| LifecycleTask {
+            tgid: 42,
+            tid: 42,
+            start_ticks: 1,
+            task_start_boottime_ns: Some(birth),
+            process_start_boottime_ns: Some(birth),
+        };
+        let mut evidence = LifecycleEvidence::default();
+        evidence.observe(LifecycleRecord::Fork {
+            parent: task(10),
+            child: task(20),
+            timestamp_kernel_monotonic_ns: 30,
+        });
+        evidence.observe(LifecycleRecord::Exit {
+            task: task(20),
+            timestamp_kernel_monotonic_ns: 40,
+        });
+        evidence.observe(LifecycleRecord::Fork {
+            parent: task(10),
+            child: task(50),
+            timestamp_kernel_monotonic_ns: 60,
+        });
+        for _ in 0..MAX_LIFECYCLE_RECORDS {
+            evidence.observe(LifecycleRecord::Exit {
+                task: LifecycleTask {
+                    process_start_boottime_ns: None,
+                    ..task(50)
+                },
+                timestamp_kernel_monotonic_ns: 70,
+            });
+        }
+        evidence.add_unretained_exits(2);
+        let document = evidence.document(serde_json::json!({"transport_losses":[0,1]}));
+        assert_eq!(
+            document["records"][0]["child"]["task_start_boottime_ns"],
+            20
+        );
+        assert_eq!(
+            document["records"][1]["child"]["task_start_boottime_ns"],
+            50
+        );
+        assert_eq!(
+            document["missing_generation_records"],
+            MAX_LIFECYCLE_RECORDS
+        );
+        assert_eq!(document["unretained_exits"], 131);
+        assert_eq!(document["exec_events"], "unavailable");
+        assert_eq!(document["causal_ownership"], "unknown");
+        assert_eq!(document["quality"]["transport_losses"][1], 1);
+    }
+
+    #[test]
+    fn lifecycle_diagnostic_balances_high_volume_and_reports_per_kind_loss() {
+        let task = LifecycleTask {
+            tgid: 1,
+            tid: 1,
+            start_ticks: 1,
+            task_start_boottime_ns: Some(1),
+            process_start_boottime_ns: Some(1),
+        };
+        let mut evidence = LifecycleEvidence::default();
+        for index in 0..10_000 {
+            evidence.observe(LifecycleRecord::Fork {
+                parent: task,
+                child: task,
+                timestamp_kernel_monotonic_ns: index + 1,
+            });
+        }
+        for index in 0..400 {
+            evidence.observe(LifecycleRecord::Exit {
+                task,
+                timestamp_kernel_monotonic_ns: index + 1,
+            });
+        }
+        let document = evidence.document(serde_json::json!({"transport_losses":[1]}));
+        let rows = document["records"].as_array().unwrap();
+        assert_eq!(rows.len(), 256);
+        assert_eq!(rows.iter().filter(|row| row["kind"] == "fork").count(), 128);
+        assert_eq!(rows.iter().filter(|row| row["kind"] == "exit").count(), 128);
+        assert_eq!(document["unretained_forks"], 9_872);
+        assert_eq!(document["unretained_exits"], 272);
+        assert_eq!(document["status"], "unverified-diagnostic");
+        assert_eq!(document["join_qualification"], "unavailable");
+
+        let mut interleaved = LifecycleEvidence::default();
+        for index in 0..400 {
+            interleaved.observe(LifecycleRecord::Fork {
+                parent: task,
+                child: task,
+                timestamp_kernel_monotonic_ns: 2 * index + 1,
+            });
+            interleaved.observe(LifecycleRecord::Exit {
+                task,
+                timestamp_kernel_monotonic_ns: 2 * index + 2,
+            });
+        }
+        let other = interleaved.document(serde_json::json!({}));
+        assert_eq!(other["records"].as_array().unwrap().len(), 256);
+        assert_eq!(other["unretained_forks"], 272);
+        assert_eq!(other["unretained_exits"], 272);
+        assert_eq!(other["records"][127]["kind"], "fork");
+        assert_eq!(other["records"][128]["kind"], "exit");
+    }
 
     #[test]
     fn process_generation_observations_keep_reuse_unknown_and_bound_coverage() {

@@ -1,5 +1,18 @@
 # Architecture
 
+Agent-tree session summaries may contain an unverified diagnostic-only
+`process_lifecycle` v1 sample from each collector's captured stream. It retains
+the first 128 observations of each kind, grouped by kind rather than ordered,
+with separately counted omitted forks and exits. Records contain parent identity on forks, task generation,
+timestamps in the source kernel monotonic clock, and explicit unretained and
+missing-generation counts. Landlock records include process-leader generation;
+AppArmor fork records include it only for leader tasks. Legacy streams lacking
+exit records are unavailable. Neither stream exports individual exec events.
+Loss, reconciliation, live-attach, and drainage qualifications remain attached.
+Attempt, boot, PID namespace and capture identities are not bound: this sample
+must not be used for attribution, ancestry or cross-run joins. Report loading
+discards it because it is not independently reconciled against the raw capture.
+
 Agent-tree AppArmor and Landlock session summaries group captured hook intervals
 by the observed PID and process-start boottime generation, with per-session-turn,
 outside-window and other counts. This is a bounded diagnostic observation, not
